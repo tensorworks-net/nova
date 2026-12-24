@@ -1,0 +1,4 @@
+{
+  "name": "Audio",
+  "types": ["audio/*", "application/ogg"]
+}

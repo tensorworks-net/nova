@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="nova.css">
+<style>
+  body { overflow-y: scroll; }
+  main { padding: 12px 16px; font: 12.5px/1.5 Consolas, "Cascadia Mono", "DejaVu Sans Mono", monospace; }
+  pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; content-visibility: auto; contain-intrinsic-size: auto 3000px; }
+</style>
+<main></main>
+<script src="nova.js"></script>
+<script>
+  const STEP = 64 * 1024;
+  const page = document.querySelector("main");
+  let decoder, rest = "", at = 0, busy = false;
+
+  /** The encoding, by its mark or by whether the start is valid UTF-8. */
+  function encoding(bytes) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true });
+      return "utf-8";
+    } catch {
+      return "windows-1252";
+    }
+  }
+
+  /** Add text while its end is near the window. */
+  async function more() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (at < nova.file.size && document.documentElement.scrollHeight - scrollY < 3 * innerHeight) {
+        const bytes = await nova.read(at, STEP);
+        decoder ??= new TextDecoder(encoding(bytes));
+        at += bytes.length;
+        const text = rest + decoder.decode(bytes, { stream: at < nova.file.size });
+        // Break between lines, so that the parts join without a mark.
+        const end = at < nova.file.size ? text.lastIndexOf("\n") + 1 : text.length;
+        const cut = end || text.length;
+        rest = text.slice(cut);
+        const block = document.createElement("pre");
+        block.textContent = text.slice(0, cut).replace(/\r?\n$/, "") || " ";
+        page.append(block);
+        await new Promise(requestAnimationFrame);
+      }
+    } catch (error) {
+      if (at === 0) nova.failed();
+      else setTimeout(more, 5000);
+    }
+    busy = false;
+  }
+
+  if (nova.file.size === 0) nova.say("This file is empty.");
+  else more();
+  addEventListener("scroll", more, { passive: true });
+  addEventListener("resize", more);
+</script>

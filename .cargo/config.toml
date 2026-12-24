@@ -1,0 +1,8 @@
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+# Embed the VC runtime for portable executables. Keep the Universal CRT
+# shared so Windows can update it independently.
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=ucrt.lib",
+]

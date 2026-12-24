@@ -1,0 +1,14 @@
+:root {
+  color-scheme: light;
+  --ink: #17202f;
+  --muted: #657084;
+  --line: #dbe1ea;
+  --page: #f5f7fb;
+  --blue: #2051bd;
+  font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  background: #fff;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+.nova-note { margin: 0; padding: 24px; color: var(--muted); }

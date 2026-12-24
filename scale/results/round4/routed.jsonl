@@ -1,0 +1,2 @@
+{"case": "routed", "subnets": 2, "lan": false, "contacts": 2, "bytes": 2097152, "seed_catalogs": 0}
+{"case": "recovery", "publisher": false, "volunteers": 2, "bytes": 2097152, "lan": false}

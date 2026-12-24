@@ -1,0 +1,25 @@
+[package]
+name = "nova-scale"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Scale models and multi-process experiments for Nova"
+
+[dependencies]
+nova-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# A news server, a tracker and a torrent for the bridge scenarios
+[target.'cfg(target_os = "linux")'.dependencies]
+blake3 = "1"
+rcgen = "0.13"
+rustls = "0.23"
+sha1 = "0.11"

@@ -1,0 +1,903 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use nova_core::{
+    query::bytes, replication::Policy, FetchOutcome, IndexKeys as KeySet, KeyBackup, KeyLock, Nova, Protection,
+    SearchMode, Secret, BITTORRENT, SEED,
+};
+use serde_json::{json, Value};
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+/// How much longer to wait for the first peers when they answer slowly.
+const MEETING: Duration = Duration::from_secs(8);
+
+/// Manage Nova indexes. JSON goes to stdout, progress to stderr.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Override NOVA_DATA_DIR.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    /// Seconds to wait for peer announcements.
+    #[arg(long, global = true, default_value_t = 3)]
+    wait: u64,
+    /// Trusted UDP seed (IPv4:port). Repeat up to eight times.
+    #[arg(long, global = true)]
+    bootstrap: Vec<std::net::SocketAddrV4>,
+    /// Introduce peers on this UDP port.
+    #[arg(long, global = true, value_parser=clap::value_parser!(u16).range(1..))]
+    seed_port: Option<u16>,
+    /// Disable LAN broadcasts and multicast.
+    #[arg(long, global = true)]
+    no_lan: bool,
+    /// Disable public libp2p discovery and NAT traversal.
+    #[arg(long, global = true)]
+    no_internet: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve files and sync subscriptions until Ctrl+C.
+    Serve,
+    /// List peers and round-trip times.
+    Peers {
+        /// Enable or disable peer count estimates.
+        #[arg(long, value_name = "on|off")]
+        estimate: Option<Switch>,
+    },
+    /// Manage the peer ID offline.
+    PeerId {
+        /// Replace the peer key, keeping signing keys intact.
+        #[arg(long, conflicts_with = "on_start")]
+        generate: bool,
+        /// Rotate the peer ID on network startup.
+        #[arg(long, value_name = "on|off")]
+        on_start: Option<Switch>,
+    },
+    /// List signing, peering and encryption keys, or move them between devices.
+    Keys {
+        #[command(subcommand)]
+        action: Option<KeysAction>,
+    },
+    /// Create a signing key, protected by the system keystore.
+    Keygen {
+        name: String,
+        /// Protect the key with a passphrase instead.
+        #[arg(long)]
+        passphrase: bool,
+        #[arg(long)]
+        passphrase_stdin: bool,
+        /// Ask with Windows Hello or Touch ID before each publish.
+        #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin"])]
+        ask: bool,
+        /// Without a keystore, store the key unencrypted.
+        #[arg(long, conflicts_with_all = ["passphrase", "passphrase_stdin", "ask"])]
+        unprotected: bool,
+    },
+    /// List owned and followed indexes.
+    Indexes,
+    /// Create an index with permanent key settings.
+    Create {
+        name: String,
+        /// Generate a peering key to restrict access.
+        #[arg(long, conflicts_with = "peering_key_file")]
+        private: bool,
+        /// Generate a key to encrypt file names, fields and contents.
+        #[arg(long, conflicts_with = "encryption_key_file")]
+        encrypted: bool,
+        /// Reuse a group's peering key.
+        #[arg(long, value_name = "FILE")]
+        peering_key_file: Option<PathBuf>,
+        /// Read an existing encryption key from a file.
+        #[arg(long, value_name = "FILE")]
+        encryption_key_file: Option<PathBuf>,
+    },
+    /// Print a secret invite for the current version.
+    Invite {
+        index: String,
+        /// Omit the encryption key.
+        #[arg(long)]
+        storage_only: bool,
+    },
+    /// Print keys for backup. Lost encryption keys are unrecoverable.
+    IndexKeys { index: String },
+    /// Rename a local index.
+    Rename { index: String, name: String },
+    /// Delete a local index. Published data remains available.
+    Delete { index: String },
+    /// Import files and optional JSON metadata. A directory becomes one folder.
+    Add {
+        index: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value = "{}")]
+        fields: String,
+    },
+    /// Import v1, hybrid or v2 torrents with the bridge enabled.
+    Import {
+        index: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value = "{}")]
+        fields: String,
+    },
+    /// List other public indexes as entries of this one, so its readers can follow them.
+    AddIndex {
+        index: String,
+        /// Local ID, index ID or current version of an index that you published or follow.
+        #[arg(required = true)]
+        indexes: Vec<String>,
+        #[arg(long, default_value = "{}")]
+        fields: String,
+    },
+    /// Add an entry of another public index to one of your own, without downloading it.
+    AddFrom {
+        index: String,
+        /// The index that has the entry.
+        source: String,
+        file: u64,
+        /// Only this file or subfolder of a folder.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// List the files in a folder.
+    Files { index: String, file: u64 },
+    /// Replace the JSON metadata of a file or folder.
+    Fields { index: String, file: u64, fields: String },
+    /// Export a signed index graph as expanded JSON-LD.
+    Jsonld { index: String },
+    /// Output the JSON-LD context for compact entry fields.
+    Context { index: String },
+    /// Export a SHACL Core shape in JSON-LD.
+    Shapes { index: String },
+    /// List references and backlinks in the local library.
+    Related { index: String, file: u64 },
+    /// Read a signed entry by permanent or version URL in a published or followed index.
+    Resolve { url: String },
+    /// Query local published graphs with SPARQL. No remote services.
+    Sparql {
+        query: String,
+        #[arg(long)]
+        index: Option<String>,
+    },
+    /// View or set field types, semantic properties and minimum tree depth.
+    Configure {
+        index: String,
+        #[arg(long)]
+        schema: Option<String>,
+        /// JSON object with class, properties, and assertions about this index.
+        #[arg(long)]
+        semantics: Option<String>,
+        /// Inline JSON-LD context with property and datatype mappings.
+        #[arg(long)]
+        context: Option<String>,
+        /// Import a published public index's schema and vocabulary by ID.
+        #[arg(long, conflicts_with_all=["schema","semantics","context"])]
+        vocabulary: Option<String>,
+        #[arg(long)]
+        depth: Option<u8>,
+    },
+    /// Remove a file or folder by ID.
+    Remove { index: String, file: u64 },
+    /// Sign and publish the next version.
+    Publish {
+        index: String,
+        key: String,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// List the versions of an index, or what one of them changed.
+    Versions {
+        /// Local ID of your index, or the ID of one that you follow.
+        index: String,
+        /// Version number or hash, or "unpublished" for your changes since the last version.
+        version: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Follow the latest available version by index ID or Nova URL. New signers require approval.
+    #[command(alias = "fetch")]
+    Follow {
+        /// Permanent index ID, Nova URL, explicit version hash or - for a hidden or piped invite.
+        #[arg(value_name = "INDEX")]
+        version: String,
+        /// Keep only the signed chain, directory and schema.
+        #[arg(long)]
+        light: bool,
+        /// Publisher's public key, verified out of band.
+        #[arg(long, value_name = "PUBLIC_KEY")]
+        trust: Option<String>,
+    },
+    /// Preserve part or all of an index.
+    Replicate {
+        /// Index ID, version hash or - for a hidden or piped invite.
+        index: String,
+        #[arg(long, conflicts_with = "full")]
+        budget: Option<String>,
+        #[arg(long, conflicts_with = "content_only")]
+        metadata_only: bool,
+        #[arg(long)]
+        content_only: bool,
+        /// Hex prefix, repeatable. Without --budget, keep every match.
+        #[arg(long, conflicts_with = "full")]
+        prefix: Vec<String>,
+        /// Remove the per-index limit. The global limit still applies.
+        #[arg(long)]
+        full: bool,
+        /// Copies to keep: 3, or 4 in a preservation group.
+        #[arg(long)]
+        target: Option<u16>,
+        /// Coordinate placement by group name and target.
+        #[arg(long, requires = "domain", conflicts_with_all = ["prefix", "metadata_only", "content_only"])]
+        group: Option<String>,
+        /// Failure domain, such as building-a.
+        #[arg(long, requires = "group")]
+        domain: Option<String>,
+        /// Allowed peer IDs, including this node. Repeat or separate with commas.
+        #[arg(long, requires = "group", value_delimiter = ',')]
+        member: Vec<String>,
+        #[arg(long)]
+        no_follow: bool,
+        #[arg(long)]
+        no_prioritize: bool,
+        /// Verified public key of an unfamiliar publisher.
+        #[arg(long)]
+        trust: Option<String>,
+    },
+    /// Manage replicas and the global storage limit.
+    Replication {
+        #[command(subcommand)]
+        action: ReplicationAction,
+    },
+    /// Unfollow an index by ID.
+    Unfollow { index: String },
+    /// Search by words or key:value prefixes.
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        index: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Pin pagination to a signed version.
+        #[arg(long, requires = "index")]
+        at: Option<String>,
+        /// Send the query to peers for missing partitions.
+        #[arg(long, conflicts_with = "verify")]
+        distributed: bool,
+        /// Fetch and evaluate records locally to detect omissions.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Download by index and file ID.
+    Download {
+        index: String,
+        file: u64,
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// File or subfolder to take from a folder, repeatable. Defaults to everything.
+        #[arg(long, value_name = "PATH")]
+        only: Vec<String>,
+    },
+    /// Show or clear transfer history.
+    History {
+        #[arg(long)]
+        clear: bool,
+    },
+    /// List extension settings.
+    Settings,
+    /// Restrict all exchanges to peers with a shared peering key.
+    PrivateOnly { state: Option<Switch> },
+    /// Show or limit the bandwidth of all transfers together, per second, e.g. 5MB or off.
+    Bandwidth {
+        #[arg(long)]
+        download: Option<String>,
+        #[arg(long)]
+        upload: Option<String>,
+    },
+    /// Enable or disable a retrieval bridge. See settings for IDs.
+    Bridge { id: String, state: Switch },
+    /// Import one exact external file, verifying an independent BLAKE3 hash.
+    ImportSource { index: String, locator: String, name: String, size: u64, blake3: String },
+    /// Verify and retain another source for an existing public file.
+    AttachSource {
+        index: String,
+        file: u64,
+        locator: String,
+        /// Exact member path for a folder entry.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Enable or disable verified Usenet imports and fallback downloads.
+    Usenet { state: Switch },
+    /// Fetch one NZB file and add it only if its size and independent BLAKE3 hash match.
+    ImportNzb {
+        index: String,
+        nzb: PathBuf,
+        name: String,
+        size: u64,
+        blake3: String,
+        /// One-based file position in the NZB.
+        #[arg(long, default_value_t = 1)]
+        number: usize,
+    },
+    /// Fetch and verify a Usenet mirror for an existing local public entry.
+    AttachNzb {
+        index: String,
+        file: u64,
+        nzb: PathBuf,
+        /// Exact path within a folder.
+        #[arg(long)]
+        path: Option<String>,
+        /// One-based file position in the NZB.
+        #[arg(long, default_value_t = 1)]
+        number: usize,
+    },
+    /// Enable or disable the BitTorrent bridge.
+    Bittorrent {
+        state: Switch,
+        /// Seed managed v1 and hybrid downloads only.
+        #[arg(long)]
+        seed: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReplicationAction {
+    /// Show replica coverage and disk usage.
+    Status,
+    /// Stop replicating an index and release its storage.
+    Remove { index: String },
+    /// Global storage limit, e.g. 25GB or off.
+    Limit { size: String },
+    /// Resume replication and refresh availability.
+    Sync { index: String },
+    /// Announce that this node will leave its preservation group, so others copy its data first.
+    /// Once `status` shows no `retained_chunks` after a clean pass, it is safe to `remove`.
+    Leave {
+        index: String,
+        /// Stay after all.
+        #[arg(long)]
+        cancel: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+enum KeysAction {
+    /// Save keys to a file protected by a passphrase. The peer identity stays here.
+    Export {
+        file: PathBuf,
+        /// Export one key by the ID that `keys` lists. Repeat for more.
+        #[arg(long, value_name = "ID")]
+        only: Vec<String>,
+        /// Leave the file unencrypted.
+        #[arg(long, conflicts_with = "passphrase_stdin")]
+        unprotected: bool,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Add the keys of an exported file. Existing keys stay as they are.
+    Import {
+        file: PathBuf,
+        /// Without a keystore, store signing keys unencrypted.
+        #[arg(long)]
+        unprotected: bool,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Turn asking with Windows Hello or Touch ID before each publish on or off.
+    Ask {
+        name: String,
+        state: Switch,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+}
+
+// Escape display controls without breaking JSON.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && nova_core::is_deceptive(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn password(stdin: bool, confirm: bool) -> Result<Zeroizing<String>, String> {
+    let mut value = Zeroizing::new(String::new());
+    if stdin {
+        io::stdin().read_line(&mut value).map_err(|e| e.to_string())?;
+        while value.ends_with(['\r', '\n']) {
+            value.pop();
+        }
+    } else {
+        *value = rpassword::prompt_password("Passphrase › ").map_err(|e| e.to_string())?;
+        if confirm {
+            let again = Zeroizing::new(rpassword::prompt_password("Confirm passphrase › ").map_err(|e| e.to_string())?);
+            if value != again {
+                return Err("The passphrases differ.".into());
+            }
+        }
+    }
+    if value.is_empty() {
+        return Err("Empty passphrase. To go without one, use --unprotected.".into());
+    }
+    Ok(value)
+}
+
+/// Process arguments may expose invites to other users.
+fn target(text: String) -> Result<Zeroizing<String>, String> {
+    if text.trim().starts_with("nova-invite-") {
+        return Err(
+            "Invites hold keys, and other users can see command arguments. Use - and paste it when asked.".into()
+        );
+    }
+    if text != "-" {
+        return Ok(text.into());
+    }
+    let mut value = Zeroizing::new(String::new());
+    if io::stdin().is_terminal() {
+        *value = rpassword::prompt_password("Invite › ").map_err(|e| e.to_string())?;
+    } else {
+        io::stdin().read_line(&mut value).map_err(|e| e.to_string())?;
+    }
+    Ok(value.trim().to_owned().into())
+}
+
+fn key(new: bool, file: Option<PathBuf>, parse: fn(&str) -> Result<Secret, String>) -> Result<Option<Secret>, String> {
+    let Some(file) = file else { return Ok(new.then(Secret::generate)) };
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    parse(&Zeroizing::new(text)).map(Some)
+}
+
+fn metadata(text: &str) -> Result<serde_json::Map<String, Value>, String> {
+    serde_json::from_str(text).map_err(|e| format!("Expected a JSON object for --fields. {e}"))
+}
+
+fn keys(node: &Nova, action: KeysAction) -> Result<Value, String> {
+    match action {
+        KeysAction::Export { file, mut only, unprotected, passphrase_stdin } => {
+            if only.is_empty() {
+                let keys = node.all_keys()?;
+                let unreadable = keys.iter().filter(|k| !k.readable).count();
+                if unreadable > 0 {
+                    eprintln!("nova-cli: Leaving out {unreadable} keys that cannot be read.");
+                }
+                only = keys.into_iter().filter(|k| k.readable).map(|k| k.id).collect();
+            }
+            let secret = if unprotected { None } else { Some(password(passphrase_stdin, true)?) };
+            let count = node.export_keys(&file, &only, secret.as_ref().map(|s| s.as_str()), false)?;
+            Ok(json!({"exported":count,"file":file}))
+        }
+        KeysAction::Import { file, unprotected, passphrase_stdin } => {
+            let backup = KeyBackup::read(&file)?;
+            let secret = if backup.encrypted() { Some(password(passphrase_stdin, false)?) } else { None };
+            let secret = secret.as_ref().map(|s| s.as_str());
+            // Without a keystore, signing keys keep the passphrase of the file.
+            Ok(json!(node.import_keys(&backup, secret, if unprotected { Some("") } else { secret })?))
+        }
+        KeysAction::Ask { name, state, passphrase_stdin } => {
+            let key = node.keys()?.into_iter().find(|k| k.name == name).ok_or("Signing key not found.")?;
+            let on = matches!(state, Switch::On);
+            if on == (key.protection == Protection::Hello) {
+                return Ok(json!(key));
+            }
+            if !on {
+                return Ok(json!(node.protect_key(&name, None, KeyLock::Keystore)?));
+            }
+            let locked = key.protection == Protection::Passphrase;
+            let secret = if locked { Some(password(passphrase_stdin, false)?) } else { None };
+            Ok(json!(node.protect_key(&name, secret.as_ref().map(|s| s.as_str()), KeyLock::Hello)?))
+        }
+    }
+}
+
+fn resolved(record: Option<nova_core::ResolvedEntry>) -> Result<Value, String> {
+    let record = record.ok_or("No such entry in the linked publication or history.")?;
+    let mut value = json!(record);
+    value["version_url"] = json!(record.version_url());
+    Ok(value)
+}
+
+fn run(mut args: Args) -> Result<Value, String> {
+    use Command::*;
+    let dir = match args.data_dir {
+        Some(dir) => dir,
+        None => nova_core::data_dir()?,
+    };
+    let mut node = Nova::open(dir)?;
+    if let Err(e) = node.use_keystore() {
+        if matches!(args.command, Keygen { .. } | Create { .. } | Keys { action: Some(KeysAction::Import { .. }) }) {
+            eprintln!(
+                "nova-cli: No system keystore, so keys without a passphrase are stored unencrypted. {}",
+                printable(&e)
+            );
+        }
+    }
+    let unreadable = node.unreadable_keys();
+    if unreadable > 0 {
+        eprintln!("nova-cli: {unreadable} keys cannot be read, so some indexes may be missing. See nova-cli keys.");
+    }
+    if let Resolve { url } = &args.command {
+        // Local publications and cached history can be read without starting discovery.
+        let local = node.resolve_url(url);
+        let offline = args.no_lan && args.no_internet && args.bootstrap.is_empty() && args.seed_port.is_none();
+        if local.is_ok()
+            || offline
+            || (nova_core::parse_url(url).is_none() && nova_core::parse_version_url(url).is_none())
+        {
+            return resolved(local?);
+        }
+    }
+    if let Follow { version: text, .. } | Replicate { index: text, .. } = &mut args.command {
+        *text = target(std::mem::take(text))?.to_string();
+    }
+    if let Peers { estimate: Some(value) } = &args.command {
+        node.set_peer_estimation(matches!(value, Switch::On))?;
+    }
+    if matches!(
+        args.command,
+        Serve
+            | Peers { .. }
+            | Follow { .. }
+            | Resolve { .. }
+            | Download { .. }
+            | Files { .. }
+            | Replicate { .. }
+            | Replication { action: ReplicationAction::Sync { .. } }
+            | Search { distributed: true, .. }
+            | Search { verify: true, .. }
+    ) || matches!(&args.command, Versions { index, version: Some(_), .. } if index.len() == 64)
+    {
+        let mut config = nova_core::DiscoveryConfig::from_env()?;
+        if !args.bootstrap.is_empty() {
+            config.bootstrap = args.bootstrap;
+        }
+        if let Some(port) = args.seed_port {
+            config.seed_port = port;
+        }
+        config.no_lan |= args.no_lan;
+        config.no_internet |= args.no_internet;
+        node.connect_with(config, |update| eprintln!("{}", printable(&json!({"updated":update}).to_string())))?;
+        if !matches!(args.command, Serve) {
+            std::thread::sleep(Duration::from_secs(args.wait));
+            let limit = Instant::now() + MEETING;
+            while node.is_meeting_peers() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let mut last = None;
+    let mut progress = |label: &str, done: u64, total: u64| {
+        if io::stderr().is_terminal()
+            && (done == total || last.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(500)))
+        {
+            eprintln!("{}  {done}/{total}", label.escape_debug());
+            last = Some(Instant::now());
+        }
+    };
+    match args.command {
+        Serve => {
+            println!("{}", json!({"peer_id":node.peer_id(),"data_dir":node.directory()}));
+            node.rebuild_search_dbs()?;
+            loop {
+                std::thread::park();
+            }
+        }
+        Peers { .. } => {
+            let mut result = json!({"peer_id":node.peer_id(),"peers":node.peers()});
+            if let Some(estimate) = node.peer_estimate() {
+                result["estimate"] = json!(estimate);
+            }
+            return Ok(result);
+        }
+        PeerId { generate, on_start } => {
+            return Ok(json!(if generate {
+                node.regenerate_peer_id()?
+            } else if let Some(state) = on_start {
+                node.set_new_peer_id_on_start(matches!(state, Switch::On))?
+            } else {
+                node.peer_identity()?
+            }));
+        }
+        Keys { action: None } => {
+            let keystore = node.keystore().map_or_else(|e| e, |()| "in use".into());
+            return Ok(json!({"keystore":keystore,"keys":node.all_keys()?}));
+        }
+        Keys { action: Some(action) } => return keys(&node, action),
+        Keygen { name, passphrase, passphrase_stdin, ask, unprotected } => {
+            let typed = passphrase || passphrase_stdin || !(ask || unprotected || node.keystore().is_ok());
+            let secret = if typed { Some(password(passphrase_stdin, true)?) } else { None };
+            let lock = match &secret {
+                Some(secret) => KeyLock::Passphrase(secret),
+                None if ask => KeyLock::Hello,
+                None => KeyLock::Keystore,
+            };
+            return Ok(json!(node.generate_locked_key(&name, lock)?));
+        }
+        Indexes => return Ok(json!({"own":node.indexes()?,"followed":node.followed()?})),
+        Create { name, private, encrypted, peering_key_file, encryption_key_file } => {
+            let keys = KeySet {
+                peering: key(private, peering_key_file, KeySet::parse_peering)?,
+                encryption: key(encrypted, encryption_key_file, KeySet::parse_encryption)?,
+            };
+            return Ok(json!(node.create_private_index(&name, &keys)?));
+        }
+        Invite { index, storage_only } => {
+            return Ok(json!({"invite":node.invite(&index, !storage_only)?.as_str()}));
+        }
+        IndexKeys { index } => {
+            let keys = node.index_keys(&index)?;
+            return Ok(json!({
+                "peering": keys.peering_text().as_ref().map(|k| k.as_str()),
+                "encryption": keys.encryption_text().as_ref().map(|k| k.as_str()),
+            }));
+        }
+        Rename { index, name } => return Ok(json!(node.rename_index(&index, &name)?)),
+        Delete { index } => node.delete_index(&index)?,
+        Remove { index, file } => node.remove_file(&index, file)?,
+        Add { index, paths, fields } => {
+            return Ok(json!(node.add_files(&index, &paths, &metadata(&fields)?)?));
+        }
+        AddIndex { index, indexes, fields } => {
+            return Ok(json!(node.add_indexes(&index, &indexes, &metadata(&fields)?)?));
+        }
+        AddFrom { index, source, file, path } => {
+            let held = node.add_entry(&index, &node.file(&source, file)?, path.as_deref())?;
+            return Ok(json!({"added":1,"stored":held}));
+        }
+        Import { index, paths, fields } => {
+            return Ok(json!(node.import_torrents(&index, &paths, &metadata(&fields)?)?));
+        }
+        Files { index, file } => {
+            let files = node.folder_files(&node.file(&index, file)?)?;
+            let rows: Vec<_> = files.iter().map(|f| json!({"path":f.path,"size":f.size,"root":f.root()})).collect();
+            return Ok(json!({"files":rows}));
+        }
+        Publish { index, key, passphrase_stdin } => {
+            let key = node.keys()?.into_iter().find(|k| k.name == key).ok_or("Signing key not found.")?;
+            let secret =
+                if key.protection == Protection::Passphrase { Some(password(passphrase_stdin, false)?) } else { None };
+            return Ok(json!(node.publish(&index, &key.name, secret.as_ref().map(|s| s.as_str()))?));
+        }
+        Fields { index, file, fields } => {
+            node.set_fields(&index, file, serde_json::from_str(&fields).map_err(|e| e.to_string())?)?
+        }
+        Versions { index, version, limit, offset } => {
+            let Some(version) = version else { return Ok(json!(node.versions(&index)?)) };
+            if version == "unpublished" {
+                return Ok(json!(node.unpublished_changes(&index, offset, limit)?));
+            }
+            let versions = node.versions(&index)?;
+            let found = versions.iter().find(|v| v.id == version || v.seq.to_string() == version);
+            let id = &found.ok_or("This index has no such version")?.id;
+            return Ok(json!(node.version_changes(&index, id, offset, limit)?));
+        }
+        Jsonld { index } => {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            node.write_jsonld(&index, &mut out)?;
+            std::io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+            return Ok(Value::Null);
+        }
+        Shapes { index } => return Ok(node.index_config(&index)?.shapes()),
+        Context { index } => return Ok(node.index_config(&index)?.context()),
+        Related { index, file } => return Ok(json!(node.related(&node.file(&index, file)?)?)),
+        Resolve { url } => return resolved(node.resolve_url(&url)?),
+        Sparql { query, index } => return node.sparql(index.as_deref(), &query),
+        Configure { index, schema, depth, semantics, vocabulary, context } => {
+            let mut config = node.index_config(&index)?;
+            let change =
+                schema.is_some() || depth.is_some() || semantics.is_some() || vocabulary.is_some() || context.is_some();
+            if let Some(source) = vocabulary {
+                node.import_vocabulary(&index, &source, &mut config)?;
+            }
+            if let Some(json) = semantics {
+                config.semantics = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            }
+            if let Some(d) = depth {
+                config.depth = d
+            }
+            if let Some(json) = schema {
+                config.schema = serde_json::from_str(&json).map_err(|e| e.to_string())?
+            }
+            if let Some(json) = context {
+                config.import_context(&serde_json::from_str(&json).map_err(|e| e.to_string())?)?;
+            }
+            if change {
+                node.configure(&index, &config)?
+            }
+            return Ok(json!(config));
+        }
+        Replicate {
+            mut index,
+            budget,
+            prefix,
+            metadata_only,
+            content_only,
+            full,
+            target,
+            group,
+            domain,
+            member,
+            no_follow,
+            no_prioritize,
+            trust,
+        } => {
+            let policy = Policy {
+                target: target.unwrap_or(Policy::default_target(group.is_some())),
+                group: group.map(|name| nova_core::replication::PreservationGroup {
+                    name,
+                    domain: domain.unwrap_or_default(),
+                    members: member,
+                }),
+                metadata: !content_only,
+                content: !metadata_only,
+                follow: !no_follow,
+                prioritize: !no_prioritize,
+                budget: match budget {
+                    Some(s) => Some(bytes(&s)?),
+                    None if full || !prefix.is_empty() => None,
+                    None => Some(1_000_000_000),
+                },
+                prefixes: prefix,
+            };
+            policy.validate()?;
+            if let Some(k) = node.followed()?.iter().find(|k| k.index_id == index || k.version == index) {
+                if trust.is_some_and(|s| s != k.signer) {
+                    return Err("Signer mismatch".into());
+                }
+                index = k.index_id.clone();
+            } else {
+                match node.follow_for_replication(&index, trust.as_deref())? {
+                    FetchOutcome::Done { index: i } => index = i.index_id,
+                    FetchOutcome::NeedsTrust { signer, .. } => {
+                        return Err(format!("Verify signer before repeating with --trust {signer}"))
+                    }
+                }
+            }
+            return Ok(json!(node.replicate(&index, policy)?));
+        }
+        Replication { action } => {
+            match action {
+                ReplicationAction::Status => {}
+                ReplicationAction::Limit { size } => {
+                    node.replication_limit(if size == "off" { None } else { Some(bytes(&size)?) })?
+                }
+                ReplicationAction::Remove { index } => node.remove_replication(&index)?,
+                ReplicationAction::Leave { index, cancel } => node.leave_group(&index, !cancel)?,
+                ReplicationAction::Sync { index } => {
+                    let status = node
+                        .replication_status()?
+                        .datasets
+                        .into_iter()
+                        .find(|s| s.index_id == index)
+                        .ok_or("Unknown allocation")?;
+                    node.replicate(&index, status.policy)?;
+                }
+            }
+            return Ok(json!(node.replication_status()?));
+        }
+        Follow { version, trust, light } => {
+            let result = if light {
+                node.fetch_light(&version, trust.as_deref())?
+            } else {
+                node.fetch(&version, trust.as_deref(), |done, total| progress("Manifests", done, total))?
+            };
+            if let FetchOutcome::NeedsTrust { signer, .. } = result {
+                return Err(format!(
+                    "Unknown signer. Verify this public key with the publisher before repeating with --trust {signer}"
+                ));
+            }
+            return Ok(json!(result));
+        }
+        Unfollow { index } => node.unfollow(&index)?,
+        Search { query, index, limit, offset, distributed, verify, at } => {
+            let mode = if distributed {
+                SearchMode::Distributed
+            } else if verify {
+                SearchMode::Verify
+            } else {
+                SearchMode::Local
+            };
+            return Ok(json!(node.search_at(index.as_deref(), &query, limit, offset, mode, at.as_deref())?));
+        }
+        Download { index, file, output, only } => {
+            let hit = node.file(&index, file)?;
+            let paths = node.download(&hit, &only, output.as_deref(), |p| progress(&p.name, p.done, p.total))?;
+            return Ok(json!({"paths":paths}));
+        }
+        PrivateOnly { state } => {
+            if let Some(state) = state {
+                node.set_private_peers_only(matches!(state, Switch::On))?;
+            }
+            return Ok(json!({"private_only":node.private_peers_only()?}));
+        }
+        Bandwidth { download, upload } => {
+            let mut limits = node.bandwidth()?;
+            for (text, limit) in [(download, &mut limits.download), (upload, &mut limits.upload)] {
+                if let Some(text) = text {
+                    *limit = if text.eq_ignore_ascii_case("off") { None } else { Some(bytes(&text)?) };
+                }
+            }
+            node.set_bandwidth(limits)?;
+            return Ok(json!(limits));
+        }
+        Settings => return Ok(json!(node.extensions()?)),
+        Bridge { id, state } => {
+            node.set_extension(&id, matches!(state, Switch::On))?;
+            return Ok(json!(node.extensions()?));
+        }
+        ImportSource { index, locator, name, size, blake3 } => {
+            return Ok(json!(node.import_source(&index, &locator, &name, size, &blake3)?));
+        }
+        AttachSource { index, file, locator, path } => {
+            node.attach_source(&index, file, path.as_deref(), &locator)?;
+            return Ok(json!({"attached":true}));
+        }
+        Usenet { state } => {
+            node.set_extension(nova_core::USENET, matches!(state, Switch::On))?;
+            return Ok(json!(node.extensions()?));
+        }
+        ImportNzb { index, nzb, number, name, size, blake3 } => {
+            return Ok(json!(node.import_nzb(&index, &nzb, number, &name, size, &blake3)?));
+        }
+        AttachNzb { index, file, nzb, number, path } => {
+            node.attach_nzb(&index, file, path.as_deref(), &nzb, number)?;
+            return Ok(json!({"attached":true}));
+        }
+        Bittorrent { state, seed } => {
+            let on = matches!(state, Switch::On);
+            if seed {
+                node.set_option(BITTORRENT, SEED, on)?;
+            } else {
+                node.set_extension(BITTORRENT, on)?;
+            }
+            return Ok(json!(node.extensions()?));
+        }
+        History { clear: true } => node.clear_history(&[])?,
+        History { clear: false } => return Ok(json!(node.history()?)),
+    }
+    Ok(json!({"ok":true}))
+}
+
+fn main() -> std::process::ExitCode {
+    let args = Args::parse();
+    let streaming = matches!(args.command, Command::Jsonld { .. });
+    match run(args) {
+        Ok(_) if streaming => std::process::ExitCode::SUCCESS,
+        Ok(result) => {
+            println!("{}", printable(&serde_json::to_string_pretty(&result).unwrap()));
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("nova-cli: {}", printable(&e));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn remote_text_cannot_drive_the_terminal() {
+    let name = "a\u{1b}[2J\u{9b}1m\u{202e}gpj\n\u{7f}é";
+    let shown = printable(&serde_json::to_string_pretty(&json!({ "name": name })).unwrap());
+    assert!(!shown.chars().any(|c| c != '\n' && nova_core::is_deceptive(c)));
+    assert_eq!(serde_json::from_str::<Value>(&shown).unwrap()["name"], name);
+    assert_eq!(printable("x\u{1b}]0;y\u{7}\nz"), "x\\u001b]0;y\\u0007\nz");
+}

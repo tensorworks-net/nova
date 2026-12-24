@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="nova.css">
+<style>
+  body { overflow: hidden; background: #000; }
+  video { display: block; width: 100%; height: 100%; }
+  .nova-note { height: 100%; background: #fff; }
+</style>
+<video controls autoplay playsinline controlslist="nodownload noremoteplayback"></video>
+<script src="nova.js"></script>
+<script>
+  const video = document.querySelector("video");
+  video.onerror = () => nova.failed("This device cannot play this format.");
+  nova.play(video);
+</script>

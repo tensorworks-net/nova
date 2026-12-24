@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="nova.css">
+<style>
+  body { display: grid; grid-template: auto auto 1fr auto / 100%; }
+  header { display: flex; gap: 8px; padding: 12px 16px 8px; }
+  select, button, textarea { font: inherit; color: inherit; background: #fff; border: 1px solid #c3cad6; border-radius: 4px; }
+  select, button { height: 28px; padding: 0 8px; }
+  select { flex: 1; min-width: 0; }
+  button { width: 64px; }
+  textarea { display: block; width: calc(100% - 32px); margin: 0 16px 12px; padding: 5px 8px; resize: vertical; font: 12.5px/1.5 Consolas, "Cascadia Mono", "DejaVu Sans Mono", monospace; }
+  section { overflow: auto; border-top: 1px solid var(--line); }
+  table { border-collapse: collapse; white-space: nowrap; }
+  th, td { padding: 4px 12px 4px 16px; border-bottom: 1px solid var(--line); text-align: left; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+  th { position: sticky; top: 0; background: var(--page); font-weight: 600; }
+  td.number { text-align: right; font-variant-numeric: tabular-nums; }
+  td.none { color: var(--muted); }
+  pre { margin: 0; padding: 12px 16px; font: 12.5px/1.5 Consolas, "Cascadia Mono", "DejaVu Sans Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  footer { padding: 6px 16px; border-top: 1px solid var(--line); color: var(--muted); }
+</style>
+<header>
+  <select aria-label="Table"></select>
+  <button id="run">Run</button>
+</header>
+<textarea rows="2" spellcheck="false" aria-label="SQL"></textarea>
+<section></section>
+<footer></footer>
+<script src="nova.js"></script>
+<script type="module" src="main.js"></script>

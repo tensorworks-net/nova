@@ -1,0 +1,5 @@
+{
+  "name": "SQLite databases",
+  "types": ["application/vnd.sqlite3", "application/x-sqlite3", "application/sqlite3", "*+sqlite3"],
+  "extensions": ["db", "db3", "sqlite", "sqlite3", "gpkg", "mbtiles"]
+}

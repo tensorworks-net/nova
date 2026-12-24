@@ -1,0 +1,4 @@
+{"case":"outside_table","mode":"blind","ms":930.709358,"peers":256,"received":false,"requests":256}
+{"case":"outside_table","mode":"find","ms":99.731,"peers":256,"received":true,"requests":3}
+{"case":"outside_table","mode":"empty","ms":51.763011,"peers":0,"received":true,"requests":1}
+{"bytes":2097152,"case":"split_download","metadata":5,"ms":444.087381,"peers":256,"publisher":false,"range_requests":6,"setup":5,"table":1024}

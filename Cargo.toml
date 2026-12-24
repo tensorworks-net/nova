@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/nova-core", "crates/nova-cli", "crates/nova-desktop", "scale"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Evan Jacobs"]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+nova-core = { path = "crates/nova-core" }
+serde_json = "1"
+zeroize = "1"
+
+[profile.dev]
+debug = 0
+
+# The scale tests replay full simulations.
+[profile.dev.package.nova-scale]
+opt-level = 3
+
+# Keep debug encryption within network timeouts.
+[profile.dev.package.snow]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+
+# Passphrases are meant to be slow, but not that slow.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

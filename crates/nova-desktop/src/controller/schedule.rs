@@ -1,0 +1,263 @@
+//! A shared queue for desktop transfers. Equal-priority downloads run together.
+//! Each folder has one worker and its own ordered set of unfinished files.
+use super::{Bus, Event};
+use crate::view::{Action, Priority};
+use nova_core::{DownloadCancel, FileEntry, DOWNLOAD_CANCELLED};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Settings {
+    pub paused: bool,
+    pub priority: Priority,
+}
+
+impl Settings {
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Pause => self.paused = true,
+            Action::Resume => self.paused = false,
+            Action::Priority(p) | Action::FilePriority(p) => self.priority = p,
+            _ => (),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Job {
+    download: bool,
+    settings: Settings,
+    files: HashMap<String, Settings>,
+    revision: u64,
+    // All remaining files are individually paused.
+    blocked: bool,
+    queued: bool,
+    attempt: Option<(String, DownloadCancel)>,
+}
+
+#[derive(Default)]
+struct State {
+    paused: bool,
+    jobs: BTreeMap<u64, Job>,
+}
+
+impl State {
+    fn schedule(&mut self) {
+        let highest = self
+            .jobs
+            .values()
+            .filter(|j| j.download && !j.settings.paused && !j.blocked)
+            .map(|j| j.settings.priority)
+            .max();
+        for job in self.jobs.values_mut() {
+            job.queued = job.download && highest.is_some_and(|p| p > job.settings.priority);
+            if self.paused || job.settings.paused || job.queued {
+                if let Some((_, token)) = job.attempt.take() {
+                    token.cancel();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+#[derive(Default, Clone)]
+pub struct Queue(Arc<Shared>);
+
+#[derive(Default, Clone, Copy)]
+pub struct Status {
+    pub settings: Settings,
+    pub held: Option<&'static str>,
+}
+
+impl Queue {
+    fn change(&self, f: impl FnOnce(&mut State)) {
+        let mut state = self.0.state.lock().unwrap();
+        f(&mut state);
+        state.schedule();
+        self.0.wake.notify_all();
+    }
+
+    pub fn register(&self, id: u64, download: bool, files: HashMap<String, Settings>) {
+        self.change(|s| {
+            s.jobs.insert(id, Job { download, files, ..Default::default() });
+        });
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.change(|s| {
+            s.jobs.remove(&id);
+        });
+    }
+
+    pub fn all_action(&self) -> Action {
+        if self.0.state.lock().unwrap().paused {
+            Action::ResumeAll
+        } else {
+            Action::PauseAll
+        }
+    }
+
+    pub fn pause_all(&self, paused: bool) {
+        self.change(|s| s.paused = paused);
+    }
+
+    pub fn edit(&self, id: u64, path: Option<&str>, action: Action) {
+        self.change(|s| {
+            let Some(job) = s.jobs.get_mut(&id) else { return };
+            if let Some(path) = path {
+                let previous = job.files.get(path).copied().unwrap_or_default();
+                let mut new = previous;
+                new.apply(action);
+                if new == previous {
+                    return;
+                }
+                job.files.insert(path.to_owned(), new);
+                job.revision += 1;
+                if action == Action::Resume {
+                    job.blocked = false;
+                }
+                // Leave an unrelated in-flight file alone unless another file takes precedence.
+                if let Some((current, token)) = &job.attempt {
+                    let priority = job.files.get(current).copied().unwrap_or_default().priority;
+                    if (current == path && (new.paused || new.priority < previous.priority))
+                        || (current != path && !new.paused && new.priority > priority)
+                    {
+                        token.cancel();
+                    }
+                }
+            } else {
+                job.settings.apply(action);
+                if action == Action::Resume && job.blocked {
+                    job.files.values_mut().for_each(|f| f.paused = false);
+                    job.revision += 1;
+                    job.blocked = false;
+                }
+            }
+        });
+    }
+
+    /// Read a folder's overrides once, outside the loop over its files.
+    pub fn files(&self, id: u64) -> HashMap<String, Settings> {
+        self.0.state.lock().unwrap().jobs.get(&id).map(|j| j.files.clone()).unwrap_or_default()
+    }
+
+    pub fn status(&self, id: u64, path: Option<&str>) -> Status {
+        let state = self.0.state.lock().unwrap();
+        let Some(job) = state.jobs.get(&id) else { return Status::default() };
+        let mut settings = match path {
+            Some(path) => job.files.get(path).copied().unwrap_or_default(),
+            None => job.settings,
+        };
+        settings.paused |= path.is_none() && job.blocked;
+        let held = if state.paused || job.settings.paused || settings.paused {
+            Some("Paused")
+        } else if job.queued {
+            Some("Queued")
+        } else {
+            None
+        };
+        Status { settings, held }
+    }
+
+    /// Index and preservation workers yield at their existing progress checkpoints.
+    pub fn wait(&self, id: u64) {
+        let Shared { state: lock, wake } = &*self.0;
+        let mut state = lock.lock().unwrap();
+        while state.jobs.get(&id).is_some_and(|j| state.paused || j.settings.paused || j.queued) {
+            state = wake.wait(state).unwrap();
+        }
+    }
+
+    pub fn worker(&self, id: u64, cancel: DownloadCancel, bus: Bus) -> Worker {
+        Worker { queue: self.clone(), id, cancel, bus, revision: None, order: vec![] }
+    }
+}
+
+pub struct Worker {
+    queue: Queue,
+    id: u64,
+    cancel: DownloadCancel,
+    bus: Bus,
+    revision: Option<u64>,
+    order: Vec<usize>,
+}
+
+impl Worker {
+    pub fn next(&mut self, rows: &[FileEntry], pending: &BTreeSet<usize>) -> Result<(usize, DownloadCancel), String> {
+        let Shared { state: lock, wake } = &*self.queue.0;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(DOWNLOAD_CANCELLED.into());
+            }
+            let paused = state.paused;
+            let job = state.jobs.get_mut(&self.id).ok_or(DOWNLOAD_CANCELLED)?;
+            if self.revision != Some(job.revision) {
+                let settings =
+                    |i: usize| rows[i].path.as_ref().and_then(|p| job.files.get(p)).copied().unwrap_or_default();
+                self.order = pending.iter().copied().filter(|&i| !settings(i).paused).collect();
+                self.order.sort_by_key(|&i| std::cmp::Reverse(settings(i).priority));
+                self.order.reverse();
+                self.revision = Some(job.revision);
+            }
+            while self.order.last().is_some_and(|i| !pending.contains(i)) {
+                self.order.pop();
+            }
+            if self.order.is_empty() && !job.blocked {
+                job.blocked = true;
+                state.schedule();
+                wake.notify_all();
+                self.bus.send(Event::Schedule);
+                continue;
+            }
+            if !paused && !job.settings.paused && !job.queued {
+                if let Some(&i) = self.order.last() {
+                    let token = self.cancel.child_token();
+                    job.attempt = Some((rows[i].path.clone().unwrap_or_default(), token.clone()));
+                    return Ok((i, token));
+                }
+            }
+            state = wake.wait(state).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_highest_runnable_tier_runs_and_cancel_wakes_waiters() {
+        let queue = Queue::default();
+        let bus = Bus(Arc::new(|_| {}));
+        let cancel = DownloadCancel::new();
+        let mut worker = queue.worker(1, cancel.clone(), bus);
+        queue.register(1, true, HashMap::new());
+        queue.register(2, true, HashMap::new());
+        let pending = BTreeSet::from([0]);
+        let rows = [FileEntry::default()];
+        let (_, attempt) = worker.next(&rows, &pending).unwrap();
+        queue.edit(2, None, Action::Priority(Priority::High));
+        assert!(attempt.is_cancelled());
+        assert!(!cancel.is_cancelled());
+        assert_eq!(queue.status(1, None).held, Some("Queued"));
+        queue.edit(2, None, Action::Pause);
+        assert_eq!(queue.status(1, None).held, None);
+        let (_, resumed) = worker.next(&rows, &pending).unwrap();
+        queue.edit(2, None, Action::Resume);
+        assert!(resumed.is_cancelled());
+        queue.remove(2);
+        assert_eq!(queue.status(1, None).held, None);
+        queue.pause_all(true);
+        let thread = std::thread::spawn(move || worker.next(&rows, &pending));
+        cancel.cancel();
+        queue.remove(1);
+        assert_eq!(thread.join().unwrap().unwrap_err(), DOWNLOAD_CANCELLED);
+    }
+}

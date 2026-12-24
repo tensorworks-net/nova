@@ -1,0 +1,4 @@
+{"case": "sample", "wait_seconds": 1, "members": 24, "observed": 8, "lan": false}
+{"case": "sample", "wait_seconds": 3, "members": 24, "observed": 14, "lan": false}
+{"case": "sample", "wait_seconds": 9, "members": 24, "observed": 21, "lan": false}
+{"case": "sample", "wait_seconds": 21, "members": 24, "observed": 24, "lan": false}

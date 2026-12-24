@@ -1,0 +1,8 @@
+{"batch": 5000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 13491.448991000001, "transactions": 30, "cache": "default", "run": 1}
+{"batch": 50000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 13683.000411, "transactions": 3, "cache": "default", "run": 1}
+{"batch": 5000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 12410.395809000001, "transactions": 30, "cache": "64MiB", "run": 1}
+{"batch": 50000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 11384.191684, "transactions": 3, "cache": "64MiB", "run": 1}
+{"batch": 5000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 12401.5595, "transactions": 30, "cache": "default", "run": 2}
+{"batch": 50000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 12726.864436, "transactions": 3, "cache": "default", "run": 2}
+{"batch": 5000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 14442.533669, "transactions": 30, "cache": "64MiB", "run": 2}
+{"batch": 50000, "bytes": 77611008, "case": "import_batch", "files": 150000, "ms": 13401.738006, "transactions": 3, "cache": "64MiB", "run": 2}

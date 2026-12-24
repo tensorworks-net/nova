@@ -1,0 +1,475 @@
+//! What is below a list: the files, metadata and details of the selected entry.
+use super::form::{dress, Typed};
+use super::kit::*;
+use super::table::{Cell, Hooks, Key, Lead, Look, Table, LIST};
+use super::{row_menu, DownloadOptions};
+use crate::controller::{Bus, Event};
+use crate::detail::{Chosen, Detail, Shared, Tab, Tree};
+use crate::metadata::{Act as Field, Shown, FIELD_COLUMNS};
+use crate::view::{Action, Tone};
+use objc2::rc::Retained;
+use objc2_app_kit::*;
+use objc2_foundation::*;
+use std::cell::{Cell as Value, RefCell};
+use std::rc::Rc;
+
+const HEAD: f64 = 34.;
+pub const LOWER: f64 = 130.;
+const STEP: f64 = 16.;
+
+pub fn icon(folder: bool) -> &'static str {
+    if folder {
+        "folder"
+    } else {
+        "doc"
+    }
+}
+
+/// What the pane needs from the window.
+pub struct Links {
+    pub bus: Bus,
+    pub options: DownloadOptions,
+    /// The selected row of the list above.
+    pub selected: Box<dyn Fn() -> Option<usize>>,
+    /// Search the list above.
+    pub search: Box<dyn Fn(&str)>,
+}
+
+pub struct Pane {
+    pub panel: Retained<Area>,
+    /// Buttons for the selected entry, beside the tabs.
+    pub buttons: Retained<NSStackView>,
+    tabs: Retained<NSSegmentedControl>,
+    filter: Retained<NSSearchField>,
+    watch: RefCell<Option<Retained<Typed>>>,
+    files: Table,
+    fields: Table,
+    text: Retained<NSTextView>,
+    text_frame: Retained<NSScrollView>,
+    message: Retained<NSStackView>,
+    note: Retained<NSTextField>,
+    spinner: Retained<NSProgressIndicator>,
+    detail: RefCell<Option<Shared>>,
+    chosen: Value<Chosen>,
+    /// The tabs on the screen.
+    shown: RefCell<Vec<Tab>>,
+    /// The nodes of the tree in the list.
+    nodes: RefCell<Vec<u32>>,
+    /// The metadata in the table.
+    listed: RefCell<Vec<Shown>>,
+    links: Links,
+}
+
+impl Pane {
+    pub fn new(links: Links) -> Rc<Self> {
+        let panel = Area::new(None, None);
+        let head = line(6.);
+        let tabs = NSSegmentedControl::new(main());
+        tabs.setFont(Some(&font(SMALL)));
+        head.addArrangedSubview(&tabs);
+        head.addArrangedSubview(&spring());
+        let filter = NSSearchField::new(main());
+        dress(&filter);
+        filter.setPlaceholderString(Some(&ns("Filter files")));
+        width(&filter, 180.);
+        head.addArrangedSubview(&filter);
+        let buttons = line(5.);
+        head.addArrangedSubview(&buttons);
+        height(&head, HEAD);
+        let body = Area::new(Some(0xffffff), Some(BORDER));
+        let all = column(0.);
+        add_wide(&all, &head);
+        add_wide(&all, &body);
+        body.setContentHuggingPriority_forOrientation(1., NSLayoutConstraintOrientation::Vertical);
+        inside(&panel, &all, [0.; 4]);
+        panel.heightAnchor().constraintGreaterThanOrEqualToConstant(LOWER).setActive(true);
+
+        let columns = [("Name", 270.), ("Size", 100.), ("Progress", 178.), ("Priority", 96.)];
+        let files = Table::new(&columns, LIST, Hooks::default());
+        files.title_columns(columns.map(|(name, _)| name));
+        let columns = [(FIELD_COLUMNS[0], 190.), (FIELD_COLUMNS[1], 350.)];
+        let fields = Table::new(&columns, Look { grow: 1, ..LIST }, Hooks::default());
+        let (text, text_frame) = reader("", false);
+        for frame in [&files.frame, &fields.frame, &text_frame] {
+            inside(&body, frame, [1.; 4]);
+        }
+        let message = line(8.);
+        let spinner = NSProgressIndicator::new(main());
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        let note = label("", SMALL, MUTED);
+        message.addArrangedSubview(&spinner);
+        message.addArrangedSubview(&note);
+        body.addSubview(&message);
+        message.centerXAnchor().constraintEqualToAnchor(&body.centerXAnchor()).setActive(true);
+        message.centerYAnchor().constraintEqualToAnchor(&body.centerYAnchor()).setActive(true);
+
+        let pane = Rc::new(Self {
+            panel,
+            buttons,
+            tabs,
+            filter,
+            watch: RefCell::default(),
+            files,
+            fields,
+            text,
+            text_frame,
+            message,
+            note,
+            spinner,
+            detail: RefCell::default(),
+            chosen: Value::default(),
+            shown: RefCell::default(),
+            nodes: RefCell::default(),
+            listed: RefCell::default(),
+            links,
+        });
+        pane.connect();
+        pane.connect_files();
+        pane.connect_fields();
+        pane.changed();
+        pane.layout();
+        pane
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        on(&self.tabs, move || {
+            let Some(pane) = weak.upgrade() else { return };
+            let at = usize::try_from(pane.tabs.selectedSegment()).unwrap_or_default();
+            let tab = pane.shown.borrow().get(at).copied();
+            let detail = pane.detail.borrow().clone();
+            if let Some((tab, detail)) = tab.zip(detail) {
+                pane.chosen.set(pane.chosen.get().choose(&detail.borrow(), tab));
+            }
+            pane.layout();
+        });
+        let weak = Rc::downgrade(self);
+        let watch = Typed::search(&self.filter, move |query| {
+            let Some(pane) = weak.upgrade() else { return };
+            pane.with_tree(|tree| tree.filter(&query));
+            pane.fill(true);
+        });
+        self.watch.replace(Some(watch));
+    }
+
+    fn node(&self, row: usize) -> Option<usize> {
+        self.nodes.borrow().get(row).map(|n| *n as usize)
+    }
+
+    fn id(&self) -> Option<u64> {
+        self.detail.borrow().as_ref().map(|d| d.borrow().id)
+    }
+
+    fn connect_files(self: &Rc<Self>) {
+        let own = || Rc::downgrade(self);
+        self.files.hook(|hooks| {
+            let weak = own();
+            hooks.cell = Box::new(move |row, col| {
+                let cell = weak.upgrade().and_then(|pane| {
+                    let n = pane.node(row)?;
+                    pane.with_tree(|tree| file_cell(tree, n, col))
+                });
+                cell.unwrap_or_default()
+            });
+            let weak = own();
+            hooks.tone = Box::new(move |row| {
+                let saved = weak.upgrade().and_then(|pane| {
+                    let n = pane.node(row)?;
+                    pane.with_tree(|tree| tree.state(n).is_some())
+                });
+                if saved == Some(true) {
+                    Tone::Green
+                } else {
+                    Tone::Plain
+                }
+            });
+            let weak = own();
+            hooks.press = Box::new(move |row, lead| {
+                let Some((pane, n)) = weak.upgrade().and_then(|pane| Some((pane.clone(), pane.node(row)?))) else {
+                    return;
+                };
+                match lead {
+                    Lead::Arrow(open) => pane.open(n, !open),
+                    _ => pane.toggle(n),
+                }
+            });
+            let weak = own();
+            hooks.open = Box::new(move |row| {
+                let Some((pane, n)) = weak.upgrade().and_then(|pane| Some((pane.clone(), pane.node(row)?))) else {
+                    return;
+                };
+                match pane.with_tree(|tree| (tree.is_dir(n), tree.is_open(n))) {
+                    Some((true, open)) => pane.open(n, !open),
+                    Some(_) => pane.run(n, Action::Reveal),
+                    None => (),
+                }
+            });
+            let weak = own();
+            hooks.key = Box::new(move |key, row| {
+                let Some((pane, n)) = weak.upgrade().and_then(|pane| Some((pane.clone(), pane.node(row)?))) else {
+                    return false;
+                };
+                match key {
+                    Key::Space => pane.toggle(n),
+                    Key::Left => pane.open(n, false),
+                    Key::Right => pane.open(n, true),
+                    Key::Copy => copy(&pane.with_tree(|tree| tree.name(n).to_owned()).unwrap_or_default()),
+                    _ => return false,
+                }
+                true
+            });
+            let weak = own();
+            hooks.menu = Box::new(move |row| {
+                let pane = weak.upgrade()?;
+                let (n, id) = (pane.node(row)?, pane.id());
+                let actions = pane.with_tree(|tree| tree.actions(n))?;
+                let add = pane.detail.borrow().as_ref().map(|d| d.borrow().add_options(n)).unwrap_or_default();
+                let weak = weak.clone();
+                let run = move |action| {
+                    // Another entry may be shown by now.
+                    if let Some(pane) = weak.upgrade().filter(|pane| pane.id() == id) {
+                        pane.run(n, action);
+                    }
+                };
+                let menu = row_menu(&actions, &pane.links.options.borrow(), &add, run);
+                Some(menu)
+            });
+        });
+    }
+
+    fn run(&self, n: usize, action: Action) {
+        if let Some(id) = self.id() {
+            self.links.bus.send(Event::Node(id, n, action));
+        }
+    }
+
+    /// The table of the metadata tab.
+    fn connect_fields(self: &Rc<Self>) {
+        let own = || Rc::downgrade(self);
+        self.fields.hook(|hooks| {
+            let weak = own();
+            hooks.cell = Box::new(move |row, col| {
+                let Some((shown, _)) = weak.upgrade().and_then(|pane| pane.field(row)) else {
+                    return Cell::default();
+                };
+                match col {
+                    0 => {
+                        let tip = format!("{}\n{}", shown.name, shown.property);
+                        Cell { tip: (!shown.property.is_empty()).then_some(tip), ..Cell::text(shown.name) }
+                    }
+                    _ => {
+                        let line = shown.line();
+                        Cell { tip: (line != shown.value).then_some(shown.value), ..Cell::text(line) }
+                    }
+                }
+            });
+            let weak = own();
+            hooks.open = Box::new(move |row| {
+                let Some(pane) = weak.upgrade() else { return };
+                if let Some((shown, own)) = pane.field(row) {
+                    pane.act(&shown, shown.main(own));
+                }
+            });
+            let weak = own();
+            hooks.key = Box::new(move |key, row| {
+                let field = weak.upgrade().and_then(|pane| pane.field(row)).filter(|_| key == Key::Copy);
+                field.map(|(shown, _)| copy(&shown.value)).is_some()
+            });
+            let weak = own();
+            hooks.menu = Box::new(move |row| {
+                let (shown, own) = weak.upgrade()?.field(row)?;
+                let menu = menu("");
+                for act in shown.acts(own) {
+                    let (weak, shown) = (weak.clone(), shown.clone());
+                    menu.addItem(&item(act.label(), move || {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.act(&shown, act);
+                        }
+                    }));
+                }
+                Some(menu)
+            });
+        });
+    }
+
+    fn act(&self, shown: &Shown, act: Field) {
+        match act {
+            Field::Open => self.links.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
+            Field::Copy => copy(&shown.value),
+            Field::CopyUrl => copy(&shown.urls.join("\n")),
+            Field::Search => (self.links.search)(shown.query.as_deref().unwrap_or_default()),
+            Field::Edit => self.links.bus.send(Event::Run(Action::Fields, (self.links.selected)())),
+        }
+    }
+
+    /// A row of metadata, and whether it can be edited.
+    fn field(&self, row: usize) -> Option<(Shown, bool)> {
+        let detail = self.detail.borrow();
+        let detail = detail.as_ref()?.borrow();
+        Some((detail.metadata.get(row)?.clone(), detail.own))
+    }
+
+    fn with_tree<T>(&self, run: impl FnOnce(&mut Tree) -> T) -> Option<T> {
+        let detail = self.detail.borrow();
+        let mut detail = detail.as_ref()?.borrow_mut();
+        detail.tree_mut().map(run)
+    }
+
+    fn toggle(&self, n: usize) {
+        self.with_tree(|tree| tree.toggle(n));
+        self.files.refresh();
+    }
+
+    fn open(&self, n: usize, open: bool) {
+        if self.with_tree(|tree| tree.is_dir(n) && tree.is_open(n) != open) == Some(true) {
+            self.with_tree(|tree| tree.open(n, open));
+            self.fill(false);
+        }
+    }
+
+    /// List the tree again. The selected node stays selected.
+    fn fill(&self, from_start: bool) {
+        let picked = self.files.picked().and_then(|row| self.node(row));
+        let nodes = self.with_tree(|tree| tree.visible()).unwrap_or_default();
+        let picked = picked.filter(|_| !from_start).and_then(|n| nodes.iter().position(|m| *m as usize == n));
+        let (count, top) = (nodes.len(), (!from_start).then(|| self.files.top()));
+        self.nodes.replace(nodes);
+        self.files.show(count, picked, top);
+    }
+
+    pub fn set(&self, detail: Option<Shared>) {
+        self.detail.replace(detail);
+        self.filter.setStringValue(&ns(""));
+        self.fill(true);
+        self.changed();
+        self.layout();
+    }
+
+    /// Whether the text was replaced.
+    fn set_details(&self, text: &str) -> bool {
+        let differs = self.text.string().to_string() != text;
+        if differs {
+            self.text.setString(&ns(text));
+        }
+        differs
+    }
+
+    pub fn changed(&self) {
+        let moved = {
+            let shared = self.detail.borrow();
+            let detail = shared.as_ref().map(|d| d.borrow());
+            let text = detail.as_ref().map_or_else(String::new, |d| d.text(d.tab(self.chosen.get())));
+            if self.set_details(&text) {
+                self.text.scrollRangeToVisible(NSRange::new(0, 0));
+            }
+            // Rows that stay keep the selection and the scroll position.
+            let rows = detail.as_ref().map_or(vec![], |d| d.metadata.clone());
+            set_text(&self.note, detail.as_ref().map_or("Nothing selected", |d| d.note(self.chosen.get())));
+            let tabs = detail.as_ref().map(|d| d.tabs().map(|(tab, _)| tab).collect::<Vec<_>>());
+            drop(detail);
+            drop(shared);
+            if *self.listed.borrow() != rows {
+                let count = rows.len();
+                self.listed.replace(rows);
+                self.fields.show(count, None, None);
+            }
+            tabs.is_some_and(|tabs| tabs != *self.shown.borrow())
+        };
+        // The files can have arrived.
+        if self.with_tree(|tree| tree.visible()).unwrap_or_default() != *self.nodes.borrow() {
+            self.fill(false);
+        }
+        self.files.refresh();
+        if moved {
+            self.layout();
+        }
+    }
+
+    pub fn download(&self) {
+        self.files.refresh();
+        let text = self.detail.borrow().as_ref().and_then(|detail| {
+            let d = detail.borrow();
+            (d.tab(self.chosen.get()) == Tab::Details).then(|| d.text(Tab::Details))
+        });
+        if let Some(text) = text {
+            self.set_details(&text);
+        }
+    }
+
+    fn layout(&self) {
+        // Showing a tab can move the focus and with it the selection, which reads the detail again.
+        let (tab, tabs, fields, tree, loading, folder, text) = {
+            let detail = self.detail.borrow();
+            let detail = detail.as_ref().map(|d| d.borrow());
+            let is = |test: fn(&Detail) -> bool| detail.as_ref().is_some_and(|d| test(d));
+            if let Some(d) = &detail {
+                set_text(&self.note, d.note(self.chosen.get()));
+            }
+            (
+                detail.as_ref().map(|d| d.tab(self.chosen.get())),
+                detail.as_ref().map_or(vec![], |d| d.tabs().collect()),
+                is(|d| !d.metadata.is_empty()),
+                is(|d| d.tree().is_some()),
+                is(|d| d.loading()),
+                is(|d| d.is_folder()),
+                detail.as_ref().map(|d| d.text(d.tab(self.chosen.get()))),
+            )
+        };
+        if let Some(text) = text {
+            self.set_details(&text);
+        }
+        let files = tab == Some(Tab::Files);
+        let (tree, loading) = (files && tree, files && loading);
+        // SAFETY: the animation has no sender.
+        unsafe {
+            if loading {
+                self.spinner.startAnimation(None);
+            } else {
+                self.spinner.stopAnimation(None);
+            }
+        }
+        self.spinner.setHidden(!loading);
+        let ids: Vec<Tab> = tabs.iter().map(|(tab, _)| *tab).collect();
+        if *self.shown.borrow() != ids {
+            self.tabs.setSegmentCount(tabs.len() as NSInteger);
+            for (i, (_, name)) in tabs.iter().enumerate() {
+                self.tabs.setLabel_forSegment(&ns(name), i as NSInteger);
+            }
+            self.shown.replace(ids);
+        }
+        if let Some(at) = tabs.iter().position(|(own, _)| Some(*own) == tab) {
+            self.tabs.setSelectedSegment(at as NSInteger);
+        }
+        self.tabs.setHidden(tab.is_none());
+        self.filter.setHidden(!(tree && folder));
+        let text = matches!(tab, Some(Tab::Details | Tab::Related));
+        let fields = tab == Some(Tab::Metadata) && fields;
+        self.files.frame.setHidden(!tree);
+        self.fields.frame.setHidden(!fields);
+        self.text_frame.setHidden(!text);
+        self.message.setHidden(tree || fields || text);
+        if tree {
+            self.files.refresh();
+        }
+    }
+}
+
+fn file_cell(tree: &Tree, n: usize, col: usize) -> Cell {
+    match col {
+        0 => {
+            let mut leads = vec![];
+            if tree.is_dir(0) {
+                leads.push(Lead::Gap(f64::from(tree.depth(n).min(24)) * STEP));
+                leads.push(if tree.is_dir(n) { Lead::Arrow(tree.is_open(n)) } else { Lead::Gap(18.) });
+                leads.push(Lead::Check(tree.check(n)));
+            }
+            leads.push(Lead::Icon(icon(tree.is_dir(n))));
+            Cell { leads, ..Cell::text(tree.name(n)) }
+        }
+        1 => Cell { right: true, ..Cell::text(tree.size(n)) },
+        2 => Cell { bar: tree.bar(n), ..Default::default() },
+        _ => Cell::text(tree.priority(n)),
+    }
+}

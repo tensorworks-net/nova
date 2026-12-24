@@ -1,0 +1,41 @@
+{"added":1000,"case":"insert","db_bytes":544768,"files":1000,"ms":252.674024}
+{"case":"local","files":1000,"median_ms":1.220981,"query":""}
+{"case":"local","files":1000,"median_ms":1.025642,"query":"id=42"}
+{"case":"local","files":1000,"median_ms":2.15394,"query":"absentword"}
+{"case":"local","files":1000,"median_ms":1.4641350000000002,"query":"class:group099"}
+{"case":"local","files":1000,"median_ms":1.235208,"query":"archive"}
+{"case":"publish","content":{"branches":1,"bytes":65113,"leaves":16,"rounded_bytes":102400},"files":1000,"initial_ms":282.228646,"initial_objects":1037,"metadata":{"branches":1,"bytes":70835,"leaves":16,"rounded_bytes":114688},"new_objects":5,"ranges":1000,"republish_ms":121.760419}
+{"added":9000,"case":"insert","db_bytes":4653056,"files":10000,"ms":1593.0298380000002}
+{"case":"local","files":10000,"median_ms":1.236356,"query":""}
+{"case":"local","files":10000,"median_ms":1.036159,"query":"id=42"}
+{"case":"local","files":10000,"median_ms":2.132825,"query":"absentword"}
+{"case":"local","files":10000,"median_ms":2.9502780000000004,"query":"class:group099"}
+{"case":"local","files":10000,"median_ms":1.2417159999999998,"query":"archive"}
+{"case":"publish","content":{"branches":17,"bytes":658801,"leaves":256,"rounded_bytes":1118208},"files":10000,"initial_ms":1355.535346,"initial_objects":10590,"metadata":{"branches":17,"bytes":718529,"leaves":256,"rounded_bytes":1118208},"new_objects":6,"ranges":10000,"republish_ms":145.99535699999998}
+{"added":90000,"case":"insert","db_bytes":47931392,"files":100000,"ms":23746.169158}
+{"case":"local","files":100000,"median_ms":1.243341,"query":""}
+{"case":"local","files":100000,"median_ms":1.045422,"query":"id=42"}
+{"case":"local","files":100000,"median_ms":2.437885,"query":"absentword"}
+{"case":"local","files":100000,"median_ms":16.731471000000003,"query":"class:group099"}
+{"case":"local","files":100000,"median_ms":0.834538,"query":"archive"}
+{"case":"publish","content":{"branches":273,"bytes":6698335,"leaves":4096,"rounded_bytes":17895424},"files":100000,"initial_ms":14576.327771999999,"initial_objects":109336,"metadata":{"branches":273,"bytes":7367055,"leaves":4096,"rounded_bytes":17895424},"new_objects":7,"ranges":100000,"republish_ms":146.250979}
+{"added":900000,"case":"insert","db_bytes":486281216,"files":1000000,"ms":286260.640904}
+{"case":"local","files":1000000,"median_ms":1.2535020000000001,"query":""}
+{"case":"local","files":1000000,"median_ms":1.049553,"query":"id=42"}
+{"case":"local","files":1000000,"median_ms":4.336584,"query":"absentword"}
+{"case":"local","files":1000000,"median_ms":70.816682,"query":"class:group099"}
+{"case":"local","files":1000000,"median_ms":0.5273399999999999,"query":"archive"}
+{"case":"removal_check","files":1000000,"ms":151.004495,"removed":1}
+{"case":"removal_check","files":1000000,"ms":362.67706300000003,"removed":1000}
+{"case":"split","files":1000,"group":4,"have":4,"hits":[],"missing":0,"ms":46.600116,"object_reply_bytes":18558,"objects":11,"offset":0,"peer_evaluated":1000,"peers":4,"query":"absentword","search":0,"top":1}
+{"case":"split","files":1000,"group":4,"have":4,"hits":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20],"missing":0,"ms":72.185598,"object_reply_bytes":81196,"objects":107,"offset":0,"peer_evaluated":1000,"peers":4,"query":"archive","search":0,"top":1}
+{"case":"split","files":1000,"group":4,"have":4,"hits":[642,542,442,342,242,142,42],"missing":0,"ms":59.659628999999995,"object_reply_bytes":48479,"objects":28,"offset":3,"peer_evaluated":1000,"peers":4,"query":"class:group042 sort:id-desc","search":0,"top":1}
+{"case":"split","files":1000,"group":3,"have":3,"hits":[],"missing":245,"ms":48.790063,"object_reply_bytes":14562,"objects":19,"offset":0,"peer_evaluated":755,"peers":3,"query":"absentword","search":0,"top":1}
+{"case":"split","files":1000,"group":3,"have":3,"hits":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,16,17,18,19,20,21],"missing":245,"ms":56.087030000000006,"object_reply_bytes":61478,"objects":91,"offset":0,"peer_evaluated":755,"peers":3,"query":"archive","search":0,"top":1}
+{"case":"split","files":1000,"group":3,"have":3,"hits":[442,342,242,142],"missing":245,"ms":40.489340999999996,"object_reply_bytes":35925,"objects":31,"offset":3,"peer_evaluated":755,"peers":3,"query":"class:group042 sort:id-desc","search":0,"top":1}
+{"case":"split","files":10000,"group":16,"have":16,"hits":[],"missing":0,"ms":255.980506,"object_reply_bytes":60040,"objects":39,"offset":0,"peer_evaluated":10000,"peers":4,"query":"absentword","search":0,"top":1}
+{"case":"split","files":10000,"group":16,"have":16,"hits":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20],"missing":0,"ms":533.041635,"object_reply_bytes":632323,"objects":566,"offset":0,"peer_evaluated":10000,"peers":4,"query":"archive","search":0,"top":1}
+{"case":"split","files":10000,"group":16,"have":16,"hits":[9642,9542,9442,9342,9242,9142,9042,8942,8842,8742,8642,8542,8442,8342,8242,8142,8042,7942,7842,7742],"missing":0,"ms":348.771654,"object_reply_bytes":291945,"objects":215,"offset":3,"peer_evaluated":10000,"peers":4,"query":"class:group042 sort:id-desc","search":0,"top":1}
+{"case":"split","files":10000,"group":12,"have":12,"hits":[],"missing":2580,"ms":222.963521,"object_reply_bytes":45231,"objects":40,"offset":0,"peer_evaluated":7420,"peers":3,"query":"absentword","search":0,"top":1}
+{"case":"split","files":10000,"group":12,"have":12,"hits":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,16,17,18,19,20,21],"missing":2580,"ms":296.725951,"object_reply_bytes":465299,"objects":433,"offset":0,"peer_evaluated":7420,"peers":3,"query":"archive","search":0,"top":1}
+{"case":"split","files":10000,"group":12,"have":12,"hits":[9542,9442,9342,9242,9142,9042,8942,8842,8742,8642,8442,8342,8242,8142,8042,7942,7842,7542,7442,7342],"missing":2580,"ms":262.84128,"object_reply_bytes":209661,"objects":162,"offset":3,"peer_evaluated":7420,"peers":3,"query":"class:group042 sort:id-desc","search":0,"top":1}

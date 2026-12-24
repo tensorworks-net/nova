@@ -1,0 +1,57 @@
+{"case":"asleep","ok":true,"result":{"asleep_seconds":20,"update_seconds":2.0},"seconds":27}
+{"case":"behind_nat","ok":true,"result":{"download_seconds":3.04,"update_seconds":[121.07,121.17]},"seconds":127}
+{"case":"broadcast_only","ok":true,"result":{"download_seconds":3.04,"dropped":"ip daddr 224.0.0.0/4","update_seconds":[1.96,2.06]},"seconds":8}
+{"case":"churn","ok":true,"result":{"crashes":25,"download_seconds":22.79,"undisturbed_seconds":12.58},"seconds":39}
+{"case":"clock_ahead","ok":true,"result":{"download_seconds":3.04,"publisher":"+400d","reader":"+0","update_seconds":[1.91,2.01,2.02]},"seconds":10}
+{"case":"clock_behind","ok":true,"result":{"download_seconds":3.04,"publisher":"-4000d","reader":"+0","update_seconds":[1.93,2.03,2.03]},"seconds":10}
+{"case":"corrupt","ok":true,"result":{"bytes":4194304,"download_seconds":3.06,"download_tries":1,"follow_seconds":3.24,"follow_tries":1,"link":"corrupt 1%","overhead":0.05,"plain_seconds":0.01,"update_seconds":2.11},"seconds":8}
+{"case":"crowded_line","ok":true,"result":{"bytes":4194304,"download_seconds":27.97,"plain_seconds":23.83,"update_seconds":7.98},"seconds":65}
+{"case":"deaf","ok":true,"result":{"download_seconds":3.04,"update_seconds":2.11},"seconds":8}
+{"case":"dial_up","ok":true,"result":{"bytes":131072,"download_seconds":21.04,"download_tries":1,"follow_seconds":5.9,"follow_tries":1,"link":"delay 100ms rate 64kbit","overhead":0.06,"plain_seconds":17.67,"update_seconds":4.32},"seconds":49}
+{"case":"disk_full","ok":true,"result":{"download_seconds":3.22,"error":"Transfer history: database or disk is full\nnova-cli: data.bin: No space left on device (os error 28)","error_seconds":3.1,"update_seconds":0.78},"seconds":10}
+{"case":"disorder","ok":true,"result":{"bytes":8388608,"download_seconds":20.04,"download_tries":1,"follow_seconds":3.49,"follow_tries":1,"link":"delay 20ms 12ms reorder 25% 50% duplicate 5%","overhead":0.36,"plain_seconds":39.77,"update_seconds":2.68},"seconds":66}
+{"case":"far_side","ok":true,"result":{"bytes":2097152,"download_seconds":26.36,"download_tries":1,"follow_seconds":28.16,"follow_tries":1,"link":"delay 600ms 40ms","overhead":0.04,"plain_seconds":10.71,"update_seconds":21.52},"seconds":86}
+{"case":"flapping","ok":true,"result":{"cuts":5,"download_seconds":31.07,"overhead":0.04,"tries":1,"update_seconds":1.99},"seconds":36}
+{"case":"forked_history","ok":true,"result":{"followers_at":[1,1],"fork_seq":2,"kept_first":true,"told":false},"seconds":45}
+{"case":"hoarded_connections","ok":true,"result":{"attackers":5,"download_seconds":3.21,"update_seconds":1.77},"seconds":16}
+{"case":"holder_crash","ok":true,"result":{"download_seconds":12.44,"overhead":0.1,"undisturbed_seconds":11.91},"seconds":30}
+{"case":"holder_frozen","ok":true,"result":{"download_seconds":12.44,"overhead":0.1,"undisturbed_seconds":11.93},"seconds":30}
+{"case":"holder_unplugged","ok":true,"result":{"download_seconds":11.93,"overhead":0.04,"undisturbed_seconds":11.92},"seconds":30}
+{"case":"hostile_datagrams","ok":true,"result":{"cpu":0.22,"datagrams_per_second":21735,"download_seconds":3.04,"grown_bytes":221184,"udp_amplification":0.14,"update_seconds":1.55},"seconds":28}
+{"case":"idle_many","ok":true,"result":{"idle_bytes_per_second":{"tcp_in":0,"tcp_out":0,"udp_in":596,"udp_out":129},"idle_cpu":0.0004,"indexes":40,"memory_bytes":19912704,"nodes":6,"update_bytes":{"tcp_in":5697,"tcp_out":5697,"udp_in":59416,"udp_out":10806},"update_seconds":[1.9,2.0],"update_window_seconds":12.03},"seconds":246}
+{"case":"idle","ok":true,"result":{"idle_bytes_per_second":{"tcp_in":0,"tcp_out":0,"udp_in":470,"udp_out":112},"idle_cpu":0.0004,"indexes":1,"memory_bytes":19618816,"nodes":12,"update_bytes":{"tcp_in":6191,"tcp_out":6191,"udp_in":19612,"udp_out":3803},"update_seconds":[0.78,1.03],"update_window_seconds":11.05},"seconds":164}
+{"case":"lan","ok":true,"result":{"bytes":8388608,"download_seconds":3.08,"download_tries":1,"follow_seconds":3.03,"follow_tries":1,"link":"","overhead":0.05,"plain_seconds":0.02,"update_seconds":2.1},"seconds":8}
+{"case":"light_search","ok":true,"result":{"after_crash_seconds":0.04,"alone_complete":false,"files":700,"search_seconds":0.04},"seconds":24}
+{"case":"loss_10","ok":true,"result":{"bytes":4194304,"download_seconds":7.44,"download_tries":1,"follow_seconds":3.13,"follow_tries":1,"link":"loss 10%","overhead":0.05,"plain_seconds":19.57,"update_seconds":3.99},"seconds":34}
+{"case":"loss_15","ok":true,"result":{"bytes":2097152,"download_seconds":29.11,"download_tries":1,"follow_seconds":3.72,"follow_tries":1,"link":"loss 15%","overhead":0.22,"plain_seconds":76.3,"update_seconds":2.99},"seconds":112}
+{"case":"loss_20","ok":true,"result":{"bytes":1048576,"download_seconds":53.54,"download_tries":1,"follow_seconds":11.04,"follow_tries":1,"link":"loss 20%","overhead":0.08,"plain_seconds":null,"update_seconds":15.18},"seconds":180}
+{"case":"loss_25","ok":true,"result":{"bytes":1048576,"download_seconds":149.07,"download_tries":1,"follow_seconds":9.12,"follow_tries":2,"link":"loss 25%","overhead":0.47,"plain_seconds":null,"update_seconds":5.44},"seconds":264}
+{"case":"loss_2","ok":true,"result":{"bytes":8388608,"download_seconds":3.37,"download_tries":1,"follow_seconds":3.03,"follow_tries":1,"link":"loss 2%","overhead":0.05,"plain_seconds":0.48,"update_seconds":2.1},"seconds":9}
+{"case":"loss_bursts","ok":true,"result":{"bytes":4194304,"download_seconds":13.73,"download_tries":1,"follow_seconds":19.3,"follow_tries":3,"link":"loss gemodel 3% 25% 90% 0.5%","overhead":0.05,"plain_seconds":null,"update_seconds":2.11},"seconds":135}
+{"case":"many_indexes","ok":true,"result":{"all_seconds":24.12,"follow_seconds":20.4,"half_seconds":8.03,"indexes":60},"seconds":49}
+{"case":"mobile","ok":true,"result":{"bytes":4194304,"download_seconds":22.55,"download_tries":1,"follow_seconds":4.57,"follow_tries":1,"link":"delay 60ms 30ms loss 1% rate 6mbit","overhead":0.04,"plain_seconds":38.46,"update_seconds":3.66},"seconds":69}
+{"case":"multicast_only","ok":true,"result":{"download_seconds":3.04,"dropped":"ip daddr { 10.77.0.255, 255.255.255.255 }","update_seconds":[1.96,2.06]},"seconds":8}
+{"case":"newcomer","ok":true,"result":{"nodes":25,"received":84157,"sent":65634,"udp_received":17617,"update_seconds":2.23},"seconds":33}
+{"case":"partition","ok":true,"result":{"download_inside_seconds":3.07,"healed_seconds":[0.05,2.92],"near_seconds":1.94},"seconds":26}
+{"case":"power_restored","ok":true,"result":{"nodes":20,"sent_bytes_per_reader":33741,"start_seconds":0.15,"update_seconds":[2.31,2.41]},"seconds":6}
+{"case":"private_index","ok":true,"result":{"download_seconds":3.09,"from_storage_peer_seconds":3.03,"outsider":"nova-cli: eaf9a581bf90925f2dfa4732a436170341195b5d1e68e72cfa23e6c9bc3b5cd8 not found on any peer","update_seconds":2.1},"seconds":17}
+{"case":"publisher_crash","ok":true,"result":{"finished_first":23,"kills":24,"update_seconds":2.11,"versions":13},"seconds":6}
+{"case":"readdressed","ok":true,"result":{"download_seconds":3.04,"update_seconds":[2.1,2.2]},"seconds":8}
+{"case":"reader_clock_behind","ok":true,"result":{"download_seconds":3.04,"publisher":"+0","reader":"-4000d","update_seconds":[1.94,2.04,1.92]},"seconds":10}
+{"case":"reader_crash","ok":true,"result":{"kills":3,"last_seconds":7.89,"overhead":0.5,"saved_and_received":[[6291456,7404240],[9437184,15159854],[11534336,23054876]]},"seconds":27}
+{"case":"roaming","ok":true,"result":{"download_seconds":20.66,"overhead":0.13,"update_seconds":0.44},"seconds":24}
+{"case":"satellite","ok":true,"result":{"bytes":8388608,"download_seconds":26.66,"download_tries":1,"follow_seconds":9.85,"follow_tries":1,"link":"delay 300ms 15ms loss 0.5% rate 20mbit","overhead":0.04,"plain_seconds":92.77,"update_seconds":10.86},"seconds":140}
+{"case":"seed_outage","ok":true,"result":{"follow_after_return_seconds":3.02,"update_seconds":{"no_seed":1.95,"one_seed":0.96,"two_seeds":2.18}},"seconds":24}
+{"case":"silent_firewall","ok":true,"result":{"download_seconds":3.08,"follow_seconds":3.02},"seconds":12}
+{"case":"slow_holder","ok":true,"result":{"download_seconds":5.97,"fast_holder_alone_seconds":2.68},"seconds":12}
+{"case":"slow_line","ok":true,"result":{"bytes":2097152,"download_seconds":37.66,"download_tries":1,"follow_seconds":3.78,"follow_tries":1,"link":"delay 30ms rate 512kbit","overhead":0.04,"plain_seconds":34.42,"update_seconds":2.88},"seconds":78}
+{"case":"small_packets","ok":true,"result":{"download_seconds":3.07,"mtu":576,"update_seconds":1.99},"seconds":8}
+{"case":"torrent_dead","ok":true,"result":{"dead_peers":70,"download_seconds":11.07,"honest":1,"liars":1},"seconds":18}
+{"case":"torrent_only","ok":true,"result":{"bridge_off":"nova-cli: swarm.bin: Missing verified piece 0. Enable the BitTorrent bridge or retry when Nova peers return.","bytes":12582912,"download_seconds":5.12,"from_nova_seconds":3.12,"via":"Nova + BitTorrent"},"seconds":19}
+{"case":"twins","ok":true,"result":{"both_seconds":3.06,"copy_alone_seconds":3.05},"seconds":19}
+{"case":"two_networks","ok":true,"result":{"download_seconds":3.07,"follow_seconds":3.03,"update_seconds":[1.84,2.16]},"seconds":14}
+{"case":"uneven_line","ok":true,"result":{"bytes":8388608,"download_seconds":11.69,"sent":170556,"update_seconds":1.88},"seconds":16}
+{"case":"usenet_damaged","ok":true,"result":{"articles":18,"asked_after_first_error":13,"damaged":"nova-cli: post.bin: Usenet article failed BLAKE3 verification","missing":"nova-cli: post.bin: NNTP BODY failed (430)"},"seconds":20}
+{"case":"usenet_drops","ok":true,"result":{"articles":24,"connections":5,"download_seconds":5.73,"per_connection":5,"requests":24},"seconds":18}
+{"case":"usenet","ok":true,"result":{"articles":18,"bridge_off":"nova-cli: post.bin: Missing or damaged range at 0. Enable the Usenet bridge to try the verified mirror.","bytes":12582912,"download_seconds":4.57,"from_nova_seconds":3.13,"import_seconds":1.45,"via":"Usenet"},"seconds":23}
+{"case":"wifi","ok":true,"result":{"bytes":16777216,"download_seconds":14.46,"download_tries":1,"follow_seconds":3.33,"follow_tries":1,"link":"delay 8ms 7ms distribution normal loss 1% rate 40mbit","overhead":0.04,"plain_seconds":28.52,"update_seconds":2.44},"seconds":48}

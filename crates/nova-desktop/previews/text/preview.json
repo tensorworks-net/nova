@@ -1,0 +1,19 @@
+{
+  "name": "Text",
+  "types": [
+    "text/*",
+    "*+json",
+    "*+xml",
+    "application/json",
+    "application/jsonl",
+    "application/javascript",
+    "application/sql",
+    "application/toml",
+    "application/x-sh",
+    "application/x-subrip",
+    "application/x-yaml",
+    "application/xml",
+    "application/yaml"
+  ],
+  "extensions": ["bat", "c", "cfg", "conf", "cpp", "env", "go", "h", "ini", "java", "kt", "lock", "log", "ps1", "py", "rb", "rs", "sh", "sql", "swift", "toml", "vtt", "yaml", "yml"]
+}

@@ -1,0 +1,3 @@
+{"case":"outside_table","mode":"blind","ms":388.078627,"peers":256,"received":false,"requests":256}
+{"case":"outside_table","mode":"find","ms":11.003185,"peers":256,"received":true,"requests":3}
+{"case":"outside_table","mode":"empty","ms":3.382508,"peers":0,"received":true,"requests":1}

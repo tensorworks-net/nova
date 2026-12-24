@@ -1,0 +1,81 @@
+#nova { background: #ffffff; color: #1c283b; font-size: 9.75pt; }
+#settings, #form { background: #ffffff; }
+#settings .dialog-action-area { margin: 10px 12px; }
+#settings, #form { font-size: 9.75pt; color: #1c283b; }
+#settings scrolledwindow, #form scrolledwindow { border: 1px solid #bfccde; }
+#settings scrolledwindow list, #form scrolledwindow list { background: white; }
+#settings scrolledwindow row, #form scrolledwindow row { color: #253650; outline: none; }
+#settings scrolledwindow row:hover, #form scrolledwindow row:hover { background: #ebf4ff; }
+#settings scrolledwindow row:selected, #form scrolledwindow row:selected { background: #84adfb; color: #12357f; }
+#sidebar { background: #edf2f8; }
+#settings #sidebar { border-right: 1px solid #d8e1ed; }
+#nova > separator { min-width: 1px; margin: 0 -6px 0 -4px; padding: 0 6px 0 4px; background: #d8e1ed; background-clip: content-box; }
+#split > separator { min-width: 1px; margin: 0 -6px 0 -4px; padding: 0 6px 0 4px; background: #d8e1ed; background-clip: content-box; }
+#preview { background: #ffffff; }
+#preview-head { background: #f5f7fb; padding: 8px 12px 7px; border-bottom: 1px solid #d8e1ed; }
+#navigation { background: transparent; padding: 6px 4px; }
+#navigation row { padding: 5px 8px; border-radius: 0; color: #1c283b; }
+#navigation row:hover { background: #e3eaf4; }
+#navigation row.marked { background: #84adfb; }
+#navigation row:selected { background: #84adfb; color: #12357f; outline: none; box-shadow: inset 3px 0 #12357f; }
+.group { font-size: 9pt; color: #586a82; padding-top: 4px; }
+#content { background: #f5f7fb; padding: 8px 12px 4px; }
+.title { font-size: 13.5pt; font-weight: 700; }
+.muted { color: #586a82; font-size: 9pt; }
+.empty-title { font-size: 13.5pt; font-weight: 700; }
+.art { color: #2c5dca; padding: 16px; }
+#nova button, #preview button, #settings button, #form button { background: #fff; border-radius: 3px; border: 1px solid #d6deea; box-shadow: none; text-shadow: none; padding: 2px 9px; min-height: 21px; color: #263651; font-weight: 400; font-size: 9.75pt; }
+#nova button:hover, #preview button:hover, #settings button:hover, #form button:hover { background: #f2f6fe; border-color: #aec1df; }
+#nova button:disabled, #preview button:disabled, #settings button:disabled, #form button:disabled { color: #858e9d; background: #f4f6f9; border-color: #e2e6ec; }
+#nova button.primary, #settings button.primary, #form button.primary { color: white; background: #285ad4; border-color: #285ad4; }
+#nova button.primary:disabled { color: #858e9d; background: #f4f6f9; border-color: #e2e6ec; }
+#nova button.primary:hover, #settings button.primary:hover, #form button.primary:hover { background: #1e48b0; }
+#nova entry, #settings entry, #form entry { border: 1px solid #d0dae8; border-radius: 3px; padding: 2px 6px; min-height: 21px; color: #1c283b; background: white; box-shadow: none; }
+#nova entry:disabled { color: #858e9d; background: #f4f6f9; border-color: #e2e6ec; }
+#settings entry.fixed, #form entry.fixed { background: #f5f7fb; }
+#nova entry:focus, #settings entry:focus, #form entry:focus { border-color: #285ad4; }
+#results { margin: 2px 0; background: white; border: 1px solid #bfccde; box-shadow: 0 1px 2px rgba(36, 57, 88, 0.12); }
+#nova treeview { background: #fff; color: #253650; transition: none; outline: none; }
+#nova treeview:hover { background: #ebf4ff; }
+#nova treeview:selected { background: #84adfb; color: #12357f; }
+#nova treeview.download-selected:selected { background: #62c795; color: #063f2a; }
+#nova treeview.unpublished-selected:selected { background: #e9a823; color: #4a3200; }
+#settings treeview, #form treeview { background: #fff; color: #253650; outline: none; }
+#settings treeview:hover, #form treeview:hover { background: #ebf4ff; }
+#settings treeview:selected, #form treeview:selected { background: #84adfb; color: #12357f; }
+#nova treeview header button, #settings treeview header button, #form treeview header button { background: #e8eef7; border: none; border-right: 1px solid #cbd7e6; border-bottom: 1px solid #bfccde; border-radius: 0; color: #283e5b; padding: 3px 6px; font-weight: 600; }
+#nova treeview header button:last-child { border-right: none; }
+#nova treeview.files header button:first-child { padding-left: 53px; }
+#nova treeview.transfers header button:first-child { padding-left: 71px; }
+#status #network { background: transparent; color: #28645e; border: none; box-shadow: none; text-shadow: none; min-height: 20px; padding: 2px 6px; font-size: 9pt; }
+#status #network:hover { background: #e1eaf0; }
+#status { background: #edf2f8; padding: 0 12px; border-top: 1px solid #d8e1ed; }
+#status { min-height: 26px; }
+#status .muted { color: #1c283b; }
+#pane { padding-top: 4px; }
+#pane-head entry, #pane-head button { margin-bottom: 4px; }
+#pane-tabs, #pane-tabs > header, #pane-tabs > stack { background: transparent; border: none; box-shadow: none; padding: 0; min-height: 0; }
+#pane-tabs > header { margin: 0 0 0 -4px; }
+#pane-tabs > header > tabs { margin: 0; }
+#pane-tabs tab { min-height: 20px; margin: 2px 0 1px; padding: 2px 14px; background: #edf2f8; border: 1px solid #bfccde; border-bottom: none; border-radius: 0; box-shadow: none; color: #263651; font-weight: 400; }
+#pane-tabs tab:not(:first-child) { margin-left: -1px; }
+#pane-tabs.single tab:nth-child(2) { margin-left: 0; }
+#pane-tabs tab label { color: inherit; font-weight: 400; }
+#pane-tabs tab:hover { background: #f2f6fe; }
+#pane-tabs tab:checked { background: white; margin-top: 0; padding-bottom: 5px; margin-bottom: 0; }
+#pane-body { margin: 0 0 2px; background: white; border: 1px solid #bfccde; box-shadow: 0 1px 2px rgba(36, 57, 88, 0.12); }
+#pane-body textview { font-size: 9.75pt; }
+#pane-body textview text { background: white; color: #253650; }
+#nova treeview check { min-width: 12px; min-height: 12px; }
+#nova paned > separator { background: transparent; min-height: 5px; }
+scale { padding: 5px 10px 0; outline: none; }
+scale trough { outline: none; min-height: 4px; border: none; border-radius: 2px; background: #dee6f1; box-shadow: none; }
+scale highlight { min-height: 4px; border: none; border-radius: 2px; background: #2051bd; }
+scale slider { min-width: 14px; min-height: 14px; margin: -6px; border: 2px solid white; border-radius: 9px; background: #2051bd; box-shadow: 0 1px 3px rgba(28, 40, 59, 0.45); }
+scale slider:hover { background: #1e48b0; }
+scale:focus slider { box-shadow: 0 0 0 3px #c5d6fb; }
+scale marks { color: #657389; margin-top: 4px; font-size: 9pt; }
+scale marks indicator { min-height: 0; min-width: 0; background: transparent; color: transparent; }
+menuitem check, menuitem check:checked { border-color: transparent; background-color: transparent; box-shadow: none; color: inherit; }
+menuitem check:not(:checked) { background-image: none; }
+combobox.values { -GtkComboBox-appears-as-list: 1; }

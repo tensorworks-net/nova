@@ -1,0 +1,25 @@
+/target/
+*.log
+.pids
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.sw?
+
+# Local credentials, editor assistants and packaging output.
+.env
+.env.*
+*.p12
+*.p8
+*.pfx
+*.key
+*.pem
+*.msi
+*.dmg
+/.codex/
+/.claude/
+/.cursor/
+/AGENTS.md
+/CLAUDE.md
+__pycache__/

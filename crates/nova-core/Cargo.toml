@@ -1,0 +1,76 @@
+[package]
+name = "nova-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "6"
+mime_guess = { version = "2", default-features = false }
+tempfile = "3"
+quick-xml = "0.42"
+rustls = "0.23"
+rustls-platform-verifier = "0.7"
+serde = { version = "1", features = ["derive"] }
+if-addrs = "0.15"
+socket2 = { version = "0.5", features = ["all"] }
+rand = "0.8"
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+chacha20 = "0.9"
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+hex = "0.4"
+zeroize = { workspace = true, features = ["serde"] }
+# One API for Credential Manager, Keychain and Secret Service.
+keyring = { version = "3.6.3", default-features = false, features = [
+    "windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust",
+] }
+blake3 = "1"
+bao-tree = { version = "0.16", default-features = false, features = ["validate"] }
+positioned-io = { version = "0.3", default-features = false }
+serde_bytes = "0.11"
+serde_ipld_dagcbor = "0.7"
+ipld-core = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+sha1 = "0.11"
+sha2 = "0.10"
+tokio = { version = "1", features = ["time", "sync", "rt-multi-thread", "io-util", "net", "macros"] }
+librqbit = { version = "9", default-features = false, features = ["default-tls"] }
+librqbit-tracker-comms = "9"
+futures = "0.3"
+futures-timer = "3"
+prost = "0.14"
+asynchronous-codec = "0.7"
+prost-codec = "0.4"
+libp2p = { version = "0.57", default-features = false, features = [
+    "autonat", "dcutr", "dns", "ed25519", "identify", "kad", "macros", "noise",
+    "ping", "quic", "relay", "rsa", "tcp", "tokio", "yamux",
+] }
+libp2p-stream = "0.5.0-alpha"
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }
+cid = "0.11"
+data-encoding = "2"
+url = "2"
+oxigraph = { version = "0.5.14", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-local-authentication = "0.3"
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Security_Credentials", "Security_Cryptography", "Storage_Streams"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
