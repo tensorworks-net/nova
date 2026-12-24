@@ -441,6 +441,22 @@ The expected minimum for the x64 desktop app is Windows 10 version 1703
 (build 15063). Nova imports Windows functions for [Per-Monitor V2 DPI awareness](https://learn.microsoft.com/en-us/windows/win32/hidpi/dpi-awareness-context)
 introduced in that release.
 
+After building, use PowerShell and the x64 .NET 8 runtime to package and test
+the standalone executables and MSI. The script downloads a pinned WiX package
+from NuGet and checks its SHA-256 hash.
+
+```powershell
+.\windows\package.ps1
+.\windows\test-package.ps1
+```
+
+`target/windows` contains `nova.exe`, `nova-cli.exe`, the MSI, the license and
+SHA-256 checksums. The local build is unsigned. The test extracts the MSI to a
+temporary folder, compares the contents and runs the extracted CLI. The MSI
+installs both programs under `Program Files\Tensorworks\Nova` and adds a Start
+menu shortcut. It leaves profiles and startup preferences with each user.
+Increase the three-part workspace version before distributing a new MSI.
+
 ## macOS builds
 
 Nova needs macOS 13 or newer, on Apple silicon or Intel, and macOS 14
@@ -465,6 +481,19 @@ while it goes through the pages, and `mac/icon.py` makes the icon from the logo.
 
 Closing the window keeps Nova in the menu bar, where it goes on sharing.
 Shortcuts use Command where Windows and Linux use Control.
+
+## Release builds
+
+[Azure Pipelines](.azure/ci.yml) builds and tests main on Windows and macOS.
+The Mac build runs native tests on Intel and compiles the Apple silicon tests.
+It checks both architectures in the mounted universal disk image. Drag
+`Nova.app` to Applications and copy `nova-cli` separately if you want the CLI.
+
+The manual [Windows](.azure/windows.yml) and [Mac](.azure/macos.yml) pipelines
+rebuild and test before signing on separate hosted agents. Windows signs both
+executables before packaging, then signs the MSI. macOS signs the app, CLI
+and DMG with Developer ID, waits for Apple's notarization and staples the
+ticket. Only `windows-signed` and `macos-signed` are distribution artifacts.
 
 ## Limits
 

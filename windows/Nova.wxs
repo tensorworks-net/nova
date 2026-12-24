@@ -1,0 +1,34 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Nova" Manufacturer="Tensorworks" Language="1033" Version="$(Version)"
+           UpgradeCode="14E20265-9C4D-4D99-9F64-914B53E36887" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Nova is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Nova.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="Nova.ico" />
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="CompanyFolder" Name="Tensorworks">
+        <Directory Id="INSTALLFOLDER" Name="Nova">
+          <Component Id="Desktop">
+            <File Source="$(Payload)\nova.exe" KeyPath="yes">
+              <Shortcut Id="NovaShortcut" Name="Nova" Directory="ProgramMenuFolder"
+                        Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="Nova.ico" />
+            </File>
+          </Component>
+          <Component Id="CommandLine">
+            <File Source="$(Payload)\nova-cli.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="License">
+            <File Source="$(Payload)\LICENSE" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Nova">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="CommandLine" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>

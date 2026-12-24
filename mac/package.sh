@@ -6,6 +6,7 @@
 #   --arch LIST        arm64, x86_64 or universal (default: universal)
 #   --identity NAME    "Developer ID Application: …" to sign with (default: ad hoc, for this Mac only)
 #   --notary PROFILE   credentials saved with "xcrun notarytool store-credentials" (needs --identity)
+#   --notary-api       use NOTARY_KEY_FILE, NOTARY_KEY_ID and NOTARY_ISSUER_ID (needs --identity)
 #   --out FOLDER       where the results go (default: target/mac)
 #   --no-tests         skip the tests
 #   --bin FOLDER       use FOLDER/arm64 and FOLDER/x86_64 with nova and nova-cli instead of building
@@ -30,6 +31,7 @@ run_tests() {
       echo "Skipping the $arch tests, which this Mac cannot run." >&2
       continue
     fi
+    rustup target add "$(target "$arch")"
     (cd "$ROOT" && cargo test --locked -p nova-core -p nova-cli -p nova --target "$(target "$arch")")
     # Whether a preview can get out of its web view. This opens a window, and needs macOS 14.
     if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
@@ -159,8 +161,19 @@ image() {
 
 # notarize PROFILE DMG
 notarize() {
-  xcrun notarytool submit "$2" --keychain-profile "$1" --wait
+  local credentials=(--keychain-profile "$1") result
+  if [ "$1" = --notary-api ]; then
+    credentials=(--key "${NOTARY_KEY_FILE:?}" --key-id "${NOTARY_KEY_ID:?}" --issuer "${NOTARY_ISSUER_ID:?}")
+  fi
+  result=$(xcrun notarytool submit "$2" "${credentials[@]}" --wait --output-format json)
+  printf '%s\n' "$result"
+  if [ "$(printf '%s' "$result" | plutil -extract status raw -o - -)" != Accepted ]; then
+    echo "Apple did not accept the disk image." >&2
+    return 1
+  fi
   xcrun stapler staple "$2"
+  xcrun stapler validate "$2"
+  codesign --verify --strict --verbose=2 "$2"
   spctl --assess --type open --context context:primary-signature --verbose "$2"
 }
 
@@ -171,6 +184,7 @@ main() {
       --arch) name=$2; [ "$2" = universal ] || { target "$2" >/dev/null; archs=$2; }; shift 2 ;;
       --identity) identity=$2; shift 2 ;;
       --notary) notary=$2; shift 2 ;;
+      --notary-api) notary=$1; shift ;;
       --out) out=$2; shift 2 ;;
       --bin) bin=$2; shift 2 ;;
       --no-tests) tests=0; shift ;;
