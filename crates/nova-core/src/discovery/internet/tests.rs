@@ -25,6 +25,7 @@ async fn hub() -> (DiscoveryConfig, Arc<Mutex<HashSet<RecordKey>>>, libp2p_strea
         .with_tokio()
         .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
         .unwrap()
+        .with_quic()
         .with_behaviour(|key| {
             let id = key.public().to_peer_id();
             let mut config = kad::Config::new(kad::PROTOCOL_NAME);
@@ -40,7 +41,10 @@ async fn hub() -> (DiscoveryConfig, Arc<Mutex<HashSet<RecordKey>>>, libp2p_strea
         })
         .unwrap()
         .build();
-    server.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+    // Exercise the QUIC upgrade on macOS, where simultaneous TCP opens on
+    // loopback are unreliable. Both transports still have to retire the relay.
+    let listen = if cfg!(target_os = "macos") { "/ip4/127.0.0.1/udp/0/quic-v1" } else { "/ip4/127.0.0.1/tcp/0" };
+    server.listen_on(listen.parse().unwrap()).unwrap();
     let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await else { panic!() };
     server.add_external_address(address.clone());
     let seed = address.with(Protocol::P2p(*server.local_peer_id()));

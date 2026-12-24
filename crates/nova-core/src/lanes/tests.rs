@@ -1,6 +1,7 @@
 use super::*;
 use crate::{files::FileStore, net::Server};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MB: usize = 1 << 20;
 
@@ -42,6 +43,10 @@ fn get(
 
 /// Pass data on to a server at a limited pace, in bytes per second.
 fn slowed(server: &Server, pace: usize) -> Endpoint {
+    metered(server, pace, Arc::default())
+}
+
+fn metered(server: &Server, pace: usize, sent: Arc<AtomicUsize>) -> Endpoint {
     use std::io::{Read, Write};
     let (listener, port) = (TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), server.port);
     let addr = listener.local_addr().unwrap();
@@ -50,12 +55,14 @@ fn slowed(server: &Server, pace: usize) -> Endpoint {
             let mut far = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             let (mut from, mut into) = (near.try_clone().unwrap(), far.try_clone().unwrap());
             std::thread::spawn(move || std::io::copy(&mut from, &mut into));
+            let sent = sent.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0; pace / 20];
                 while let Ok(n @ 1..) = far.read(&mut buf) {
                     if near.write_all(&buf[..n]).is_err() {
                         break;
                     }
+                    sent.fetch_add(n, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(50));
                 }
             });
@@ -87,12 +94,13 @@ fn lanes_that_start_with_slow_peers_find_the_fast_one() {
     let holder = store(&dir, "holder");
     let (root, _) = holder.import_bytes(&bytes).unwrap();
     let server = Server::start(holder).unwrap();
-    let peers = vec![slowed(&server, 200_000), slowed(&server, 200_000), at(&server)];
-    let begun = Instant::now();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let peers = vec![metered(&server, 200_000, sent.clone()), metered(&server, 200_000, sent.clone()), at(&server)];
     let got = get(&store(&dir, "reader"), &root, bytes.len(), &|| peers.clone(), |_| ()).unwrap();
     assert!(got == bytes);
-    // The first two ranges take five seconds. At that pace the whole file would take a minute.
-    assert!(begun.elapsed() < Duration::from_secs(12), "{:?}", begun.elapsed());
+    // Measure the share actually served by the slow peers, independent of host load.
+    let slow = sent.load(Ordering::Relaxed);
+    assert!(slow < bytes.len() / 4, "slow peers sent {slow} bytes");
 }
 
 #[test]

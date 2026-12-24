@@ -13,7 +13,7 @@ pub(super) struct Interface {
 /// Every interface a peer could be on. A closed network needs no default route.
 /// Loopback counts only when there is nothing else.
 pub(super) fn interfaces() -> Vec<Interface> {
-    let all: Vec<_> = if_addrs::get_if_addrs()
+    let all = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| {
@@ -24,12 +24,29 @@ pub(super) fn interfaces() -> Vec<Interface> {
                 )
         })
         .filter_map(|i| match i.addr {
-            IfAddr::V4(v4) => Some((v4.is_loopback(), Interface { addr: v4.ip, broadcast: v4.broadcast })),
+            IfAddr::V4(v4) => Some(Interface { addr: v4.ip, broadcast: v4.broadcast }),
             IfAddr::V6(_) => None,
         })
         .collect();
-    let outside = all.iter().any(|(loopback, _)| !loopback);
-    all.into_iter().filter(|(loopback, _)| !(outside && *loopback)).map(|(_, i)| i).collect()
+    select(all)
+}
+
+fn select(mut all: Vec<Interface>) -> Vec<Interface> {
+    if all.iter().any(|i| !i.addr.is_loopback()) {
+        all.retain(|i| !i.addr.is_loopback());
+    }
+    all
+}
+
+#[cfg(test)]
+pub(super) const LOOPBACK: Interface = Interface { addr: Ipv4Addr::LOCALHOST, broadcast: None };
+
+#[test]
+fn every_interface_is_used_and_loopback_only_alone() {
+    let a = Interface { addr: Ipv4Addr::new(192, 0, 2, 1), broadcast: None };
+    let b = Interface { addr: Ipv4Addr::new(192, 0, 2, 2), broadcast: None };
+    assert_eq!(select(vec![a, LOOPBACK, b]), [a, b]);
+    assert_eq!(select(vec![LOOPBACK]), [LOOPBACK]);
 }
 
 /// Join on the default interface and on each of the others. Joining again is harmless, and is needed after an

@@ -213,24 +213,38 @@ impl Nova {
 
     fn history_db(&self) -> Result<Connection, String> {
         let mut db = Connection::open(self.profile.join("transfers.sqlite")).map_err(|e| e.to_string())?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS history (
-            name TEXT, via TEXT, size INTEGER, finished INTEGER, path TEXT, error TEXT
-        );
-        CREATE TABLE IF NOT EXISTS download_blocks (
-            transfer INTEGER PRIMARY KEY, id INTEGER, unit INTEGER, total INTEGER, saved INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS saved_files (
-            key TEXT PRIMARY KEY, path TEXT NOT NULL
-        ) WITHOUT ROWID;
-        CREATE TRIGGER IF NOT EXISTS forget_blocks AFTER DELETE ON history BEGIN
-            DELETE FROM download_blocks WHERE transfer = OLD.rowid;
-        END;
-        CREATE TABLE IF NOT EXISTS folders (
-            id INTEGER PRIMARY KEY, name TEXT, path TEXT, size INTEGER, kept INTEGER, last INTEGER
-        );",
-        )
-        .map_err(|e| e.to_string())?;
+        // A foreground read can race the desktop's page preloader on first open.
+        // Take the write lock before reading the schema for any DDL.
+        let initialized = db
+            .query_row(
+                "SELECT count(*) = 5 FROM sqlite_master WHERE name IN
+                 ('history','download_blocks','saved_files','forget_blocks','folders')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(crate::protocol::err)?;
+        if !initialized {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS history (
+                    name TEXT, via TEXT, size INTEGER, finished INTEGER, path TEXT, error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS download_blocks (
+                    transfer INTEGER PRIMARY KEY, id INTEGER, unit INTEGER, total INTEGER, saved INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS saved_files (
+                    key TEXT PRIMARY KEY, path TEXT NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TRIGGER IF NOT EXISTS forget_blocks AFTER DELETE ON history BEGIN
+                    DELETE FROM download_blocks WHERE transfer = OLD.rowid;
+                END;
+                CREATE TABLE IF NOT EXISTS folders (
+                    id INTEGER PRIMARY KEY, name TEXT, path TEXT, size INTEGER, kept INTEGER, last INTEGER
+                );
+                COMMIT;",
+            )
+            .map_err(crate::protocol::err)?;
+        }
         group_history(&mut db).map_err(|e| e.to_string())?;
         name_entries(&mut db).map_err(|e| e.to_string())?;
         keep_more(&db).map_err(|e| e.to_string())?;
@@ -1198,6 +1212,21 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_reads_share_one_history_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Nova::open(dir.path()).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(node.history_order().unwrap().is_empty());
+                });
+            }
+        });
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nova-lib-{name}-{}", std::process::id()));
