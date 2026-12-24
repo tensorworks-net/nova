@@ -133,7 +133,7 @@ fn upload_and_download_limits_pace_transfers() {
     let owner = Nova::open(base.path().join("owner")).unwrap();
     let index = owner.create_index("Shared").unwrap();
     let mut hits = vec![];
-    for (i, name) in ["free.bin", "down.bin", "up.bin"].iter().enumerate() {
+    for (i, name) in ["free.bin", "down.bin", "up.bin", "reset.bin"].iter().enumerate() {
         let input = base.path().join(name);
         fs::write(&input, vec![i as u8; 3_000_000]).unwrap();
         owner.add_files(&index.id, &[input], &Default::default()).unwrap();
@@ -154,12 +154,18 @@ fn upload_and_download_limits_pace_transfers() {
     // Each lane now waits longer for its range than the four seconds a silent peer gets.
     owner.set_bandwidth(Bandwidth { download: None, upload: Some(400_000) }).unwrap();
     let up = take(&hits[2]);
-    assert!(free < 2.0, "{free}");
-    // The limiter charges 3 s and 7.5 s. A busy Mac can coalesce the
-    // per-block sleeps, so allow for scheduling overhead on that host.
-    let (down_limit, up_limit) = if cfg!(target_os = "macos") { (6.0, 15.0) } else { (5.0, 10.5) };
-    assert!((2.7..down_limit).contains(&down), "{down}");
-    assert!((7.0..up_limit).contains(&up), "{up}");
+    owner.set_bandwidth(Bandwidth::default()).unwrap();
+    let reset = take(&hits[3]);
+    assert!(free < 2.0 && reset < 2.0, "free {free}, reset {reset}");
+    // The caps require at least 3 s and 7.5 s, allowing for the last block in flight.
+    assert!(down >= 2.7 && up >= 7.0, "down {down}, up {up}");
+    if cfg!(target_os = "macos") {
+        // Timer coalescing affects both transfers. Compare the two rates on
+        // the same host and keep an overall deadline for the slower direction.
+        assert!(up > 1.5 * down && up < 15.0, "down {down}, up {up}");
+    } else {
+        assert!(down < 5.0 && up < 10.5, "down {down}, up {up}");
+    }
 }
 
 #[test]
