@@ -484,16 +484,23 @@ Shortcuts use Command where Windows and Linux use Control.
 
 ## Release builds
 
-[Azure Pipelines](.azure/ci.yml) builds and tests main on Windows and macOS.
-The Mac build runs native tests on Intel and compiles the Apple silicon tests.
-It checks both architectures in the mounted universal disk image. Drag
-`Nova.app` to Applications and copy `nova-cli` separately if you want the CLI.
+The [Desktop builds workflow](https://github.com/tensorworks-net/nova/actions/workflows/desktop.yml)
+runs on demand. It runs Windows x64, Intel Mac and Apple silicon Mac
+tests natively, exercises MSI installation and removal, and checks both
+architectures inside the mounted universal DMG. These test builds have
+no verified publisher. On macOS, drag `Nova.app` to Applications and copy
+`nova-cli` separately if you want the CLI.
 
-The manual [Windows](.azure/windows.yml) and [Mac](.azure/macos.yml) pipelines
-rebuild and test before signing on separate hosted agents. Windows signs both
-executables before packaging, then signs the MSI. macOS signs the app, CLI
-and DMG with Developer ID, waits for Apple's notarization and staples the
-ticket. Only `windows-signed` and `macos-signed` are distribution artifacts.
+The [release workflow](.github/workflows/sign.yml) starts manually from
+main. It rebuilds the chosen platforms and tests them before requesting
+approval to sign on fresh runners. Windows signs each executable before
+packaging, then signs the MSI. macOS signs the app, CLI and DMG with
+Developer ID, waits for Apple's notarization and staples the ticket.
+Only `windows-signed` and `macos-signed` are distribution artifacts.
+Publishing a GitHub Release is a separate step.
+
+[Azure Pipelines definitions](.azure/) are available for maintainers who
+use Azure DevOps.
 
 ## Limits
 

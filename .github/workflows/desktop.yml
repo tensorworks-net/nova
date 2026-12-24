@@ -1,7 +1,17 @@
 name: Desktop builds
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        description: Platforms to test and package
+        options: [both, windows, macos]
+        default: both
   workflow_call:
+    inputs:
+      platform:
+        type: string
+        default: both
 
 permissions:
   contents: read
@@ -10,10 +20,11 @@ env:
   NOVA_KEYSTORE: '0'
   DBUS_SESSION_BUS_ADDRESS: unix:path=/dev/null
   CARGO_TERM_COLOR: never
-  RUST_TEST_THREADS: '2'
+  RUST_TEST_THREADS: '1'
 
 jobs:
   windows:
+    if: inputs.platform != 'macos'
     name: Windows x64
     runs-on: windows-2025
     timeout-minutes: 75
@@ -40,6 +51,7 @@ jobs:
           retention-days: 7
 
   mac:
+    if: inputs.platform != 'windows'
     name: macOS ${{ matrix.arch }}
     strategy:
       fail-fast: false
