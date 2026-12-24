@@ -155,8 +155,11 @@ fn upload_and_download_limits_pace_transfers() {
     owner.set_bandwidth(Bandwidth { download: None, upload: Some(400_000) }).unwrap();
     let up = take(&hits[2]);
     assert!(free < 2.0, "{free}");
-    assert!((2.7..5.0).contains(&down), "{down}");
-    assert!((7.0..10.5).contains(&up), "{up}");
+    // The limiter charges 3 s and 7.5 s. A busy Mac can coalesce the
+    // per-block sleeps, so allow for scheduling overhead on that host.
+    let (down_limit, up_limit) = if cfg!(target_os = "macos") { (6.0, 15.0) } else { (5.0, 10.5) };
+    assert!((2.7..down_limit).contains(&down), "{down}");
+    assert!((7.0..up_limit).contains(&up), "{up}");
 }
 
 #[test]

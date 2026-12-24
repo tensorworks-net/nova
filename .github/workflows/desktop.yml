@@ -36,7 +36,7 @@ jobs:
         env:
           NOVA_DATA_DIR: ${{ runner.temp }}\nova-profile
         run: |
-          cargo +stable test --locked --release -p nova-core -p nova-cli -p nova
+          cargo +stable test --locked --release --no-fail-fast -p nova-core -p nova-cli -p nova
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable build --locked --release -p nova -p nova-cli
       - name: Package and test installation
@@ -58,7 +58,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            image: macos-15
+            image: macos-26
           - arch: x86_64
             image: macos-15-intel
     runs-on: ${{ matrix.image }}
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$ARCH"
-          cargo +stable test --locked --release -p nova-core -p nova-cli -p nova
+          cargo +stable test --locked --release --no-fail-fast -p nova-core -p nova-cli -p nova
           cargo +stable build --locked --release -p nova -p nova-cli
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -89,7 +89,7 @@ jobs:
   dmg:
     name: Universal Mac disk image
     needs: mac
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -139,10 +139,15 @@ fn a_file_that_nobody_has_fails_at_once() {
     assert!(error.starts_with("Missing or damaged range at"), "{error}");
     assert!(get(&store(&dir, "other"), &[7; 32], MB, &Vec::new, |_| ()).is_err());
     assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
-    // Nothing answers at all, so give it a moment and then stop.
+    // The retry window starts after the first failed dial. A final dial
+    // can straddle its end. Windows may use the full timeout on a closed port.
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
-    assert!(get(&store(&dir, "third"), &[7; 32], MB, &|| vec![closed.into()], |_| ()).is_err());
-    assert!(begun.elapsed() < DOUBT + Duration::from_secs(4), "{:?}", begun.elapsed());
+    let third = store(&dir, "third");
+    let start = Instant::now();
+    assert!(get(&third, &[7; 32], MB, &|| vec![closed.into()], |_| ()).is_err());
+    let elapsed = start.elapsed();
+    let limit = DOUBT + 2 * crate::net::CONNECT_TIMEOUT + Duration::from_secs(4);
+    assert!((DOUBT..limit).contains(&elapsed), "{elapsed:?}");
 }
 
 #[test]
