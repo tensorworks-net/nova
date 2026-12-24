@@ -487,8 +487,11 @@ Shortcuts use Command where Windows and Linux use Control.
 The [Desktop builds workflow](https://github.com/tensorworks-net/nova/actions/workflows/desktop.yml)
 runs on demand. It runs Windows x64, Intel Mac and Apple silicon Mac
 tests natively, exercises MSI installation and removal, and checks both
-architectures inside the mounted universal DMG. These test builds have
-no verified publisher. On macOS, drag `Nova.app` to Applications and copy
+architectures inside the mounted universal DMG. When Apple silicon runners
+are unavailable, a manual test build can cross-compile on Intel. This compiles
+the ARM tests and runs the Intel tests. Signing always requires native tests
+for both architectures. Test builds have no verified publisher.
+On macOS, drag `Nova.app` to Applications and copy
 `nova-cli` separately if you want the CLI.
 
 The [release workflow](.github/workflows/sign.yml) starts manually from
