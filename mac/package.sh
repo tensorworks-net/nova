@@ -151,11 +151,14 @@ sign_id() { case $1 in *nova-cli) echo "$BUNDLE_ID.cli" ;; *) echo "$BUNDLE_ID" 
 
 # image APP CLI DMG
 image() {
-  local app=$1 cli=$2 dmg=$3 folder
+  local app=$1 cli=$2 dmg=$3 folder size
   folder=$(mktemp -d)
   cp -R "$app" "$cli" "$ROOT/LICENSE" "$folder/"
   ln -s /Applications "$folder/Applications"
-  hdiutil create -volname Nova -srcfolder "$folder" -format UDZO -ov "$dmg"
+  # Automatic sizing can exhaust the mounted volume while copying a universal binary.
+  # Empty space compresses away in the read-only image.
+  size=$(du -sm "$folder" | cut -f1)
+  hdiutil create -volname Nova -fs HFS+ -size "$((size + 128))m" -srcfolder "$folder" -format UDZO -ov "$dmg"
   rm -rf "$folder"
 }
 
