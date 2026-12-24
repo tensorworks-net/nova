@@ -153,6 +153,10 @@ pub(super) fn place(
         let drive = &mut drives[i];
         let write = || -> Result<Option<u64>, String> {
             let dir = drive.directory(id)?;
+            // tempfile calls MoveFileExW directly. Use an extended path for both
+            // names because the private realm, dataset and object IDs can exceed MAX_PATH.
+            #[cfg(windows)]
+            let dir = dir.canonicalize().map_err(err)?;
             let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
             tmp.write_all(bytes).map_err(err)?;
             if moving {
@@ -178,6 +182,21 @@ pub(super) fn place(
         }
     }
     failure.map_or(Ok(None), Err)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn replica_objects_can_cross_the_windows_path_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("profile".repeat(20));
+    let root = profile.join("replicas");
+    fs::create_dir_all(&root).unwrap();
+    let id = "a".repeat(64);
+    let key = "b".repeat(64);
+    let mut drives = drives(&profile).unwrap();
+    let placed = place(&mut drives, &id, &key, b"test", u64::MAX, false).unwrap();
+    assert!(placed.is_some());
+    assert_eq!(fs::read(root.join(id).join(key)).unwrap(), b"test");
 }
 
 impl Nova {
