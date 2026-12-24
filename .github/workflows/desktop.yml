@@ -1,0 +1,99 @@
+name: Desktop builds
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  NOVA_KEYSTORE: '0'
+  DBUS_SESSION_BUS_ADDRESS: unix:path=/dev/null
+  CARGO_TERM_COLOR: never
+  RUST_TEST_THREADS: '2'
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        env:
+          NOVA_DATA_DIR: ${{ runner.temp }}\nova-profile
+        run: |
+          cargo +stable test --locked --release -p nova-core -p nova-cli -p nova
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --locked --release -p nova -p nova-cli
+      - name: Package and test installation
+        run: |
+          ./windows/package.ps1
+          ./windows/test-package.ps1 -Install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-unsigned
+          path: target/windows
+          if-no-files-found: error
+          retention-days: 7
+
+  mac:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            image: macos-15
+          - arch: x86_64
+            image: macos-15-intel
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build natively
+        env:
+          NOVA_DATA_DIR: ${{ runner.temp }}/nova-profile
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          cargo +stable test --locked --release -p nova-core -p nova-cli -p nova
+          cargo +stable build --locked --release -p nova -p nova-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.arch }}
+          path: |
+            target/release/nova
+            target/release/nova-cli
+          if-no-files-found: error
+          retention-days: 1
+
+  dmg:
+    name: Universal Mac disk image
+    needs: mac
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*64'
+          path: target/slices
+      - name: Package and verify both architectures
+        run: |
+          mac/package.sh --no-tests --bin "$PWD/target/slices"
+          mac/test-package.sh target/mac/*.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-adhoc
+          path: target/mac/*.dmg
+          if-no-files-found: error
+          retention-days: 7

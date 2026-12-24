@@ -42,8 +42,9 @@ try {
     if ($Install) {
         $folder = "$env:ProgramFiles\Tensorworks\Nova"
         $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Nova.lnk'
-        if ($env:TF_BUILD -ne 'True' -or (Test-Path $folder) -or (Test-Path $shortcut)) {
-            throw 'Installation tests require a clean Azure Pipelines agent.'
+        $hosted = $env:TF_BUILD -eq 'True' -or $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+        if (!$hosted -or (Test-Path $folder) -or (Test-Path $shortcut)) {
+            throw 'Installation tests require a clean CI agent.'
         }
         Invoke-Installer i
         try {
