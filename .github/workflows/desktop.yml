@@ -76,12 +76,12 @@ jobs:
           NOVA_DATA_DIR: ${{ runner.temp }}/nova-profile
           MACOSX_DEPLOYMENT_TARGET: '13.0'
           ARCH: ${{ matrix.arch }}
-          CROSS_COMPILE: ${{ inputs.cross_compile_arm64 }}
+          NOVA_CROSS_COMPILE_ARM64: ${{ inputs.cross_compile_arm64 }}
         run: |
           set -euo pipefail
           flags=(--locked --release)
           out=target/release
-          if [[ "$ARCH" = arm64 && "$CROSS_COMPILE" = true ]]; then
+          if [[ "$ARCH" = arm64 && "$NOVA_CROSS_COMPILE_ARM64" = true ]]; then
             echo '::warning::Apple silicon tests are compiled only. Intel runs the native tests.'
             rustup target add --toolchain stable aarch64-apple-darwin
             flags+=(--target aarch64-apple-darwin)
