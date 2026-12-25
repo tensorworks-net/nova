@@ -21,7 +21,9 @@ fn setup(base: &Path, count: usize, size: usize) -> (Nova, Published, Vec<Vec<u8
     let mut data = vec![];
     for i in 0..count {
         let file = base.join(format!("payload{i}"));
-        let bytes = vec![i as u8; size];
+        // Budgets here are in disk blocks, so nothing may shrink.
+        let mut bytes = vec![0; size];
+        blake3::Hasher::new().update(&[i as u8]).finalize_xof().fill(&mut bytes);
         fs::write(&file, &bytes).unwrap();
         owner.add_files(&id, &[file], &Default::default()).unwrap();
         data.push(bytes);

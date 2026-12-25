@@ -651,6 +651,7 @@ impl Nova {
         let mut batch = None;
         let mut pending: BTreeSet<_> = (0..rows.len()).collect();
         let mut partial = std::collections::HashMap::new();
+        let mut small = SmallFiles::new(&node, hit);
         while !pending.is_empty() {
             check_cancel(cancel)?;
             let (i, attempt) = choose(&rows, &pending)?;
@@ -699,6 +700,7 @@ impl Nova {
                     blocks,
                 });
             };
+            small.fetch(i, &rows, &kept, &pending, &attempt);
             let stored =
                 node.retrieve(file, hit.version.as_deref().and_then(parse_hash), &mut batch, &attempt, &mut report);
             let result = stored
@@ -931,6 +933,45 @@ impl Nova {
         }
         download.layout.remember(&self.dir, [(root, download.layout.interval(t.file()?, file.size)?)]);
         Ok(self.files.path(&root))
+    }
+}
+
+/// Gets the small files of a folder together, before each is downloaded in its turn.
+struct SmallFiles<'a> {
+    node: &'a Nova,
+    source: crate::net::Fetcher,
+}
+
+impl<'a> SmallFiles<'a> {
+    fn new(node: &'a Nova, hit: &Hit) -> Self {
+        let source = crate::net::Fetcher::new(node.files.clone(), vec![]);
+        let version = hit.version.as_deref().and_then(parse_hash);
+        Self { node, source: version.into_iter().fold(source, |source, version| source.routed(version)) }
+    }
+
+    /// Store a file if it is small and peers have it. Any failure is left to the download itself.
+    fn fetch(
+        &mut self,
+        i: usize,
+        rows: &[FileEntry],
+        kept: &[Option<PathBuf>],
+        pending: &BTreeSet<usize>,
+        cancel: &DownloadCancel,
+    ) {
+        let small = |i: usize| {
+            let file = rows.get(i).filter(|f| f.size <= crate::net::SMALL && kept[i].is_none())?;
+            Some((parse_hash(file.root.as_deref()?)?, file.size))
+        };
+        let Some((root, _)) = small(i).filter(|(root, _)| rows.len() > 1 && !self.node.files.has(root)) else { return };
+        if !self.source.expects(&root) {
+            self.source.set_sources(self.node.addresses());
+            let next = pending.range(i..).chain(pending.range(..i)).filter_map(|i| small(*i));
+            self.source.read_ahead(small(i).into_iter().chain(next).take(4096).collect::<Vec<_>>());
+        }
+        self.source.cancel_with(cancel);
+        if let Some(bytes) = self.source.ahead(&root) {
+            let _ = self.node.files.import_bytes(&bytes);
+        }
     }
 }
 

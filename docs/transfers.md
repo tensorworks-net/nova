@@ -24,6 +24,23 @@ network too, and both sides prove their peer IDs. Announcements on the local
 network are not encrypted. Anyone with a public index ID can
 download the index.
 
+## Compression
+
+Peers compress what they send when it gets there sooner that way. Nova decides
+this for each piece of up to 1 MiB, from the speed of the line, the speed of both computers
+and how much the last pieces of the file shrank. On a 50 Mbit/s line,
+text and tables arrive two to six times as fast. Files that are compressed
+already, such as photos and video, go out as they are, and so does everything on a line
+that is faster than the compression.
+
+Records and small files travel by the hundred, so opening an index with
+thousands of entries takes seconds even when its peers are far away.
+
+Speeds and limits count the bytes on the line, so a file can finish sooner than its
+size and speed suggest. To turn compression off for transfers and for data you
+preserve, run `nova-cli compression off`. What you already preserve
+stays readable either way.
+
 ## Previews
 
 Right-click a file and choose **Preview**, or use the button above **Files**. It

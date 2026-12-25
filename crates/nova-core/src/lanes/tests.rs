@@ -8,8 +8,11 @@ const MB: usize = 1 << 20;
 fn store(dir: &tempfile::TempDir, name: &str) -> FileStore {
     FileStore::open(&dir.path().join(name).join("files")).unwrap()
 }
+/// These tests depend on how long ranges take, so nothing may shrink them.
 fn data(ranges: usize) -> Vec<u8> {
-    (0..ranges * MB - 5000).map(|i| (i % 251) as u8 ^ (i / MB) as u8).collect()
+    let mut data = vec![0; ranges * MB - 5000];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    data
 }
 fn at(server: &Server) -> Endpoint {
     SocketAddr::from((Ipv4Addr::LOCALHOST, server.port)).into()

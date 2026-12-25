@@ -2,6 +2,7 @@
 use crate::{discovery, files, index, net, protocol, sync};
 use std::time::Duration;
 
+pub use crate::compression::{Chooser, Taker, STORED};
 pub use crate::replication::group::place;
 
 pub const CAP: usize = discovery::CAP;

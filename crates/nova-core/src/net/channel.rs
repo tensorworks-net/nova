@@ -7,7 +7,7 @@ use snow::{Builder, TransportState};
 
 const PUBLIC: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
 const PRIVATE: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
-const HELLO: &[u8; 8] = b"NOVAID02";
+const HELLO: &[u8; 8] = b"NOVAID03";
 const TAG: usize = 16;
 const OPEN: usize = 32 + 1 + TAG;
 const ANSWER: usize = 32 + TAG;
@@ -73,6 +73,11 @@ impl Channel {
 
     pub fn recv(&mut self, buf: &mut [u8], cancel: Option<&crate::DownloadCancel>) -> io::Result<()> {
         self.read(buf, cancel, IO_TIMEOUT, None)
+    }
+
+    /// Bytes that arrived but have not been read.
+    pub fn waiting(&self) -> usize {
+        self.inbox.len()
     }
 
     /// Read the body of a reply, which may be long and held back by a limit on either side.
@@ -238,7 +243,9 @@ mod tests {
     fn nothing_on_the_wire_can_be_read_or_changed() {
         let dir = tempfile::tempdir().unwrap();
         let node = Nova::open(dir.path()).unwrap();
-        let data = b"a line that must not be seen by others. ".repeat(500);
+        let mut data = [0; 20_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
+        data[..40].copy_from_slice(b"a line that must not be seen by others. ");
         let (root, _) = node.files.import_bytes(&data).unwrap();
         let server = node.serve_direct().unwrap();
         let other = tempfile::tempdir().unwrap();

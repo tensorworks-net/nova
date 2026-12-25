@@ -4,9 +4,11 @@ use std::{
 };
 
 pub(crate) mod group;
+mod packed;
 mod storage;
 pub(crate) use group::membership;
 pub use group::{GroupHealth, PreservationGroup};
+pub(crate) use packed::Payload;
 pub(crate) use storage::{configure, dataset_dirs, object_dirs, Store};
 pub use storage::{PreservationLocation, PreservationUsage};
 
@@ -23,7 +25,7 @@ fn stores(base: &Path) -> Vec<PathBuf> {
         })
         .collect()
 }
-pub(crate) fn object(base: &Path, key: &str) -> Option<Vec<u8>> {
+fn stored(base: &Path, key: &str) -> Option<Vec<u8>> {
     for dir in object_dirs(base) {
         let p = dir.join(key);
         if p.metadata().is_ok_and(|m| m.len() <= crate::files::MAX_ENCODED as u64 + 8) {
@@ -34,24 +36,46 @@ pub(crate) fn object(base: &Path, key: &str) -> Option<Vec<u8>> {
     }
     None
 }
-pub(crate) fn fragment(base: &Path, address: &Hash, start: u64) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(crate) fn object(base: &Path, key: &str) -> Option<Vec<u8>> {
+    packed::unpack(key, stored(base, key)?)
+}
+/// A preserved range as it goes to a reader that accepts these codecs.
+pub(crate) fn range(base: &Path, root: &Hash, start: u64, len: u64, accepted: u8) -> Option<Payload> {
+    if !start.is_multiple_of(RANGE_BYTES) || len == 0 || len > RANGE_BYTES {
+        return None;
+    }
+    let file = stored(base, &format!("r{}", protocol::range_key(root, start)))?;
+    let (size, codec, payload) = packed::range(&file)?;
+    if size <= start || (size - start).min(RANGE_BYTES) != len {
+        return None;
+    }
+    if codec != compression::NONE && compression::accepts(accepted, codec) {
+        return Some((codec, payload.to_vec()));
+    }
+    let proof = compression::unpack(codec, payload.to_vec(), crate::files::MAX_ENCODED).ok()?;
+    crate::files::verified(root, size, start, &proof).is_ok().then_some((compression::NONE, proof))
+}
+/// A small file that is preserved as its only range.
+pub(crate) fn small(base: &Path, root: &Hash) -> Option<Vec<u8>> {
+    let object = object(base, &format!("r{}", protocol::range_key(root, 0)))?;
+    let (size, proof) = object.split_at_checked(8)?;
+    let size = u64::from_be_bytes(size.try_into().unwrap());
+    (size <= RANGE_BYTES).then(|| crate::files::verified(root, size, 0, proof).ok())?
+}
+pub(crate) fn fragment(base: &Path, address: &Hash, start: u64, accepted: u8) -> Option<Payload> {
     if !start.is_multiple_of(RANGE_BYTES) || start >= protocol::MAX_BLOCK {
         return None;
     }
     let key = format!("p{}", hex::encode(address));
     for dir in object_dirs(base) {
         let Ok(mut f) = fs::File::open(dir.join(&key)) else { continue };
-        let len = f.metadata().ok()?.len();
-        if !(start + 1..=protocol::MAX_BLOCK).contains(&len) {
-            continue;
+        let Some((codec, bytes)) = packed::fragment(&mut f, start).ok()? else { continue };
+        if compression::accepts(accepted, codec) {
+            return Some((codec, bytes));
         }
-        f.seek(SeekFrom::Start(start)).ok()?;
-        let mut bytes = vec![0; (len - start).min(RANGE_BYTES) as usize];
-        f.read_exact(&mut bytes).ok()?;
-        return Some(bytes);
+        return Some((compression::NONE, compression::unpack(codec, bytes, RANGE_BYTES as usize).ok()?));
     }
-    crate::pins::lookup(base, address)?.fragment(base, start)
+    Some((compression::NONE, crate::pins::lookup(base, address)?.fragment(base, start)?))
 }
 #[cfg(test)]
 pub(crate) fn has(base: &Path, key: &str) -> bool {
@@ -59,10 +83,10 @@ pub(crate) fn has(base: &Path, key: &str) -> bool {
 }
 
 use crate::{
-    distributed,
+    compression, distributed,
     files::{parse_hash, FileStore, Hash, RANGE_BYTES},
     index,
-    net::{Endpoint, Fetcher},
+    net::{Endpoint, Fetcher, SMALL},
     protocol::{self, err, hash, Config, Item, Link, Node},
     Nova,
 };
@@ -394,6 +418,7 @@ struct Pool {
     budget: u64,
     global: u64,
     used: u64,
+    compress: bool,
 }
 impl Pool {
     fn open(base: &Path, dir: PathBuf, budget: u64) -> Result<Self, String> {
@@ -445,6 +470,7 @@ impl Pool {
             budget,
             global,
             used,
+            compress: crate::extensions::load(crate::access::profile(base))?.compression,
         })
     }
     fn object_path(&self, item: &Stored, key: &str) -> PathBuf {
@@ -482,34 +508,44 @@ impl Pool {
         }
         Ok(())
     }
-    fn keep(&mut self, key: String, bytes: &[u8]) -> Result<bool, String> {
+    fn holds(&self, item: &Stored, key: &str, data: &[u8]) -> Result<bool, String> {
+        let file = fs::read(self.object_path(item, key)).map_err(err)?;
+        Ok(packed::unpack(key, file).is_some_and(|held| held == data))
+    }
+    /// Store an object unless it takes more space than this. Returns the space.
+    fn keep(&mut self, key: String, data: &[u8], most: u64) -> Result<Option<u64>, String> {
         if let Some(item) = self.held.get(&key) {
-            if fs::read(self.object_path(item, &key)).map_err(err)? == bytes {
+            let size = item.size;
+            if size > most {
+                return Ok(None);
+            }
+            if self.holds(item, &key, data)? {
                 self.live.insert(key);
-                return Ok(true);
+                return Ok(Some(size));
             }
             self.remove(&key)?;
         }
         let id = self.dir.file_name().unwrap().to_str().unwrap();
-        let free = self.budget.saturating_sub(self.used);
+        let free = self.budget.saturating_sub(self.used).min(most);
         let (drive, size) = if let Some(other) = self.others.get(&key) {
             if other.size > free {
-                return Ok(false);
+                return Ok(None);
             }
-            let src = self.object_path(other, &key);
-            if fs::read(&src).map_err(err)? != bytes {
+            if !self.holds(other, &key, data)? {
                 return Err("Damaged shared object".into());
             }
             let dir = self.drives[other.drive].directory(id)?;
-            fs::hard_link(src, dir.join(&key)).map_err(err)?;
+            fs::hard_link(self.object_path(other, &key), dir.join(&key)).map_err(err)?;
             (other.drive, other.size)
         } else {
+            let packed = packed::pack(&key, data, self.compress);
+            let bytes = packed.as_deref().unwrap_or(data);
             let budget = free.min(self.global_limit.saturating_sub(self.global));
             if rounded(bytes.len() as u64) > budget {
-                return Ok(false);
+                return Ok(None);
             }
             let Some((drive, size)) = storage::place(&mut self.drives, id, &key, bytes, budget, false)? else {
-                return Ok(false);
+                return Ok(None);
             };
             self.global += size;
             (drive, size)
@@ -517,7 +553,7 @@ impl Pool {
         self.used += size;
         self.held.insert(key.clone(), Stored { drive, size, dataset: self.current });
         self.live.insert(key);
-        Ok(true)
+        Ok(Some(size))
     }
     fn sweep(&mut self) -> Result<(), String> {
         let obsolete: Vec<_> = self.held.keys().filter(|k| !self.live.contains(*k)).cloned().collect();
@@ -567,18 +603,10 @@ impl Pass<'_> {
         if self.pool.live.contains(&key) {
             return Ok(true);
         }
-        let n = rounded(data.len() as u64);
-        if n > self.remaining {
-            self.status.limited = true;
-            return Ok(false);
-        }
-        if self.pool.keep(key, data)? {
-            self.remaining -= n;
-            Ok(true)
-        } else {
-            self.status.limited = true;
-            Ok(false)
-        }
+        let size = self.pool.keep(key, data, self.remaining)?;
+        self.remaining -= size.unwrap_or(0);
+        self.status.limited |= size.is_none();
+        Ok(size.is_some())
     }
     fn interrupted(&mut self) -> bool {
         if self.group.is_none() || self.tended.elapsed() < PROBE {
@@ -587,6 +615,24 @@ impl Pass<'_> {
         let changed = (self.tend)();
         self.tended = std::time::Instant::now();
         changed
+    }
+    /// Read tree nodes from the top of the stack ahead.
+    fn expect_nodes(&mut self, first: &Hash, stack: &[(String, Link)]) {
+        if !self.fetch.expects(first) {
+            let next = stack.iter().rev().take(64).filter_map(|(_, link)| link.hash().ok());
+            self.fetch.read_ahead(std::iter::once(*first).chain(next).map(|hash| (hash, 8192)));
+        }
+    }
+    /// Read records and small files ahead that are not here yet.
+    fn expect_items<'b>(&mut self, items: impl Iterator<Item = &'b Item>) {
+        let small = |item: &Item| match item {
+            Item::File { manifest, .. } => Some((hash(manifest).ok()?, 1024)),
+            Item::Range { root, size, .. } if *size <= SMALL => Some((hash(root).ok()?, *size)),
+            _ => None,
+        };
+        let missing = items.filter(|item| item.object().is_ok_and(|key| !self.pool.held.contains_key(&key)));
+        let next: Vec<_> = missing.filter_map(small).collect();
+        self.fetch.read_ahead(next);
     }
     fn failed(&mut self, e: String) {
         self.status.failed += 1;
@@ -665,6 +711,7 @@ impl Pass<'_> {
                     continue;
                 }
                 let h = link.hash()?;
+                self.expect_nodes(&h, &stack);
                 let data = match self.fetch.block(&h) {
                     Ok(v) => v,
                     Err(e) => {
@@ -697,6 +744,7 @@ impl Pass<'_> {
                 let mut claims =
                     distributed::group_inventory(&mut self.fetch, group.peers(), &self.version, content, &p, count);
                 let mut later = None;
+                self.expect_items(lacking.iter().map(|(_, item, ..)| item));
                 for (i, item, key, object) in lacking {
                     if self.interrupted() {
                         return Ok(true);
@@ -773,6 +821,7 @@ impl Pass<'_> {
                 let Some((p, link)) = stack.pop() else { break };
                 let h = link.hash()?;
                 examined += 1;
+                self.expect_nodes(&h, &stack);
                 let data = match self.fetch.block(&h) {
                     Ok(v) => v,
                     Err(e) => {
@@ -857,6 +906,7 @@ impl Pass<'_> {
                 }
             }
             self.rank(&mut work);
+            self.expect_items(work.iter().rev().map(|x| &x.item));
             let mut reranked = HashSet::new();
             let mut any_fit = false;
             while let Some(x) = work.pop() {

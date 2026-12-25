@@ -31,6 +31,7 @@ keyring = { version = "3.6.3", default-features = false, features = [
     "windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust",
 ] }
 blake3 = "1"
+zstd = { version = "0.13", default-features = false }
 bao-tree = { version = "0.16", default-features = false, features = ["validate"] }
 positioned-io = { version = "0.3", default-features = false }
 serde_bytes = "0.11"

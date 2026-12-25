@@ -119,10 +119,44 @@ fn candidates(answer: &Answer, k: usize) -> Option<BTreeSet<u64>> {
     (unique.len() == ids.len() && !unique.contains(&0)).then_some(unique)
 }
 
-fn checked(fetch: &mut Fetcher, plan: &Plan<'_>, items: &[Item], id: u64) -> Option<FileEntry> {
-    let item = items.iter().find(|item| matches!(item, Item::File{id:x,..} if *x==id))?;
-    let row = read(fetch, item, plan.config).ok()?;
-    plan.query.matches(&row, &plan.config.schema).then_some(row)
+fn pick(items: &[Item], id: u64) -> Option<Item> {
+    items.iter().find(|item| matches!(item, Item::File { id: x, .. } if *x == id)).cloned()
+}
+
+/// Read and check the records that a peer named.
+fn checked(fetch: &mut Fetcher, plan: &Plan<'_>, items: &[Item]) -> Option<Vec<FileEntry>> {
+    super::expect(fetch, items.iter());
+    let read = |item| read(fetch, item, plan.config).ok().filter(|row| plan.query.matches(row, &plan.config.schema));
+    items.iter().map(read).collect()
+}
+
+/// Find the items with these IDs below some nodes, all parts of a level at once.
+fn find<'a>(
+    fetch: &mut Fetcher,
+    mut nodes: std::collections::BTreeMap<String, Link>,
+    ids: impl Iterator<Item = &'a u64>,
+) -> Option<Vec<Item>> {
+    let ids: Vec<_> = ids.map(|id| (*id, protocol::file_key(*id))).collect();
+    let mut found = vec![];
+    while !nodes.is_empty() {
+        fetch.read_ahead(nodes.values().map(|link| Some((link.hash().ok()?, 8192))).collect::<Option<Vec<_>>>()?);
+        for (prefix, link) in std::mem::take(&mut nodes) {
+            let bytes = fetch.block(&link.hash().ok()?).ok()?;
+            let node = protocol::node(&bytes, &link, &prefix, false).ok()?;
+            for (id, key) in ids.iter().filter(|(_, key)| key.starts_with(&prefix)) {
+                match &node {
+                    Node::Leaf(items) => found.push(pick(items, *id)?),
+                    Node::Branch(children) => {
+                        let digit = &key[prefix.len()..prefix.len() + 1];
+                        let digit = u8::from_str_radix(digit, 16).ok()?;
+                        let child = children.iter().find(|child| child.digit == digit)?;
+                        nodes.insert(format!("{prefix}{digit:x}"), child.link.clone());
+                    }
+                }
+            }
+        }
+    }
+    Some(found)
 }
 
 #[derive(Default)]
@@ -198,27 +232,24 @@ impl Groups {
                 count += l.count;
             }
         }
-        let mut leaves = std::collections::BTreeMap::new();
-        let mut hits = vec![];
-        for id in candidates(&answer, plan.k)? {
-            let key = protocol::file_key(id);
+        let mut nodes = std::collections::BTreeMap::new();
+        let mut items = vec![];
+        let ids = candidates(&answer, plan.k)?;
+        for id in &ids {
+            let key = protocol::file_key(*id);
             let p = &key[..prefix.len()];
             if !p.starts_with(parent) || !covered.contains(&digit(p)) {
                 return None;
             }
-            let items = if p == prefix {
-                first
+            if p == prefix {
+                items.push(pick(first, *id)?);
             } else {
-                if !leaves.contains_key(p) {
-                    let (_, l) = siblings.iter().find(|(path, _)| path == p)?;
-                    let bytes = fetch.block(&l.hash().ok()?).ok()?;
-                    let Node::Leaf(items) = protocol::node(&bytes, l, p, false).ok()? else { return None };
-                    leaves.insert(p.to_string(), items);
-                }
-                &leaves[p]
-            };
-            hits.push(checked(fetch, plan, items, id)?);
+                let (path, link) = siblings.iter().find(|(path, _)| path == p)?;
+                nodes.insert(path.clone(), link.clone());
+            }
         }
+        items.extend(find(fetch, nodes, ids.iter().filter(|id| !protocol::file_key(**id).starts_with(prefix)))?);
+        let hits = checked(fetch, plan, &items)?;
         let start = stack.len() - siblings.len();
         let mut tail = stack.split_off(start);
         tail.retain(|(p, _)| !covered.contains(&digit(p)));
@@ -231,12 +262,9 @@ impl Plan<'_> {
     fn indexed(&self, fetch: &mut Fetcher, root: &Link, peer: Endpoint) -> Option<Vec<FileEntry>> {
         let req = Request::Top { query: self.query.clone(), limit: self.k as u16 };
         let answer = ask(fetch, peer, &self.version, req, 0).ok()?;
-        let mut rows = vec![];
-        for id in candidates(&answer, self.k)? {
-            let items = locate(fetch, root.clone(), &protocol::file_key(id)[..protocol::MAX_DEPTH], false).ok()?;
-            rows.push(checked(fetch, self, &items, id)?);
-        }
-        Some(rows)
+        let ids = candidates(&answer, self.k)?;
+        let items = find(fetch, [(String::new(), root.clone())].into(), ids.iter())?;
+        checked(fetch, self, &items)
     }
 }
 

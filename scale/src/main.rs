@@ -38,6 +38,11 @@ enum Command {
         #[arg(long, default_value_t = SEED)]
         seed: u64,
     },
+    /// What compression does to transfers and to the space of volunteers, on lines and devices of every speed.
+    Compression {
+        #[arg(long, default_value_t = SEED)]
+        seed: u64,
+    },
     /// Loss from a private preservation group over years, under the shipped repair rules and proposed ones.
     Preserve {
         #[arg(long, default_value_t = SEED)]
@@ -92,6 +97,7 @@ fn main() -> ExitCode {
         Command::Discovery { seed } => suites::discovery(seed),
         Command::Availability { seed } => suites::availability(seed),
         Command::Network { seed } => suites::network(seed),
+        Command::Compression { seed } => suites::compression(seed),
         Command::Preserve { seed, effort, only } => suites::preserve(seed, effort, only.as_deref()),
         Command::Trace { seed } => {
             emit(trace::trace(seed));

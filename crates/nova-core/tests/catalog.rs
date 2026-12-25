@@ -135,7 +135,10 @@ fn upload_and_download_limits_pace_transfers() {
     let mut hits = vec![];
     for (i, name) in ["free.bin", "down.bin", "up.bin", "reset.bin"].iter().enumerate() {
         let input = base.path().join(name);
-        fs::write(&input, vec![i as u8; 3_000_000]).unwrap();
+        // Limits count what goes over the line, so take bytes that do not shrink.
+        let mut data = vec![0; 3_000_000];
+        blake3::Hasher::new().update(name.as_bytes()).finalize_xof().fill(&mut data);
+        fs::write(&input, data).unwrap();
         owner.add_files(&index.id, &[input], &Default::default()).unwrap();
         hits.push(owner.file(&index.id, i as u64 + 1).unwrap());
     }

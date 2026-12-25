@@ -308,6 +308,8 @@ enum Command {
     Settings,
     /// Restrict all exchanges to peers with a shared peering key.
     PrivateOnly { state: Option<Switch> },
+    /// Exchange data compressed where that is faster, and compress new preserved copies. On by default.
+    Compression { state: Option<Switch> },
     /// Show or limit the bandwidth of all transfers together, per second, e.g. 5MB or off.
     Bandwidth {
         #[arg(long)]
@@ -871,6 +873,12 @@ fn run(mut args: Args) -> Result<Value, String> {
                 node.set_private_peers_only(matches!(state, Switch::On))?;
             }
             return Ok(json!({"private_only":node.private_peers_only()?}));
+        }
+        Compression { state } => {
+            if let Some(state) = state {
+                node.set_compression(matches!(state, Switch::On))?;
+            }
+            return Ok(json!({"compression":node.compression()?}));
         }
         Bandwidth { download, upload } => {
             let mut limits = node.bandwidth()?;

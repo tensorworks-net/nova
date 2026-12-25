@@ -15,7 +15,16 @@ fn light(p: &Path, port: u16, v: &Published) -> Nova {
     assert!(!p.join("fetched").exists());
     n
 }
+/// Bytes that no codec makes smaller, the same in every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    data
+}
 fn dataset(base: &Path) -> (Nova, String, Published, Vec<u8>) {
+    dataset_of(base, noise(6 * 1048576 + 119))
+}
+fn dataset_of(base: &Path, data: Vec<u8>) -> (Nova, String, Published, Vec<u8>) {
     let owner = Nova::open(base.join("pub")).unwrap();
     owner.generate_key("K", None).unwrap();
     let id = owner.create_index("Research").unwrap().id;
@@ -23,7 +32,6 @@ fn dataset(base: &Path) -> (Nova, String, Published, Vec<u8>) {
         serde_json::from_value(json!({"when":"date","taken":"timestamp","rating":"number","nested.value":"integer"}))
             .unwrap();
     owner.configure(&id, &protocol::Config { schema, depth: 1, ..Default::default() }).unwrap();
-    let data: Vec<_> = (0..(6 * 1048576 + 119)).map(|i| (i % 251) as u8).collect();
     for i in 1..=28 {
         let p = base.join(format!("file{i}.dat"));
         if i == 1 {
@@ -471,4 +479,60 @@ fn location_changes_preserve_existing_objects_and_reject_impossible_moves() {
     assert_eq!(n.preservation_usage().unwrap()[0].used, initial.used);
     n.set_preservation_locations(&[initial.location]).unwrap();
     assert_eq!(names(), before);
+}
+
+#[test]
+fn copies_are_kept_and_passed_on_compressed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let words = (0..).flat_map(|i: u32| format!("{i} squared is {}. ", u64::from(i).pow(2)).into_bytes());
+    let (owner, _, v, data) = dataset_of(base, words.take(6 * 1048576 + 119).collect());
+    let server = owner.serve_direct().unwrap();
+    let all = Policy { budget: None, ..Default::default() };
+    let ranges = |n: &Nova| -> Vec<Vec<u8>> {
+        let files = fs::read_dir(n.directory().join("replicas").join(&v.id)).unwrap().flatten();
+        let ranges = files.filter(|e| e.file_name().to_string_lossy().starts_with('r'));
+        ranges.map(|e| fs::read(e.path()).unwrap()).collect()
+    };
+    let bytes = |n: &Nova| ranges(n).iter().map(Vec::len).sum::<usize>();
+
+    let plain = light(&base.join("plain"), server.port, &v);
+    plain.set_compression(false).unwrap();
+    let before = plain.replicate(&v.id, all.clone()).unwrap();
+    assert!(bytes(&plain) > data.len() && ranges(&plain).iter().all(|r| r[0] == 0));
+    let a = light(&base.join("a"), server.port, &v);
+    let packed = a.replicate(&v.id, all.clone()).unwrap();
+    assert_eq!((packed.chunks_held, packed.failed), (7, 0));
+    // The last range is short and fits into one disk block either way.
+    assert_eq!(ranges(&a).iter().filter(|r| r[0] == 1).count(), 6);
+    assert!(packed.used * 2 < before.used, "{} of {}", packed.used, before.used);
+
+    // More of an index fits into the same space.
+    let small = Policy { budget: Some(2_400_000), metadata: false, ..Default::default() };
+    let full = light(&base.join("full"), server.port, &v);
+    full.set_compression(false).unwrap();
+    let few = full.replicate(&v.id, small.clone()).unwrap();
+    let many = light(&base.join("many"), server.port, &v).replicate(&v.id, small).unwrap();
+    // The last range is tiny and fits either way.
+    assert!(few.limited && few.chunks_held <= 3 && many.chunks_held >= 5, "{} {}", few.chunks_held, many.chunks_held);
+
+    // Every mix of copies and readers works without the publisher, also ones from before compression.
+    drop(server);
+    for (holder, takes) in [(&a, true), (&a, false), (&plain, true), (&plain, false)] {
+        let s = holder.serve_direct().unwrap();
+        let name = format!("reader-{takes}-{}", s.port);
+        let reader = light(&base.join(&name), s.port, &v);
+        reader.set_compression(takes).unwrap();
+        let hit = reader.search_mode(None, "sort:rating", 1, 0, SearchMode::Distributed).unwrap().hits.remove(0);
+        let got = reader.download(&hit, &[], Some(&base.join(name + "-out")), |_| {}).unwrap();
+        assert!(fs::read(&got[0]).unwrap() == data);
+        // Volunteers fill up from each other, whatever each prefers.
+        let next = light(&base.join(format!("next-{takes}-{}", s.port)), s.port, &v);
+        next.set_compression(takes).unwrap();
+        assert_eq!(next.replicate(&v.id, all.clone()).unwrap().chunks_held, 7);
+        assert_eq!(bytes(&next) < data.len(), takes);
+    }
+    // A repeat pass verifies compressed copies and does not write them again.
+    let kept = a.replicate(&v.id, all).unwrap();
+    assert_eq!((kept.used, kept.chunks_held, kept.failed), (packed.used, 7, 0));
 }

@@ -73,6 +73,42 @@ fn network_model_is_current() {
 }
 
 #[test]
+fn compression_model_is_current() {
+    reproduces(suites::compression(nova_scale::SEED), "compression/model.jsonl");
+}
+
+/// The defaults follow from these.
+#[test]
+fn compression_pays_off_on_slow_lines_and_stays_out_of_the_way_on_fast_ones() {
+    let spreads = cases("compression/model.jsonl", "spread");
+    assert_eq!(spreads.len(), 72);
+    let at = |row: &Value, policy: &str, i: usize| row[policy][i].as_f64().unwrap();
+    for row in &spreads {
+        let mbit = f(row, "mbit");
+        if mbit <= 50. {
+            assert!(at(row, "auto", 2) <= 1.02, "{row}");
+            assert!(at(row, "auto", 1) <= 0.7, "{row}");
+            assert!(at(row, "auto", 0) <= at(row, "fixed", 0) + 0.03, "{row}");
+        }
+        // Compressing everything would cost more than half again as much on some of these.
+        assert!(at(row, "auto", 2) <= if mbit <= 1000. { 1.07 } else { 1.15 }, "{row}");
+    }
+    assert!(spreads.iter().any(|row| f(row, "mbit") == 1000. && at(row, "fixed", 2) > 1.5));
+
+    // Larger groups of ranges gain next to nothing, and small objects gain most of it by the hundred.
+    let ratio = |file: &str, case: &str, note: &str, codec: &str| {
+        let found = rows(file).into_iter().find(|r| r["case"] == case && r["note"] == note && r["codec"] == codec);
+        f(&found.unwrap(), "ratio")
+    };
+    for case in ["text", "programs", "sqlite", "json", "csv"] {
+        let of = |note| ratio("compression/ranges.jsonl", case, note, "zstd+3");
+        assert!(of("1 MiB with proofs") - of("4 MiB together") < 0.02, "{case}");
+    }
+    let of = |note| ratio("compression/small.jsonl", "book-fields", note, "zstd+3");
+    assert!(of("alone") > 2. * of("128 together") && of("128 together") - of("512 together") < 0.03);
+}
+
+#[test]
 fn tree_shapes_match_real_keys() {
     for (name, count, largest) in [("server2.jsonl", 8, 10_000_000), ("after/server2.jsonl", 9, 50_000_000)] {
         let checks = cases(name, "occupancy");

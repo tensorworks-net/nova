@@ -637,10 +637,10 @@ public swarm in private-peers-only mode.
 
 Every native TCP connection or Nova stream starts with
 `Noise_NN_25519_ChaChaPoly_BLAKE2s`. The prologue is the eight bytes
-`"NOVAID02"` and both Noise payloads are empty. There is no unencrypted mode.
+`"NOVAID03"` and both Noise payloads are empty. There is no unencrypted mode.
 
 ```text
-Client → Server   "NOVAID02" ∥ first Noise message                    (40 bytes)
+Client → Server   "NOVAID03" ∥ first Noise message                    (40 bytes)
 Server → Client   second Noise message                                (48 bytes)
 ```
 
@@ -706,9 +706,11 @@ Discovery packets remain visible, and anyone who connects learns the peer ID.
 
 ## 7. Object transfer
 
-Each 48-byte request header is `key ∥ BE64(start) ∥ BE64(length)`, with a
-32-byte `key`. Servers process requests in order. Except for the session
-upgrade, responses are `BE32(payload length) ∥ payload`. A zero payload
+Each 48-byte request header is `key ∥ BE64(start) ∥ codecs ∥ pace ∥ BE48(length)`,
+with a 32-byte `key`. `codecs` and `pace` take one byte each and concern
+[compression](#71-compression). Servers process requests in order, and a client
+MAY send several before it reads the replies. Except for the session
+upgrade, responses are `codec ∥ BE24(payload length) ∥ payload`. A zero payload
 length means unavailable, refused or unsupported.
 
 Let `M = 2⁶⁴ − 1`. Apply the first matching row.
@@ -719,6 +721,7 @@ Let `M = 2⁶⁴ − 1`. Apply the first matching row.
 | `start = M − 1` | Block address | Fragment offset | Raw fragment |
 | `start = M − 2` | Client random | Zero | Private session exchange ([§6.2](#62-private-sessions)) |
 | `start = M − 3` | Zero | Zero | `ticket ∥ ticket_key` ([§5.1](#51-lan-discovery-and-head-announcements)) |
+| `start = M − 4` | Zero | Following request bytes | Several whole objects ([§7.2](#72-batches)) |
 | `length = 0` | Object ID | Zero | `BE64(size)` followed by Bao data |
 | Otherwise | File root | Requested byte count | Bao range data |
 
@@ -747,6 +750,60 @@ Block offsets are multiples of 1 MiB. A fragment contains exactly the lesser
 of 1 MiB and the bytes remaining. Fragments have no independent proof.
 Verify the entire block under [§11](#11-provider-blocks) before retaining or extracting bytes.
 On verification failure discard the assembly and restart at offset zero.
+
+### 7.1. Compression
+
+In every request, `codecs` names the compression formats that the client can
+unpack. Format *n* is bit *n* − 1. The server picks one of them or none for each
+reply and names it in `codec`. A server MUST NOT use a format that the request does
+not name, and either side can go without compression by leaving `codecs` or
+`codec` at zero. An empty payload has codec 0. Ignore unknown bits in `codecs`. Close on an unknown `codec`.
+
+| Codec | Payload |
+| --- | --- |
+| 0 | As described in this document |
+| 1 | The same as one [Zstandard](https://www.rfc-editor.org/rfc/rfc8878.html) frame without a dictionary |
+
+A frame MUST state its content size, and nothing may follow it. Refuse other payloads. The limits on the size of a reply apply both
+to the payload and to what it unpacks to. Check the stated size before
+allocating memory for it, and stop unpacking at the limit in any case. Verify
+the unpacked bytes as if they had arrived that way. Compression changes neither
+hashes nor partition keys, and nothing signed depends on it.
+
+`pace` tells the server what a byte less is worth to this client. It is zero if
+unknown, or `p` for `1000 × 2^(p / 8)` bytes per second. Nova measures the seconds per
+byte that recent replies of at least 64 KiB took on the wire, and subtracts
+twice the seconds per byte that it needs for unpacking. The clock starts at the first prefix,
+and what had arrived by then does not count. Send the prefix in a transport frame
+of its own, so that this works for short replies too. Nothing depends on an
+accurate value.
+
+The level is the server's choice. Nova compresses a reply of 1 KiB or more at level
+3 or 1 when the time saved at the client's pace exceeds the time it takes here,
+judged by the last replies from the same file. It leaves files alone that
+do not shrink and tries them again after 16 replies. Copies kept for others
+([§10](#10-preservation-groups)) are compressed once, at level 9, and sent as
+they are to clients that accept codec 1.
+
+### 7.2. Batches
+
+For `start = M − 4`, append 1–512 object IDs of 32 bytes each to the header. `length`
+is their size in bytes. Any other length closes the connection. The unpacked
+reply has one item for each ID, in the same order.
+
+```text
+item = BE32(size) ∥ object      an object that the server has
+       0xFFFFFFFF               one that it does not have, or that exceeds 1 MiB
+```
+
+The server ends the reply before an item that would take it beyond 1 MiB +
+64 KiB, except that it always includes the first item. It MAY end it earlier.
+Request the remaining objects again. The client MUST check `H(object)` for each one and
+discard the whole reply if one is wrong or the last item is incomplete.
+
+Batches carry records, tree nodes and small files, which would cost a
+round trip each. Together they also compress far better. Nova requests objects of up to
+256 KiB this way, in as many as four batches at a time.
 
 ## 8. Remote procedures
 
@@ -1191,6 +1248,13 @@ outstanding challenges and work per request. Validate sizes before
 allocating memory. A block address inherits the security properties of its
 underlying digest. The `sha1` verifier is for BitTorrent v1 compatibility.
 
+**Compression.** A small payload can claim to unpack to a very large one.
+Enforce the limits of [§7.1](#71-compression) on the result. The length of a compressed
+reply says something about its contents to an observer who cannot decrypt it, beyond what
+the known size of a file does. Peers that mind can leave `codecs` at zero.
+Contents under an encryption key do not shrink, because they are encrypted before they are
+split into ranges.
+
 ## 14. References
 
 ### 14.1. Encoding and transport
@@ -1202,6 +1266,7 @@ underlying digest. The `sha1` verifier is for BitTorrent v1 compatibility.
   and [Bao tree range encoding](https://docs.rs/bao-tree/0.16.1/bao_tree/)
 - [RFC 8032. Edwards-Curve Digital Signature Algorithm](https://www.rfc-editor.org/rfc/rfc8032.html)
 - [Noise Protocol Framework](https://noiseprotocol.org/noise.html)
+- [RFC 8878. Zstandard Compression](https://www.rfc-editor.org/rfc/rfc8878.html)
 - [XChaCha, expired Internet-Draft 03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03)
 
 ### 14.2. BitTorrent adapter
@@ -1233,6 +1298,9 @@ BLAKE3                     fce34bde629a92b8ec6c8625871dacfc
 Metadata key for ID 1      44f868fd5ecf21b73a48b4a6019f81f2
                            d1ba34c2abf55107ceff2f2c8c7e9435
 
+Length field of a request for 1 MiB that accepts codec 1
+at 6.3 MB/s                0165000000100000
+
 Head request               6448656164
 
 Have request               a16448617665a3656e6f6e6365500001
@@ -1250,7 +1318,7 @@ key of 32 bytes each equal to `0x11`. The body consists of 64 zeros,
 
 For a complete exchange, request the empty leaf above after the
 handshake. These are the bytes inside the transport frames. The 48-byte header contains the leaf hash and two zero integers.
-The reply consists of a four-byte payload length (15), an eight-byte
+The reply consists of codec 0, a three-byte payload length (15), an eight-byte
 object size (7) and the leaf itself. A single chunk needs no sibling hashes.
 
 ```text

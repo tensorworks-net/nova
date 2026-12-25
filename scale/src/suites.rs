@@ -1,6 +1,6 @@
 //! The recorded model runs. Every row has its own random stream, so adding a scenario leaves the others unchanged.
 use crate::{
-    announce, availability as outage, durability, gossip, groups, lookup, placement, preserve,
+    announce, availability as outage, compression, durability, gossip, groups, lookup, placement, preserve,
     rng::Rng,
     search,
     storage::{storage, Library},
@@ -267,6 +267,31 @@ pub fn network(seed: u64) -> Suite {
 }
 
 /// Repair rules for private preservation groups, against those before December 2026.
+/// Compression on every line, what it does to records, and how much more volunteers can keep.
+pub fn compression(seed: u64) -> Suite {
+    let mut s = Suite::default();
+    s.add("parameters", move || json!({ "seed": seed, "ranges": compression::RANGES }));
+    for (i, link) in compression::links().into_iter().enumerate() {
+        s.add("spread", move || compression::spread(link, &mut stream(seed, &format!("mixed {i}"))));
+    }
+    s.many("transfer", move || {
+        let link = compression::Link { mbit: 50., rtt_ms: 30., lanes: 4, sender: 1., reader: 1., cores: 8 };
+        let one = |(name, kind): (&String, _)| compression::compare(name, &[(kind, compression::RANGES)], link);
+        let mut rows: Vec<_> = compression::kinds().iter().map(one).collect();
+        rows.push(compression::compare("mixed", &compression::mixed(&mut stream(seed, "mixed")), link));
+        rows
+    });
+    s.many("records", || {
+        let lines = [(1., 150.), (10., 50.), (50., 50.), (50., 300.), (1000., 1.)];
+        [2_000, 100_000]
+            .into_iter()
+            .flat_map(|n| lines.map(|(mbit, rtt)| compression::small(n, mbit, rtt)))
+            .collect::<Vec<_>>()
+    });
+    s.many("capacity", compression::capacity);
+    s
+}
+
 pub fn preserve(seed: u64, effort: preserve::Effort, only: Option<&str>) -> Suite {
     use preserve::{Network, Placement, Rules, BEFORE, SCATTERED, SHIPPED};
     let base = Network::default();

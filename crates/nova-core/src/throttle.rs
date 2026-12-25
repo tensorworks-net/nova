@@ -3,7 +3,7 @@ use crate::{extensions, Nova};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,7 @@ pub(crate) struct Limits {
     checked: Mutex<Option<Instant>>,
     down: Throttle,
     up: Throttle,
+    compress: AtomicBool,
     pub traffic: crate::traffic::Traffic,
 }
 
@@ -131,6 +132,7 @@ impl Limits {
             checked: Default::default(),
             down: Default::default(),
             up: Default::default(),
+            compress: true.into(),
             traffic: Default::default(),
         });
         all.insert(profile.to_owned(), limits.clone());
@@ -144,6 +146,7 @@ impl Limits {
             *checked = Some(Instant::now());
             if let Ok(settings) = extensions::load(&self.profile) {
                 self.apply(settings.bandwidth);
+                self.compress.store(settings.compression, Relaxed);
             }
         }
     }
@@ -162,6 +165,11 @@ impl Limits {
         self.refresh();
         &self.up
     }
+
+    pub fn compress(&self) -> bool {
+        self.refresh();
+        self.compress.load(Relaxed)
+    }
 }
 
 impl Nova {
@@ -179,6 +187,20 @@ impl Nova {
         settings.bandwidth = limits;
         extensions::save(&self.profile, &settings)?;
         Limits::of(&self.profile).apply(limits);
+        Ok(())
+    }
+
+    pub fn compression(&self) -> Result<bool, String> {
+        Ok(extensions::load(&self.profile)?.compression)
+    }
+
+    /// Whether to exchange data compressed where that is faster, and to preserve new copies compressed.
+    pub fn set_compression(&self, on: bool) -> Result<(), String> {
+        let _lock = crate::write_lock(&self.profile)?;
+        let mut settings = extensions::load(&self.profile)?;
+        settings.compression = on;
+        extensions::save(&self.profile, &settings)?;
+        Limits::of(&self.profile).compress.store(on, Relaxed);
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ mod backup;
 mod bencode;
 mod blocks;
 mod bridges;
+mod compression;
 mod contents;
 mod discovery;
 mod distributed;

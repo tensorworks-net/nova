@@ -633,21 +633,61 @@ pub(crate) fn walk_metadata(
         return Ok(());
     }
     let data = store.fetch_small(source, &link.hash()?).map_err(err)?;
-    match node(&data, link, prefix, false)? {
-        Node::Branch(children) => {
-            for child in children {
-                walk_metadata(source, store, config, &child.link, &format!("{prefix}{:x}", child.digit), visit)?
-            }
-        }
+    let children = match node(&data, link, prefix, false)? {
+        Node::Branch(children) => children,
         Node::Leaf(items) => {
-            for item in items {
-                let Item::File { manifest, .. } = &item else { unreachable!() };
-                let bytes = store.fetch_small(source, &hash(manifest)?).map_err(err)?;
-                visit(item.read(&bytes, config)?)?;
-            }
+            source.expect(manifests(&items)?);
+            return visit_leaf(source, store, config, items, visit);
+        }
+    };
+    source.expect(children.iter().map(|child| child.link.hash()).collect::<Result<_, _>>()?);
+    let mut nodes = vec![];
+    for child in children {
+        let prefix = format!("{prefix}{:x}", child.digit);
+        let data = store.fetch_small(source, &child.link.hash()?).map_err(err)?;
+        nodes.push((node(&data, &child.link, &prefix, false)?, child.link, prefix));
+    }
+    // Leaves next to each other are read together.
+    let mut nodes = nodes.into_iter().peekable();
+    while let Some((node, link, prefix)) = nodes.next() {
+        let Node::Leaf(items) = node else {
+            walk_metadata(source, store, config, &link, &prefix, visit)?;
+            continue;
+        };
+        let mut leaves = vec![items];
+        while let Some((Node::Leaf(items), ..)) = nodes.next_if(|(node, ..)| matches!(node, Node::Leaf(_))) {
+            leaves.push(items);
+        }
+        source.expect(leaves.iter().map(|items| manifests(items)).collect::<Result<Vec<_>, _>>()?.concat());
+        for items in leaves {
+            visit_leaf(source, store, config, items, visit)?;
         }
     }
     Ok(())
+}
+
+fn visit_leaf(
+    source: &mut dyn RangeSource,
+    store: &FileStore,
+    config: &Config,
+    items: Vec<Item>,
+    visit: &mut dyn FnMut(FileEntry) -> Result<(), String>,
+) -> Result<(), String> {
+    for item in items {
+        let Item::File { manifest, .. } = &item else { unreachable!() };
+        let bytes = store.fetch_small(source, &hash(manifest)?).map_err(err)?;
+        visit(item.read(&bytes, config)?)?;
+    }
+    Ok(())
+}
+
+/// The records of a leaf.
+pub(crate) fn manifests(items: &[Item]) -> Result<Vec<Hash>, String> {
+    let manifest = |item: &Item| match item {
+        Item::File { manifest, .. } => Some(hash(manifest)),
+        _ => None,
+    };
+    items.iter().filter_map(manifest).collect()
 }
 
 #[cfg(test)]

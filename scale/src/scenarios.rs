@@ -2,7 +2,7 @@
 //! its own, which `lab.sh` provides, and either returns measurements or says what went wrong.
 use crate::{
     bridges, check,
-    lab::{converge, field, round, sh, text, wait, Host, Lab, Node, Outcome, Published, Traffic},
+    lab::{converge, field, round, sh, text, wait, Contents, Host, Lab, Node, Outcome, Published, Traffic},
 };
 use serde_json::{json, Value};
 use std::{
@@ -47,6 +47,16 @@ scenarios! {
     crowded_line: crowded_line,
     disorder: |lab| link(lab, "delay 20ms 12ms reorder 25% 50% duplicate 5%", 8 << 20),
     corrupt: |lab| link(lab, "corrupt 1%", 4 << 20),
+    words_slow_line: |lab| compressed(lab, "delay 30ms rate 10mbit", 12 << 20, Contents::Words, 1.0),
+    words_mobile: |lab| compressed(lab, "delay 60ms 30ms loss 1% rate 6mbit", 4 << 20, Contents::Words, 1.0),
+    words_gigabit: |lab| compressed(lab, "delay 500us rate 1gbit", 160 << 20, Contents::Words, 1.0),
+    words_slow_sender: |lab| compressed(lab, "delay 500us rate 1gbit", 64 << 20, Contents::Words, 0.15),
+    words_local: |lab| compressed(lab, "", 256 << 20, Contents::Words, 1.0),
+    mixed_line: |lab| compressed(lab, "delay 15ms rate 20mbit", 24 << 20, Contents::Mixed, 1.0),
+    random_line: |lab| compressed(lab, "delay 15ms rate 50mbit", 48 << 20, Contents::Random, 1.0),
+    many_records: |lab| many_records(lab, "delay 25ms rate 50mbit"),
+    many_records_lossy: |lab| many_records(lab, "delay 25ms loss 5% rate 50mbit"),
+    compressed_copies: compressed_copies,
     small_packets: small_packets,
     partition: partition,
     flapping: flapping,
@@ -166,6 +176,20 @@ fn plain(from: &Host, to: &Host, bytes: usize, limit: u64) -> Outcome<Option<f64
     reader.join().map_err(|_| "the plain reader failed".into())
 }
 
+/// Follow an index and return the seconds and tries it took.
+fn follow(reader: &Host, index: &Published) -> Outcome<(f64, u32)> {
+    let begun = Instant::now();
+    let mut tries = 0;
+    // A person would try again.
+    loop {
+        tries += 1;
+        match reader.follow(index) {
+            Ok(_) => return Ok((round(begun.elapsed().as_secs_f64()), tries)),
+            Err(e) => check!(tries < 4, "follow failed {tries} times: {e}"),
+        }
+    }
+}
+
 /// A reader at the end of a bad link follows, downloads, searches and keeps up.
 fn link(lab: &Lab, netem: &str, bytes: usize) -> Outcome<Value> {
     let (owner, mut reader) = (lab.host()?, lab.host()?);
@@ -179,17 +203,7 @@ fn link(lab: &Lab, netem: &str, bytes: usize) -> Outcome<Value> {
     let source = lab.payload("data.bin", bytes)?;
     let index = owner.publish("Archive", &[&source])?;
     let _owner = owner.serve()?;
-    let begun = Instant::now();
-    let mut tries = 0;
-    // A person would try again.
-    loop {
-        tries += 1;
-        match reader.follow(&index) {
-            Ok(_) => break,
-            Err(e) => check!(tries < 4, "follow failed {tries} times: {e}"),
-        }
-    }
-    let followed = round(begun.elapsed().as_secs_f64());
+    let (followed, tries) = follow(&reader, &index)?;
     let plain = plain(&owner, &reader, bytes, 100)?;
     let before = reader.traffic()?;
     let mut downloads = 1;
@@ -213,6 +227,120 @@ fn link(lab: &Lab, netem: &str, bytes: usize) -> Outcome<Value> {
         "plain_seconds": plain, "download_seconds": downloaded, "download_tries": downloads,
         "overhead": round(received as f64 / bytes as f64 - 1.0), "update_seconds": updated,
     }))
+}
+
+/// Download the same file with compression and without, in turns.
+fn compressed(lab: &Lab, netem: &str, bytes: usize, contents: Contents, processor: f64) -> Outcome<Value> {
+    let (owner, readers) = (lab.host()?, lab.hosts(2)?);
+    readers[1].run(&["compression", "off"])?;
+    let source = lab.contents("data.bin", bytes, contents)?;
+    let index = owner.publish("Archive", &[&source])?;
+    let node = owner.serve()?;
+    for r in &readers {
+        r.follow(&index)?;
+        if !netem.is_empty() {
+            r.shape(netem)?;
+        }
+    }
+    let _slow = (processor < 1.0).then(|| node.throttle(processor));
+    let (mut seconds, mut received, mut cpu) = ([vec![], vec![]], [0; 2], [0.0; 2]);
+    let rounds = if netem.is_empty() || netem.contains("gbit") { 3 } else { 1 };
+    for _ in 0..rounds {
+        for (i, r) in readers.iter().enumerate() {
+            let (before, used) = (r.traffic()?, node.cpu());
+            seconds[i].push(r.download(&index.index, 1, &source, 100)?);
+            received[i] = r.traffic()?.since(before).tcp_in;
+            cpu[i] += node.cpu() - used;
+            r.evict(bytes as u64)?;
+        }
+    }
+    let best = seconds.map(|all| all.into_iter().fold(f64::MAX, f64::min));
+    let [on, off] = best;
+    // Every download first waits about three seconds for peers to answer.
+    check!(on <= off * 1.1 + 0.3, "{on} s compressed and {off} s not");
+    let share = round(received[0] as f64 / received[1] as f64);
+    match contents {
+        _ if !netem.contains("mbit") => check!(share < 1.03, "{share} of the bytes"),
+        Contents::Words => check!(share < 0.5 && on < 3.5 + (off - 3.0) * 0.6, "{share} of the bytes in {best:?} s"),
+        Contents::Mixed => check!(share < 0.8 && on < off, "{share} of the bytes in {best:?} s"),
+        Contents::Random => check!((0.97..1.03).contains(&share), "{share} of the bytes"),
+    }
+    Ok(json!({"link": netem, "bytes": bytes, "processor": processor, "seconds": on, "seconds_without": off,
+        "received": share, "sender_cpu": round(cpu[0] / rounds as f64), "sender_cpu_without": round(cpu[1] / rounds as f64)}))
+}
+
+/// Follow an index of many small files over a distance, and download them all.
+fn many_records(lab: &Lab, netem: &str) -> Outcome<Value> {
+    let (owner, reader) = (lab.host()?, lab.host()?);
+    let folder = lab.root.path().join("notes");
+    std::fs::create_dir_all(&folder).map_err(text)?;
+    let files = (0..1000).map(|i| {
+        let path = folder.join(format!("note {i} of the year.txt"));
+        std::fs::write(&path, format!("Note {i}\n{}", "Nothing much happened today. ".repeat(i % 90)))
+            .map(|_| path)
+            .map_err(text)
+    });
+    let files = files.collect::<Outcome<Vec<_>>>()?;
+    let bundle = lab.root.path().join("bundle");
+    std::fs::create_dir_all(&bundle).map_err(text)?;
+    for path in &files[..300] {
+        std::fs::copy(path, bundle.join(path.file_name().unwrap())).map_err(text)?;
+    }
+    let mut paths: Vec<_> = files.iter().map(PathBuf::as_path).collect();
+    paths.push(&bundle);
+    let index = owner.publish("Notes", &paths)?;
+    let _node = owner.serve()?;
+    reader.shape(netem)?;
+    let before = reader.traffic()?;
+    let (followed, tries) = follow(&reader, &index)?;
+    let begun = Instant::now();
+    let out = reader.output();
+    let got = reader.start(&["download", &index.index, "1001", "--output", &out.to_string_lossy()])?.finish(100)?;
+    let downloaded = round(begun.elapsed().as_secs_f64());
+    let paths = got["paths"].as_array().ok_or("no paths")?;
+    check!(paths.len() == 300, "{} files", paths.len());
+    for path in paths {
+        let path = PathBuf::from(path.as_str().ok_or("no path")?);
+        check!(crate::lab::same(&path, &folder.join(path.file_name().unwrap()))?, "{} differs", path.display());
+    }
+    // One by one, each record takes a round trip of 50 ms and each file four.
+    check!(followed < 30.0 && downloaded < 45.0, "{followed} s to follow and {downloaded} s to download");
+    let received = reader.traffic()?.since(before).tcp_in;
+    Ok(json!({"link": netem, "records": 1001, "follow_seconds": followed, "follow_tries": tries, "files": 300,
+        "download_seconds": downloaded, "received": received}))
+}
+
+/// A volunteer keeps compressed copies and serves them alone, also to a reader that wants them plain.
+fn compressed_copies(lab: &Lab) -> Outcome<Value> {
+    let bytes = 24 << 20;
+    let (owner, volunteers, readers) = (lab.host()?, lab.hosts(2)?, lab.hosts(2)?);
+    let source = lab.contents("data.bin", bytes, Contents::Words)?;
+    let index = owner.publish("Archive", &[&source])?;
+    let node = owner.serve()?;
+    volunteers[1].run(&["compression", "off"])?;
+    readers[1].run(&["compression", "off"])?;
+    let mut used = vec![];
+    for v in &volunteers {
+        let kept = v.run(&["replicate", &index.index, "--trust", &index.signer, "--full"])?;
+        check!(kept["chunks_held"] == kept["chunks_total"] && kept["failed"] == 0, "volunteer: {kept}");
+        used.push(kept["used"].as_u64().ok_or("no size")?);
+    }
+    check!(used[0] * 2 < used[1], "{used:?} bytes");
+    for r in &readers {
+        r.follow(&index)?;
+        r.shape("delay 15ms rate 20mbit")?;
+    }
+    drop(node);
+    let volunteer = volunteers[0].serve()?;
+    let (mut seconds, mut cpu) = (vec![], vec![]);
+    for r in &readers {
+        let before = volunteer.cpu();
+        seconds.push(r.download(&index.index, 1, &source, 100)?);
+        cpu.push(round(volunteer.cpu() - before));
+    }
+    check!(seconds[0] < 3.5 + (seconds[1] - 3.0) * 0.6, "{seconds:?} s");
+    Ok(json!({"bytes": bytes, "used": used[0], "used_plain": used[1], "seconds": seconds[0],
+        "seconds_plain": seconds[1], "cpu": cpu[0], "cpu_plain": cpu[1]}))
 }
 
 /// Discovery with one of its two channels filtered by every switch port.

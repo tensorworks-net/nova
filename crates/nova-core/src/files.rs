@@ -68,6 +68,8 @@ pub const MAX_WHOLE: u64 = RANGE_BYTES;
 const CHUNK: u64 = 1024;
 
 pub trait RangeSource {
+    /// Small objects that will be read next, in this order. A source may then get many of them at once.
+    fn expect(&mut self, _next: Vec<Hash>) {}
     fn fetch_range(&mut self, root: &Hash, start: u64, size: u64) -> Result<Vec<u8>, FetchError>;
     fn fetch_whole(&mut self, root: &Hash) -> Result<(u64, Vec<u8>), FetchError>;
 }
@@ -286,18 +288,8 @@ impl FileStore {
 
     pub fn encode_whole(&self, hash: &Hash) -> io::Result<Option<(u64, Vec<u8>)>> {
         let Some(size) = self.size(hash)? else {
-            let Some(data) = crate::replication::object(self.base(), &hex::encode(hash)) else { return Ok(None) };
-            if hash_bytes(&data) != *hash || data.len() as u64 > MAX_WHOLE {
-                return Ok(None);
-            }
-            let size = data.len() as u64;
-            let mut encoded = vec![];
-            if size != 0 {
-                let outboard = bao_tree::io::outboard::PreOrderMemOutboard::create(&data, BLOCK_SIZE);
-                encode_ranges_validated(&data, &outboard, &ranges_for(0, size), &mut encoded)
-                    .map_err(io::Error::other)?;
-            }
-            return Ok(Some((size, encoded)));
+            let Some(data) = self.whole(hash)? else { return Ok(None) };
+            return Ok(Some((data.len() as u64, encoded(&data)?)));
         };
         if size > MAX_WHOLE {
             return Ok(None);
@@ -308,23 +300,30 @@ impl FileStore {
         Ok(self.encode_range(hash, 0, size)?.map(|encoded| (size, encoded)))
     }
 
+    /// The contents of a small object that is stored or preserved here.
+    pub(crate) fn whole(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        let fits = |data: &Vec<u8>| data.len() as u64 <= MAX_WHOLE && hash_bytes(data) == *hash;
+        if let Some(size) = self.size(hash)? {
+            return Ok(if size > MAX_WHOLE { None } else { self.get(hash)?.filter(fits) });
+        }
+        let kept = crate::replication::object(self.base(), &hex::encode(hash)).filter(fits);
+        Ok(kept.or_else(|| crate::replication::small(self.base(), hash)))
+    }
+
     pub fn encode_range(&self, hash: &Hash, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.payload(hash, start, len, 0)?.map(|(_, encoded)| encoded))
+    }
+
+    /// A range for a reader that accepts these codecs. It is compressed only if this device keeps it that way.
+    pub(crate) fn payload(
+        &self,
+        hash: &Hash,
+        start: u64,
+        len: u64,
+        accepted: u8,
+    ) -> io::Result<Option<crate::replication::Payload>> {
         let Some(size) = self.size(hash)? else {
-            if start.is_multiple_of(RANGE_BYTES) && len > 0 && len <= RANGE_BYTES {
-                let key = format!("r{}", crate::protocol::range_key(hash, start));
-                if let Some(bytes) = crate::replication::object(self.base(), &key) {
-                    if bytes.len() >= 8 {
-                        let total = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                        if total > start
-                            && (total - start).min(RANGE_BYTES) == len
-                            && verified(hash, total, start, &bytes[8..]).is_ok()
-                        {
-                            return Ok(Some(bytes[8..].to_vec()));
-                        }
-                    }
-                }
-            }
-            return Ok(None);
+            return Ok(crate::replication::range(self.base(), hash, start, len, accepted));
         };
         if !start.is_multiple_of(CHUNK) || len == 0 || len > RANGE_BYTES || start.saturating_add(len) > size {
             return Ok(None);
@@ -336,7 +335,7 @@ impl FileStore {
         encode_ranges_validated(&data, &outboard, &ranges_for(start, len), &mut encoded).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("stored file {} is damaged: {e}", hex::encode(hash)))
         })?;
-        Ok(Some(encoded))
+        Ok(Some((crate::compression::NONE, encoded)))
     }
 
     pub fn fetch(
@@ -437,6 +436,17 @@ impl FileStore {
         self.finish(&tmp, &outboard.data, root)?;
         Ok(bytes)
     }
+}
+
+/// Contents of at most one range with their proof, as peers send them.
+pub(crate) fn encoded(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoded = vec![];
+    if !data.is_empty() {
+        let outboard = bao_tree::io::outboard::PreOrderMemOutboard::create(data, BLOCK_SIZE);
+        encode_ranges_validated(data, &outboard, &ranges_for(0, data.len() as u64), &mut encoded)
+            .map_err(io::Error::other)?;
+    }
+    Ok(encoded)
 }
 
 /// Verify the range without allocating a full outboard.

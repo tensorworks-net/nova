@@ -81,7 +81,8 @@ pub struct ExtensionSettings {
     pub options: BTreeMap<String, bool>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct Settings {
     #[serde(default)]
     pub estimate_peers: bool,
@@ -95,12 +96,31 @@ pub struct Settings {
     pub(crate) preservation_locations: Vec<crate::replication::Store>,
     #[serde(default)]
     pub bandwidth: crate::Bandwidth,
+    /// Exchange and preserve data compressed where that helps.
+    pub compression: bool,
     #[serde(default)]
     pub new_peer_id_on_start: bool,
     #[serde(default)]
     pub private_peers_only: bool,
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionSettings>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            estimate_peers: false,
+            download_folder: None,
+            download_alias: String::new(),
+            other_download_locations: vec![],
+            preservation_locations: vec![],
+            bandwidth: Default::default(),
+            compression: true,
+            new_peer_id_on_start: false,
+            private_peers_only: false,
+            extensions: Default::default(),
+        }
+    }
 }
 
 const SETTINGS_FILE: &str = "settings.json";

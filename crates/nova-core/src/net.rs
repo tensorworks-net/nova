@@ -1,6 +1,8 @@
+mod ahead;
 mod channel;
 mod wire;
 use crate::identity::{self, Id, Identity, Role, Ticket, PROOF};
+pub(crate) use ahead::SMALL;
 use channel::Channel;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 pub(crate) use wire::wait_io;
 use wire::Wire;
 
+use crate::compression::{self, Chooser, Taker};
 use crate::files::{FetchError, FileStore, Hash, RangeSource, MAX_ENCODED};
 use crate::throttle::Limits;
 use crate::traffic::{Flow, Meter, Way};
@@ -19,6 +22,9 @@ use crate::traffic::{Flow, Meter, Way};
 const BLOCK_FRAGMENT: u64 = u64::MAX - 1;
 const PRIVATE_SESSION: u64 = u64::MAX - 2;
 const TICKET: u64 = u64::MAX - 3;
+const BATCH: u64 = u64::MAX - 4;
+/// The codecs that a reader accepts and its pace take the first two bytes of the length field.
+const LENGTH: u64 = u64::MAX >> 16;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// On a line that loses many packets, TCP itself pauses for some seconds.
@@ -329,6 +335,8 @@ fn read_until(
             Err(e) if wait < remaining && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 continue
             }
+            // The process was stopped and goes on.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
         if n == 0 {
@@ -406,6 +414,7 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
     let mut files = files;
     let mut member = false;
     let mut first = true;
+    let mut chooser = Chooser::default();
     loop {
         let mut request = [0u8; 48];
         if !slot.busy(false) || channel.recv(&mut request, None).is_err() || !slot.busy(true) {
@@ -413,7 +422,8 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
         }
         let root: Hash = request[..32].try_into().expect("32 bytes");
         let start = u64::from_be_bytes(request[32..40].try_into().expect("8 bytes"));
-        let len = u64::from_be_bytes(request[40..].try_into().expect("8 bytes"));
+        let len = u64::from_be_bytes(request[40..].try_into().expect("8 bytes")) & LENGTH;
+        let (accepted, pace) = (request[40], request[41]);
         if start == PRIVATE_SESSION {
             if !first || !private {
                 return;
@@ -427,34 +437,39 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
             return;
         }
         first = false;
-        let reply = if start == u64::MAX {
-            if len == 0 || len > 16384 {
+        let mut body = vec![];
+        if start == u64::MAX || start == BATCH {
+            if len == 0 || len > 16384 || (start == BATCH && !len.is_multiple_of(32)) {
                 return;
             }
-            let mut data = vec![0; len as usize];
-            if channel.recv(&mut data, None).is_err() {
+            body.resize(len as usize, 0);
+            if channel.recv(&mut body, None).is_err() {
                 return;
             }
-            crate::distributed::respond(&files, &root, &data).unwrap_or_default()
+        }
+        let plain = |reply| (compression::NONE, reply);
+        let (codec, reply) = if start == u64::MAX {
+            plain(crate::distributed::respond(&files, &root, &body).unwrap_or_default())
+        } else if start == BATCH {
+            plain(ahead::answer(&files, &body))
         } else if start == BLOCK_FRAGMENT {
-            crate::replication::fragment(files.base(), &root, len).unwrap_or_default()
+            crate::replication::fragment(files.base(), &root, len, accepted).unwrap_or_default()
         } else if start == TICKET {
-            identity.issue_ticket().encode()
+            plain(identity.issue_ticket().encode())
         } else if len == 0 {
-            match files.encode_whole(&root).ok().flatten() {
-                Some((size, encoded)) => {
-                    let mut reply = Vec::with_capacity(8 + encoded.len());
-                    reply.extend_from_slice(&size.to_be_bytes());
-                    reply.extend_from_slice(&encoded);
-                    reply
-                }
-                None => Vec::new(),
-            }
+            let whole = files.encode_whole(&root).ok().flatten();
+            plain(whole.map_or(vec![], |(size, encoded)| [size.to_be_bytes().as_slice(), &encoded].concat()))
         } else {
-            files.encode_range(&root, start, len).ok().flatten().unwrap_or_default()
+            files.payload(&root, start, len, accepted).ok().flatten().unwrap_or_default()
         };
+        let (codec, reply) =
+            if codec == compression::NONE && compression::accepts(accepted, compression::ZSTD) && limits.compress() {
+                shrink(&mut chooser, &root, reply, pace)
+            } else {
+                (codec, reply)
+            };
         crate::replication::SERVED.fetch_add(reply.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let prefix = (reply.len() as u32).to_be_bytes();
+        let prefix = (u32::from(codec) << 24 | reply.len() as u32).to_be_bytes();
         // Short answers go ahead of file data, so peers do not take a full queue for a dead peer.
         let up = Flow { limit: limits.up(), meter: &meter };
         let bulk = reply.len() > SHORT_REPLY;
@@ -467,18 +482,41 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
     }
 }
 
+/// Compress a reply if that brings it to the reader sooner.
+fn shrink(chooser: &mut Chooser, of: &Hash, reply: Vec<u8>, pace: u8) -> crate::replication::Payload {
+    if let Some(level) = chooser.choose(of, reply.len(), pace) {
+        let begun = Instant::now();
+        let packed = compression::pack(&reply, level);
+        let len = packed.as_ref().map_or(reply.len(), Vec::len);
+        if chooser.packed(level, reply.len(), len, begun.elapsed()) {
+            if let Some(packed) = packed {
+                return (compression::ZSTD, packed);
+            }
+        }
+    }
+    (compression::NONE, reply)
+}
+
+/// A connection to a peer.
+struct Line {
+    channel: Channel,
+    meter: Arc<Meter>,
+    taker: Taker,
+}
+
 pub struct Fetcher {
     cancel: Option<crate::DownloadCancel>,
     files: FileStore,
     limits: Arc<Limits>,
     peers: Vec<Endpoint>,
-    connections: HashMap<Endpoint, (Channel, Arc<Meter>)>,
+    connections: HashMap<Endpoint, Line>,
     pub(crate) last_source: Option<Endpoint>,
     /// Peers that broke off or sent damaged data during the last request.
     pub(crate) failed: Vec<Endpoint>,
     pub(crate) asking: crate::lanes::Asking,
     lookup: Option<(Hash, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
     blocked: Option<std::sync::Arc<std::sync::Mutex<HashSet<Endpoint>>>>,
+    ahead: ahead::Ahead,
 }
 
 impl Fetcher {
@@ -494,6 +532,7 @@ impl Fetcher {
             blocked: None,
             lookup: None,
             cancel: None,
+            ahead: Default::default(),
         }
     }
 
@@ -609,13 +648,18 @@ impl Fetcher {
     }
 
     // Read-only requests can be retried on a fresh connection.
-    fn exchange(&mut self, peer: Endpoint, request: &[u8], max: usize) -> io::Result<Vec<u8>> {
+    fn exchange(&mut self, peer: Endpoint, request: Vec<u8>, max: usize) -> io::Result<Vec<u8>> {
+        Ok(self.exchange_all(peer, vec![request], max)?.pop().expect("one reply for each request"))
+    }
+
+    /// Send some requests at once and read their replies.
+    fn exchange_all(&mut self, peer: Endpoint, requests: Vec<Vec<u8>>, max: usize) -> io::Result<Vec<Vec<u8>>> {
         if let Some(blocked) = &self.blocked {
             if blocked.lock().unwrap().contains(&peer) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
         }
-        let result = self.exchange_live(peer, request, max);
+        let result = self.exchange_live(peer, requests, max);
         if result.is_err() {
             if let Some(blocked) = &self.blocked {
                 blocked.lock().unwrap().insert(peer);
@@ -624,24 +668,50 @@ impl Fetcher {
         result
     }
 
-    fn exchange_live(&mut self, peer: Endpoint, request: &[u8], max: usize) -> io::Result<Vec<u8>> {
+    fn exchange_live(&mut self, peer: Endpoint, mut requests: Vec<Vec<u8>>, max: usize) -> io::Result<Vec<Vec<u8>>> {
         #[cfg(test)]
-        crate::scale::record(request);
-        let send = |(stream, meter): &mut (Channel, Arc<Meter>)| -> io::Result<Vec<u8>> {
-            stream.send(request, None)?;
-            let mut prefix = [0; 4];
-            stream.recv(&mut prefix, self.cancel.as_ref())?;
-            let len = u32::from_be_bytes(prefix) as usize;
-            if len > max {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "Peer sent an oversized reply"));
+        requests.iter().for_each(|request| crate::scale::record(request));
+        let mut send = |line: &mut Line| -> io::Result<Vec<Vec<u8>>> {
+            if self.limits.compress() {
+                for request in &mut requests {
+                    (request[40], request[41]) = (compression::ACCEPTED, line.taker.pace());
+                }
             }
-            let mut reply = vec![0; len];
-            stream.reply(&mut reply, self.cancel.as_ref(), Flow { limit: self.limits.down(), meter })?;
-            Ok(reply)
+            line.channel.send(&requests.concat(), None)?;
+            let (mut replies, mut begun, mut taken) = (vec![], None, 0);
+            for _ in &requests {
+                let mut prefix = [0; 4];
+                line.channel.recv(&mut prefix, self.cancel.as_ref())?;
+                // What came along with the first prefix says nothing about the pace.
+                begun = begun.or_else(|| Some((Instant::now(), line.channel.waiting())));
+                let [codec, len @ ..] = prefix;
+                let len = u32::from_be_bytes([0, len[0], len[1], len[2]]) as usize;
+                if len > max {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Peer sent an oversized reply"));
+                }
+                let mut reply = vec![0; len];
+                let limit = Flow { limit: self.limits.down(), meter: &line.meter };
+                line.channel.reply(&mut reply, self.cancel.as_ref(), limit)?;
+                taken += len;
+                replies.push((codec, reply));
+            }
+            if let Some((begun, early)) = begun {
+                line.taker.received(taken.saturating_sub(early), begun.elapsed());
+            }
+            let unpack = |(codec, reply)| {
+                if codec == compression::NONE {
+                    return Ok(reply);
+                }
+                let begun = Instant::now();
+                let reply = compression::unpack(codec, reply, max)?;
+                line.taker.unpacked(reply.len(), begun.elapsed());
+                Ok(reply)
+            };
+            replies.into_iter().map(unpack).collect()
         };
-        if let Some(stream) = self.connections.get_mut(&peer) {
-            match send(stream) {
-                Ok(reply) => return Ok(reply),
+        if let Some(line) = self.connections.get_mut(&peer) {
+            match send(line) {
+                Ok(replies) => return Ok(replies),
                 Err(e) => {
                     self.connections.remove(&peer);
                     if e.kind() == io::ErrorKind::InvalidData {
@@ -651,15 +721,16 @@ impl Fetcher {
             }
         }
         let found = connect_for(&self.files, peer, self.cancel.as_ref())?;
-        let mut stream = (found.channel, self.limits.traffic.meter(found.id, Way::Down));
-        let reply = send(&mut stream)?;
+        let meter = self.limits.traffic.meter(found.id, Way::Down);
+        let mut line = Line { channel: found.channel, meter, taker: Taker::default() };
+        let replies = send(&mut line)?;
         if self.connections.len() >= 16 {
             if let Some(old) = self.connections.keys().next().copied() {
                 self.connections.remove(&old);
             }
         }
-        self.connections.insert(peer, stream);
-        Ok(reply)
+        self.connections.insert(peer, line);
+        Ok(replies)
     }
 
     fn request(&mut self, peer: Endpoint, root: &Hash, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
@@ -670,7 +741,7 @@ impl Fetcher {
         let limits = self.limits.clone();
         let cancel = self.cancel.clone();
         let turn = limits.down().turn(|| cancel.as_ref().is_some_and(crate::DownloadCancel::is_cancelled));
-        let reply = self.exchange(peer, &request, MAX_ENCODED + 8)?;
+        let reply = self.exchange(peer, request, MAX_ENCODED + 8)?;
         drop(turn);
         crate::replication::RECEIVED.fetch_add(reply.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok((!reply.is_empty()).then_some(reply))
@@ -684,7 +755,7 @@ impl Fetcher {
         req.extend(u64::MAX.to_be_bytes());
         req.extend((data.len() as u64).to_be_bytes());
         req.extend(data);
-        let reply = self.exchange(peer, &req, 16384).map_err(crate::protocol::err)?;
+        let reply = self.exchange(peer, req, 16384).map_err(crate::protocol::err)?;
         if reply.is_empty() {
             return Err("Unavailable or invalid peer response".into());
         }
@@ -707,6 +778,9 @@ impl Fetcher {
                 return Ok(v);
             }
         }
+        if let Some(v) = self.ahead(root) {
+            return Ok(v);
+        }
         let mut out = None;
         self.request_peers(root, 0, 0, |data| {
             let Some(header) = data.get(..8) else { return false };
@@ -726,6 +800,11 @@ impl Fetcher {
         if let Ok(Some(proof)) = self.files.encode_range(root, start, len) {
             if let Ok(bytes) = crate::files::verified(root, size, start, &proof) {
                 return Ok((proof, bytes));
+            }
+        }
+        if size <= crate::files::RANGE_BYTES {
+            if let Some(bytes) = self.ahead(root).filter(|bytes| bytes.len() as u64 == size) {
+                return Ok((crate::files::encoded(&bytes).map_err(crate::protocol::err)?, bytes));
             }
         }
         let mut bytes = None;
@@ -812,7 +891,7 @@ impl Fetcher {
                 return None;
             }
             let part = match peer {
-                None => crate::replication::fragment(self.files.base(), address, offset),
+                None => crate::replication::fragment(self.files.base(), address, offset, 0).map(|(_, part)| part),
                 Some(p) => self.request(p, address, BLOCK_FRAGMENT, offset).ok().flatten(),
             }?;
             if part.len() as u64 != (block.size - offset).min(RANGE_BYTES) {
@@ -891,6 +970,10 @@ impl Fetcher {
 }
 
 impl RangeSource for Fetcher {
+    fn expect(&mut self, next: Vec<Hash>) {
+        self.read_ahead(next.into_iter().map(|hash| (hash, ahead::TYPICAL)));
+    }
+
     fn fetch_range(&mut self, root: &Hash, start: u64, size: u64) -> Result<Vec<u8>, FetchError> {
         self.chunk(root, size, start).map(|(proof, _)| proof).map_err(|_| FetchError::NotFound(*root))
     }
@@ -898,6 +981,9 @@ impl RangeSource for Fetcher {
     fn fetch_whole(&mut self, root: &Hash) -> Result<(u64, Vec<u8>), FetchError> {
         if let Some(whole) = self.files.encode_whole(root)? {
             return Ok(whole);
+        }
+        if let Some(bytes) = self.ahead(root) {
+            return Ok((bytes.len() as u64, crate::files::encoded(&bytes)?));
         }
         let reply = self
             .request_peers(root, 0, 0, |r| {
@@ -938,9 +1024,9 @@ mod tests {
         let (root, _) = node.files.import_bytes(b"test").unwrap();
         let mut fetcher = Fetcher::new(temp_store("reconnect"), vec![endpoint]);
         assert_eq!(fetcher.block(&root).unwrap(), b"test");
-        fetcher.connections[&endpoint].0.cut();
+        fetcher.connections[&endpoint].channel.cut();
         assert_eq!(fetcher.block(&root).unwrap(), b"test");
-        fetcher.connections[&endpoint].0.cut();
+        fetcher.connections[&endpoint].channel.cut();
         node.regenerate_peer_id().unwrap();
         assert!(fetcher.block(&root).is_err(), "reconnect must recheck the expected identity");
         assert_ne!(server.identity.seal(ticket.name, 7), ticket.seal(session, 7), "a new identity ends old tickets");
@@ -1106,3 +1192,6 @@ fn raw_blocks_are_independent_of_providers_and_retry_as_a_whole() {
     assert!(!unknown.supported());
     assert!(n.fetcher().verified_block(&unknown).is_err());
 }
+
+#[cfg(test)]
+mod compression_tests;

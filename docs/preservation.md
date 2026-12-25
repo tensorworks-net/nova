@@ -16,6 +16,12 @@ the files or both available to other peers.
 4. Leave **Action** set to **Apply** and choose **Continue**. Keep Nova
    running to receive and serve verified data.
 
+Nova compresses what it preserves when that saves space, and sends it to other
+peers in that form. Text, tables, databases and programs take between a
+tenth and a half of their size, so an allocation holds two to ten times as much of
+them. Photos, video, archives and encrypted indexes stay as they are. Sizes in
+Nova count the space used on disk.
+
 For example, three peers could each preserve a different third of the
 [Mill Bend scan](semantics.md#trace-a-scan-through-two-reports).
 A reader can assemble the file when every piece is available.

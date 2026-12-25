@@ -18,7 +18,12 @@ pub type Outcome<T> = Result<T, String>;
 
 #[macro_export]
 macro_rules! check {
-    ($ok:expr, $($why:tt)+) => { if !$ok { return Err(format!($($why)+)); } };
+    ($ok:expr, $($why:tt)+) => {{
+        let ok: bool = $ok;
+        if !ok {
+            return Err(format!($($why)+));
+        }
+    }};
 }
 
 pub fn text(e: impl std::fmt::Display) -> String {
@@ -148,6 +153,27 @@ impl Node {
     }
     pub fn log(&self) -> String {
         self.log.lock().unwrap().clone()
+    }
+    /// Leave the node this part of the time to run, as on a slow processor, until the result is dropped.
+    pub fn throttle(&self, part: f64) -> impl Drop {
+        struct Slow(Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = self.1.take().unwrap().join();
+            }
+        }
+        let (stop, pid) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), self.child.id() as i32);
+        let stopped = stop.clone();
+        let work = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                for (signal, part) in [(libc::SIGSTOP, 1. - part), (libc::SIGCONT, part)] {
+                    unsafe { libc::kill(pid, signal) };
+                    sleep(Duration::from_secs_f64(0.01 * part));
+                }
+            }
+        });
+        Slow(stop, Some(work))
     }
     /// Memory in use, in bytes.
     pub fn memory(&self) -> u64 {
@@ -291,6 +317,32 @@ impl Lab {
         (0..count).map(|_| self.host()).collect()
     }
 
+    /// A file outside every profile.
+    pub fn contents(&self, name: &str, bytes: usize, contents: Contents) -> Outcome<PathBuf> {
+        let path = self.payload(name, bytes)?;
+        if contents == Contents::Random {
+            return Ok(path);
+        }
+        let mut rng = crate::rng::Rng::new(bytes as u64);
+        let word = |rng: &mut crate::rng::Rng| -> Vec<u8> {
+            (0..2 + rng.below(9)).map(|_| b'a' + rng.below(26) as u8).chain(*b" ").collect()
+        };
+        let words: Vec<_> = (0..4000).map(|_| word(&mut rng)).collect();
+        let mut data = fs::read(&path).map_err(text)?;
+        for part in data.chunks_mut(1 << 20).step_by(if contents == Contents::Mixed { 2 } else { 1 }) {
+            let mut at = 0;
+            while at < part.len() {
+                // Some words are far more common than others.
+                let pick = (4000f64.powf(rng.unit()) as usize).min(words.len()) - 1;
+                let n = words[pick].len().min(part.len() - at);
+                part[at..at + n].copy_from_slice(&words[pick][..n]);
+                at += n;
+            }
+        }
+        fs::write(&path, data).map_err(text)?;
+        Ok(path)
+    }
+
     /// A file of random bytes outside every profile.
     pub fn payload(&self, name: &str, bytes: usize) -> Outcome<PathBuf> {
         let path = self.root.path().join("source").join(name);
@@ -307,6 +359,16 @@ impl Lab {
         out.flush().map_err(text)?;
         Ok(path)
     }
+}
+
+/// What a file consists of.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Contents {
+    /// Shrinks to about a third.
+    Words,
+    /// Every other MiB is random.
+    Mixed,
+    Random,
 }
 
 pub fn same(a: &Path, b: &Path) -> Outcome<bool> {

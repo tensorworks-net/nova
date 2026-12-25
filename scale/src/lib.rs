@@ -3,6 +3,7 @@ pub mod announce;
 pub mod availability;
 #[cfg(target_os = "linux")]
 pub mod bridges;
+pub mod compression;
 pub mod durability;
 pub mod gossip;
 pub mod groups;

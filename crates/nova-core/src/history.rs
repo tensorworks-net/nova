@@ -199,6 +199,20 @@ impl Trees<'_> {
             return Ok(());
         }
         let (mut old, mut new) = (split(old, prefix.len())?, split(new, prefix.len())?);
+        let mut next = vec![];
+        for digit in 0..16 {
+            match (old.get(&digit), new.get(&digit)) {
+                (Some(Side::Link(a)), Some(Side::Link(b))) if a == b => (),
+                sides => {
+                    for side in [sides.0, sides.1].into_iter().flatten() {
+                        if let Side::Link(link) = side {
+                            next.push(link.hash()?);
+                        }
+                    }
+                }
+            }
+        }
+        self.source.expect(next);
         for digit in 0..16 {
             self.compare(old.remove(&digit), new.remove(&digit), &format!("{prefix}{digit:x}"), found)?;
         }
@@ -537,7 +551,10 @@ impl Nova {
             source = source.routed(head);
         }
         let mut trees = Trees { node: &node, source: &mut source };
-        let entries = rows[part(rows.len())].iter().map(|(kind, id, old, new)| {
+        let listed = &rows[part(rows.len())];
+        let items: Vec<_> = listed.iter().flat_map(|(_, _, old, new)| [old, new]).flatten().cloned().collect();
+        trees.source.expect(protocol::manifests(&items)?);
+        let entries = listed.iter().map(|(kind, id, old, new)| {
             let kind = [ChangeKind::Added, ChangeKind::Changed, ChangeKind::Removed][*kind as usize];
             let (before, after) = (trees.entry(old, configs.0.as_ref()), trees.entry(new, Some(&configs.1)));
             Change { kind, id: *id, before, after }

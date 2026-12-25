@@ -181,7 +181,13 @@ static GROUP: AtomicU64 = AtomicU64::new(0);
 static SEARCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) static OBJECT: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) static BATCH: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn record(request: &[u8]) {
+    if request[32..40] == (u64::MAX - 4).to_be_bytes() {
+        BATCH.fetch_add(1, Relaxed);
+        return;
+    }
     let counter = match request.get(48..) {
         Some(data) if data.starts_with(b"\xa1\x66Survey") => &HAVE,
         Some(data) if data.starts_with(b"\xa1\x67Receipt") => &RECEIPT,

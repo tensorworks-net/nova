@@ -60,6 +60,11 @@ pub(crate) fn locate(fetch: &mut Fetcher, mut link: Link, prefix: &str, content:
     }
     Err("Invalid partition".into())
 }
+/// Say that these records will be read next.
+fn expect<'a>(fetch: &mut Fetcher, items: impl Iterator<Item = &'a Item>) {
+    let items: Vec<_> = items.cloned().collect();
+    crate::files::RangeSource::expect(fetch, protocol::manifests(&items).unwrap_or_default());
+}
 pub(crate) fn read(fetch: &mut Fetcher, item: &Item, config: &Config) -> Result<FileEntry, String> {
     let Item::File { manifest, .. } = item else { return Err("Expected a metadata record".into()) };
     item.read(&fetch.block(&hash(manifest)?)?, config)
@@ -474,6 +479,7 @@ impl Plan<'_> {
         let fetch = if self.mode == Mode::Verify { &mut *worker } else { &mut local };
         let mut hits = vec![];
         let mut pending = BTreeSet::new();
+        expect(fetch, items.iter());
         for (i, item) in items.iter().enumerate() {
             match read(fetch, item, self.config) {
                 Ok(row) => {
@@ -520,6 +526,7 @@ impl Plan<'_> {
                 if found.len() > limit || found.iter().any(|i| !ask.contains(i)) {
                     continue;
                 }
+                expect(worker, found.iter().map(|i| &items[*i as usize]));
                 let rows =
                     found.iter().map(|i| read(worker, &items[*i as usize], self.config)).collect::<Result<Vec<_>, _>>();
                 let Ok(rows) = rows else { continue };
@@ -543,6 +550,7 @@ impl Plan<'_> {
                 }
                 worker.set_sources(fallback);
             }
+            expect(worker, pending.iter().map(|i| &items[*i as usize]));
             pending.retain(|&i| {
                 if let Ok(row) = read(worker, &items[i as usize], self.config) {
                     checked += 1;
