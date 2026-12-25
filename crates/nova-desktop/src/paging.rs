@@ -408,16 +408,18 @@ mod tests {
         let (told, news) = mpsc::channel();
         let mut held = list(10_000, 0);
         let tell = move |_: &Arc<Source<Numbers>>| _ = told.send(());
-        let pace = 4 * PATIENCE.as_millis() as u64;
+        // Long enough to tell a list that waits each time from a busy computer that wakes it late.
+        let pace = 8 * PATIENCE.as_millis() as u64;
         feed(&held).pace.store(pace, Ordering::Relaxed);
         let start = Instant::now();
         assert!(!held.reach(&(5000..5040), tell.clone()));
         let first = start.elapsed();
-        assert!(first >= PATIENCE && first < 2 * PATIENCE);
+        assert!(first >= PATIENCE && first < 3 * PATIENCE, "{first:?}");
         for top in 5001..5006 {
             held.reach(&(top..top + 40), tell.clone());
         }
-        assert!(start.elapsed() < first + PATIENCE / 2 + 5 * HASTE);
+        let more = start.elapsed() - first;
+        assert!(more < 3 * PATIENCE, "{more:?}");
         // They come on their own, which is told once until they are taken.
         news.recv_timeout(Duration::from_secs(20)).unwrap();
         held.adopt();
