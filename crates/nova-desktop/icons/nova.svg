@@ -1,35 +1,120 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="-180 -180 360 360">
   <title>Nova</title>
+  <style>
+    #compact { display: none }
+    @media (max-width: 24px) {
+      #full { display: none }
+      #compact { display: inline }
+    }
+  </style>
   <defs>
-    <linearGradient id="left" x1="8%" y1="14%" x2="66%" y2="90%">
-      <stop stop-color="#0057f6"/>
-      <stop offset=".4" stop-color="#0429f5"/>
-      <stop offset="1" stop-color="#4900d8"/>
+    <radialGradient id="halo">
+      <stop stop-color="#2388ff" stop-opacity=".54"/>
+      <stop offset=".23" stop-color="#2388ff" stop-opacity=".335"/>
+      <stop offset=".54" stop-color="#2388ff" stop-opacity=".094"/>
+      <stop offset="1" stop-color="#2388ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="light">
+      <stop stop-color="#90e4ff" stop-opacity=".7"/>
+      <stop offset=".23" stop-color="#90e4ff" stop-opacity=".434"/>
+      <stop offset=".54" stop-color="#90e4ff" stop-opacity=".122"/>
+      <stop offset="1" stop-color="#90e4ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ray">
+      <stop stop-color="#0841c3"/><stop offset="1" stop-color="#3ebaff"/>
     </linearGradient>
-    <linearGradient id="right" x1="0%" y1="40%" x2="100%" y2="62%">
-      <stop stop-color="#003ff7"/>
-      <stop offset=".72" stop-color="#4b00ed"/>
-      <stop offset="1" stop-color="#3900c8"/>
+    <linearGradient id="beam">
+      <stop stop-color="white"/><stop offset="1" stop-color="#3095ff"/>
     </linearGradient>
-    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="28" y1="39" x2="9" y2="54">
-      <stop stop-color="#070450" stop-opacity=".8"/>
-      <stop offset="1" stop-color="#0c0061" stop-opacity="0"/>
+    <g id="spokes">
+      <path d="M0 -17 178 0 0 17Z" fill="url(#ray)"/>
+      <path d="M0 -9 162 0 0 9Z" fill="url(#beam)"/>
+      <g transform="rotate(45)">
+        <path d="M0 -17 109 0 0 17Z" fill="url(#ray)"/>
+        <path d="M0 -9 99 0 0 9Z" fill="url(#beam)"/>
+      </g>
+      <path id="links" d="M0 0 131.19 54.34 M0 0 42.86 103.47" stroke="#1459cf" stroke-width="17"/>
+      <path d="M0 0 131.19 54.34 M0 0 42.86 103.47" stroke="#72dbff" stroke-width="7"/>
+    </g>
+    <g id="edges" fill="none">
+      <path d="M0 -97 84 -48.5V48.5L0 97 -84 48.5V-48.5Z" stroke="#003b94" stroke-width="6"/>
+      <path d="M-84 -48.5 0 0 84 -48.5 M0 0V97" stroke="#f8fbff" stroke-opacity=".73" stroke-width="5"/>
+    </g>
+    <linearGradient id="blueTop" x1="0" x2="0" y2="1">
+      <stop stop-color="#d8f2ff"/><stop offset=".5" stop-color="#91dfff"/><stop offset="1" stop-color="#61a0d4"/>
     </linearGradient>
-    <linearGradient id="return" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#fold" x1="97" y1="79" x2="116" y2="64"/>
-    <linearGradient id="ribbon" x1="8%" y1="0%" x2="92%" y2="100%">
-      <stop stop-color="#00f1f5"/>
-      <stop offset=".42" stop-color="#00c3fc"/>
-      <stop offset=".76" stop-color="#0095ff"/>
-      <stop offset="1" stop-color="#0041dc"/>
+    <linearGradient id="blueLeft" x1="0" x2="1" y2="1">
+      <stop stop-color="#3971ce"/><stop offset=".5" stop-color="#1a5ac6"/><stop offset="1" stop-color="#1248ae"/>
     </linearGradient>
-    <path id="ascending" d="M6 119V22Q6 16 12 16L40 35V97Q40 100 37 102Z"/>
-    <path id="descending" d="M81 77V35Q81 29 87 26L122 9L115 26V100Q115 104 110 104Z"/>
+    <linearGradient id="blueRight" x1="1" x2="0" y2="1">
+      <stop stop-color="#69b0f6"/><stop offset=".5" stop-color="#3193f3"/><stop offset="1" stop-color="#216ecc"/>
+    </linearGradient>
+    <g id="blue" stroke-width="2">
+      <path d="M0 -97 84 -48.5 0 0 -84 -48.5Z" fill="url(#blueTop)" stroke="#91dfff"/>
+      <path d="M-84 -48.5 0 0V97L-84 48.5Z" fill="url(#blueLeft)" stroke="#1a5ac6"/>
+      <path d="M84 -48.5V48.5L0 97V0Z" fill="url(#blueRight)" stroke="#3193f3"/>
+      <use xlink:href="#edges"/>
+    </g>
+    <linearGradient id="indigoTop" x1="0" x2="0" y2="1">
+      <stop stop-color="#d5e6fd"/><stop offset=".5" stop-color="#86b7f9"/><stop offset="1" stop-color="#5985d0"/>
+    </linearGradient>
+    <linearGradient id="indigoLeft" x1="0" x2="1" y2="1">
+      <stop stop-color="#3768cd"/><stop offset=".5" stop-color="#1850c5"/><stop offset="1" stop-color="#1141ae"/>
+    </linearGradient>
+    <linearGradient id="indigoRight" x1="1" x2="0" y2="1">
+      <stop stop-color="#6293f2"/><stop offset=".5" stop-color="#276bed"/><stop offset="1" stop-color="#1b53c8"/>
+    </linearGradient>
+    <g id="indigo" stroke-width="2">
+      <path d="M0 -97 84 -48.5 0 0 -84 -48.5Z" fill="url(#indigoTop)" stroke="#86b7f9"/>
+      <path d="M-84 -48.5 0 0V97L-84 48.5Z" fill="url(#indigoLeft)" stroke="#1850c5"/>
+      <path d="M84 -48.5V48.5L0 97V0Z" fill="url(#indigoRight)" stroke="#276bed"/>
+      <use xlink:href="#edges"/>
+    </g>
+    <linearGradient id="coreTop" x1="0" x2="0" y2="1">
+      <stop stop-color="#e9faff"/><stop offset=".5" stop-color="#c6f8ff"/><stop offset="1" stop-color="#84b0d4"/>
+    </linearGradient>
+    <linearGradient id="coreLeft" x1="0" x2="1" y2="1">
+      <stop stop-color="#377bdc"/><stop offset=".5" stop-color="#1866d6"/><stop offset="1" stop-color="#1150b9"/>
+    </linearGradient>
+    <linearGradient id="coreRight" x1="1" x2="0" y2="1">
+      <stop stop-color="#6eb4ff"/><stop offset=".5" stop-color="#3898ff"/><stop offset="1" stop-color="#2671d4"/>
+    </linearGradient>
+    <g id="core" stroke-width="2">
+      <path d="M0 -97 84 -48.5 0 0 -84 -48.5Z" fill="url(#coreTop)" stroke="#c6f8ff"/>
+      <path d="M-84 -48.5 0 0V97L-84 48.5Z" fill="url(#coreLeft)" stroke="#1866d6"/>
+      <path d="M84 -48.5V48.5L0 97V0Z" fill="url(#coreRight)" stroke="#3898ff"/>
+      <use xlink:href="#edges"/>
+    </g>
+    <g id="nodes">
+      <use xlink:href="#blue" transform="translate(131.19 54.34) scale(.42)"/>
+      <use xlink:href="#indigo" transform="translate(42.86 103.47) scale(.31)"/>
+      <use xlink:href="#blue" transform="translate(-54.34 131.19) scale(.42)"/>
+      <use xlink:href="#indigo" transform="translate(-103.47 42.86) scale(.31)"/>
+    </g>
+    <path id="star" d="M0 -49.5 10 -10 67.5 0 10 10 0 49.5 -10 10 -67.5 0 -10 -10Z" fill="#f8fbff"/>
   </defs>
-  <g xmlns:xlink="http://www.w3.org/1999/xlink">
-    <use xlink:href="#ascending" fill="url(#left)"/>
-    <use xlink:href="#ascending" fill="url(#fold)"/>
-    <use xlink:href="#descending" fill="url(#right)"/>
-    <use xlink:href="#descending" fill="url(#return)"/>
+  <g id="full">
+    <circle r="165" fill="url(#halo)"/>
+    <use xlink:href="#spokes"/>
+    <use xlink:href="#spokes" transform="rotate(90)"/>
+    <use xlink:href="#spokes" transform="rotate(180)"/>
+    <use xlink:href="#spokes" transform="rotate(270)"/>
+    <use xlink:href="#nodes"/>
+    <use xlink:href="#blue" transform="translate(-131.19 -54.34) scale(.42)"/>
+    <use xlink:href="#indigo" transform="translate(-42.86 -103.47) scale(.31)"/>
+    <use xlink:href="#blue" transform="translate(54.34 -131.19) scale(.42)"/>
+    <use xlink:href="#indigo" transform="translate(103.47 -42.86) scale(.31)"/>
+    <use xlink:href="#core" transform="scale(.56)"/>
+    <circle r="68" fill="url(#light)"/>
+    <use xlink:href="#star"/>
   </g>
-  <path fill="url(#ribbon)" d="M6 22Q6 13 17 13H41Q46 13 50 18L112 98Q114 100.6 115 100Q114 109 103 109H85Q80 109 76 104L12 20Q7 14 6 22Z"/>
+  <g id="compact">
+    <path stroke="#1663ce" stroke-width="25" d="M-126 -52 126 52 M52 -126 -52 126"/>
+    <use xlink:href="#blue" transform="translate(126 52) scale(.53)"/>
+    <use xlink:href="#blue" transform="translate(-52 126) scale(.53)"/>
+    <use xlink:href="#blue" transform="translate(-126 -52) scale(.53)"/>
+    <use xlink:href="#blue" transform="translate(52 -126) scale(.53)"/>
+    <use xlink:href="#core" transform="scale(.84)"/>
+    <path fill="white" d="M0 -78 16 -16 90 0 16 16 0 78 -16 16 -90 0 -16 -16Z"/>
+  </g>
 </svg>

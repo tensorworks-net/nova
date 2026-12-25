@@ -12,7 +12,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 # The kinds of picture in the file, by size in pixels.
-KINDS = {32: [b"ic11"], 64: [b"ic12"], 128: [b"ic07"], 256: [b"ic08", b"ic13"], 512: [b"ic09", b"ic14"], 1024: [b"ic10"]}
+KINDS = {16: [b"icp4"], 32: [b"icp5", b"ic11"], 64: [b"icp6", b"ic12"], 128: [b"ic07"], 256: [b"ic08", b"ic13"], 512: [b"ic09", b"ic14"], 1024: [b"ic10"]}
 
 
 def page(svg, size):
@@ -28,7 +28,7 @@ def draw(chrome, svg, size, folder):
     source, target = folder / f"{size}.html", folder / f"{size}.png"
     source.write_text(page(svg, size))
     # Small windows are not possible everywhere, so all sizes are scaled from one window.
-    subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+    subprocess.run([chrome, "--headless", "--password-store=basic", f"--user-data-dir={folder / 'profile'}", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
                     "--default-background-color=00000000", f"--window-size={size},{size}",
                     f"--screenshot={target}", source.as_uri()], check=True, capture_output=True)
     data = target.read_bytes()
