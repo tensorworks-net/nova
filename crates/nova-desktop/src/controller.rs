@@ -676,6 +676,9 @@ pub struct Controller {
     passes: BTreeMap<String, u8>,
     /// How many passes had ended when the shields were last read.
     ended: u64,
+    /// The last field, as fields are dropped in order.
+    #[cfg(test)]
+    threads: tests::Threads,
 }
 
 /// A profile that is ready to show. Reading one can wait for the system keystore to be unlocked.
@@ -742,6 +745,8 @@ impl Controller {
             shield_reads: 0,
             passes: BTreeMap::new(),
             ended: 0,
+            #[cfg(test)]
+            threads: Default::default(),
         };
         this.go_on();
         this.refresh(true);

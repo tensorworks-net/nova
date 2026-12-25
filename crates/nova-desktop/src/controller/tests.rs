@@ -98,6 +98,27 @@ impl Ui for TestUi {
     }
 }
 
+/// Waits until nothing uses the profile any more, as a test removes its folder next. SQLite can crash if the file of
+/// a database is deleted and made again while another thread has it open.
+#[derive(Default)]
+pub(super) struct Threads(std::sync::Weak<Nova>);
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.0.strong_count() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(self.0.strong_count() == 0 || std::thread::panicking(), "a thread goes on after the test");
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.cancel(self.downloads.keys().copied().collect());
+    }
+}
+
 fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Receiver<Read>) {
     let node = Arc::new(Nova::open(dir).unwrap());
     let (tx, events) = mpsc::channel();
@@ -105,6 +126,7 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         let _ = tx.send(event);
     }));
     let (reads, queue) = mpsc::channel();
+    let threads = Threads(Arc::downgrade(&node));
     let controller = Controller {
         navigation: navigation::Navigation::new(node.clone(), bus.clone()),
         node,
@@ -137,6 +159,7 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         shield_reads: 0,
         passes: BTreeMap::new(),
         ended: 0,
+        threads,
     };
     (controller, events, queue)
 }
