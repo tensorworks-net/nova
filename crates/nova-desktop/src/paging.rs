@@ -408,7 +408,7 @@ mod tests {
         let (told, news) = mpsc::channel();
         let mut held = list(10_000, 0);
         let tell = move |_: &Arc<Source<Numbers>>| _ = told.send(());
-        let pace = PATIENCE.as_millis() as u64 + 60;
+        let pace = 4 * PATIENCE.as_millis() as u64;
         feed(&held).pace.store(pace, Ordering::Relaxed);
         let start = Instant::now();
         assert!(!held.reach(&(5000..5040), tell.clone()));
@@ -436,12 +436,16 @@ mod tests {
         let (told, news) = mpsc::channel();
         let mut held = list(10_000, 0);
         let tell = move |_: &Arc<Source<Numbers>>| _ = told.send(());
-        feed(&held).pace.store(PATIENCE.as_millis() as u64 + 60, Ordering::Relaxed);
+        // Far longer than the list waits, as a busy computer can wake it late.
+        let pace = 4 * PATIENCE.as_millis() as u64;
+        feed(&held).pace.store(pace, Ordering::Relaxed);
         // Nobody adopts what this reads.
-        held.reach(&(5000..5040), tell.clone());
+        assert!(!held.reach(&(5000..5040), tell.clone()));
+        feed(&held).pace.store(0, Ordering::Relaxed);
         news.recv_timeout(Duration::from_secs(20)).unwrap();
         rest(&held);
         assert!(news.try_recv().is_err(), "told once");
+        feed(&held).pace.store(pace, Ordering::Relaxed);
         held.reach(&(9000..9040), tell);
         assert!(!held.has(&(9000..9040)));
         news.recv_timeout(Duration::from_secs(20)).unwrap();

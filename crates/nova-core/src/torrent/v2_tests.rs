@@ -170,7 +170,11 @@ fn with_seed(corrupt: bool, work: impl FnOnce()) {
             if corrupt {
                 msg[13] ^= 1;
             }
-            socket.write_all(&msg).unwrap();
+            // Nova may hang up on a peer that sends wrong data before it has read everything.
+            match socket.write_all(&msg) {
+                Err(_) if corrupt && sent > 0 => break,
+                result => result.unwrap(),
+            }
             sent += len;
         }
         assert!(sent > 0);

@@ -5,12 +5,13 @@ use super::{
     swarm, Bridge, BridgeOptions, TORRENTS_DIR,
 };
 use crate::{
-    bencode,
+    bencode::{self, Value},
     bridges::Provider,
     entry::{Source, TorrentSource},
     files::FileStore,
     merkle, DownloadCancel, Hit, Nova, Turn, BITTORRENT, SEED,
 };
+use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -62,6 +63,24 @@ struct Origin {
     peer: SocketAddr,
 }
 
+/// The torrent of these files in this order. librqbit makes a wrong one if it finds an empty file last.
+fn metainfo(files: &[(String, Vec<u8>)], unit: u32) -> Vec<u8> {
+    let dict = |fields: Vec<(&str, Value)>| Value::Dict(fields.into_iter().map(|(k, v)| (k.into(), v)).collect());
+    let content: Vec<u8> = files.iter().flat_map(|(_, data)| data).copied().collect();
+    let pieces = content.chunks(unit as usize).flat_map(|piece| Sha1::digest(piece).to_vec()).collect();
+    let files = files.iter().map(|(path, data)| {
+        let path = path.split('/').map(|part| Value::Bytes(part.into())).collect();
+        dict(vec![("length", Value::Int(data.len() as i64)), ("path", Value::List(path))])
+    });
+    let info = dict(vec![
+        ("files", Value::List(files.collect())),
+        ("name", Value::Bytes("shared".into())),
+        ("piece length", Value::Int(unit.into())),
+        ("pieces", Value::Bytes(pieces)),
+    ]);
+    bencode::encode(&dict(vec![("info", info)]))
+}
+
 fn origin(root: &Path, files: &[(String, Vec<u8>)], unit: u32) -> Origin {
     let dir = root.join("shared");
     for (path, data) in files {
@@ -73,10 +92,15 @@ fn origin(root: &Path, files: &[(String, Vec<u8>)], unit: u32) -> Origin {
     let options = BridgeOptions { listen: true, disable_dht: true, ..Default::default() };
     let bridge = Bridge::with_options(&root.join("origin"), options);
     let session = rt.block_on(bridge.session()).unwrap();
-    let options = librqbit::CreateTorrentOptions { name: Some("shared"), trackers: vec![], piece_length: Some(unit) };
-    let (created, _) = rt.block_on(session.create_and_serve_torrent(&dir, options)).unwrap();
+    let metainfo = metainfo(files, unit);
     let torrent = root.join("shared.torrent");
-    fs::write(&torrent, created.as_bytes().unwrap()).unwrap();
+    fs::write(&torrent, &metainfo).unwrap();
+    let options = librqbit::AddTorrentOptions {
+        overwrite: true,
+        output_folder: Some(dir.to_str().unwrap().into()),
+        ..Default::default()
+    };
+    rt.block_on(session.add_torrent(librqbit::AddTorrent::from_bytes(metainfo), Some(options))).unwrap();
     let peer = local(session.listen_addr().unwrap().port());
     Origin { bridge, rt, torrent, peer }
 }
