@@ -116,8 +116,10 @@ fn files_of_a_torrent_arrive_together_and_are_seeded_after_a_restart() {
     let root = tmp.path();
     let mut files: Vec<_> = (0..40).map(|i| (format!("small/{i:02}.txt"), bytes(i, 900 + i * 700))).collect();
     files.push(("big.bin".into(), bytes(99, 6_000_000)));
-    files.push(("later.bin".into(), bytes(98, 3_000_000)));
+    // The client never calls a file complete that comes after an empty one and starts within a piece.
     files.push(("empty".into(), vec![]));
+    files.push(("later.bin".into(), bytes(98, 3_000_000)));
+    files.push(("last".into(), vec![]));
     let total: usize = files.iter().map(|(_, data)| data.len()).sum();
     let origin = origin(root, &files, 65536);
     let first = root.join("first");
@@ -164,7 +166,8 @@ fn files_of_a_torrent_arrive_together_and_are_seeded_after_a_restart() {
     for (path, data) in &files {
         assert!(fs::read(root.join("again/shared").join(path)).unwrap() == *data, "{path}");
     }
-    assert!(seeder.seeding()[0].uploaded >= total as u64);
+    let uploaded = seeder.seeding()[0].uploaded;
+    assert!(uploaded >= total as u64, "{uploaded} of {total}");
 
     // Settings apply at once, also those of another process.
     seeder.set_option(BITTORRENT, SEED, false).unwrap();

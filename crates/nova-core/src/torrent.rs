@@ -439,6 +439,23 @@ impl Share {
         }
     }
 
+    /// How much the client has of each file. Its own count stops at an empty file, so that a file after one that shares
+    /// a piece with a file before it never becomes complete.
+    fn progress(&self) -> Vec<u64> {
+        let api = librqbit::Api::new(self.session.clone(), None);
+        let Ok((have, _)) = api.api_dump_haves(TorrentIdOrHash::Id(self.id)) else { return vec![] };
+        let progress = self.handle.with_metadata(|m| {
+            let unit = u64::from(m.lengths().default_piece_length());
+            let files = m.file_infos.iter().map(|f| {
+                let (start, end) = (f.offset_in_torrent, f.offset_in_torrent + f.len);
+                let pieces = f.piece_range_usize().filter(|i| have[*i]).map(|i| i as u64 * unit);
+                pieces.map(|at| end.min(at + unit).saturating_sub(start.max(at))).sum()
+            });
+            files.collect()
+        });
+        progress.unwrap_or_default()
+    }
+
     /// Whether the folder has parts of files that are still to be finished. Pieces that reach into a finished file
     /// do not count.
     fn is_partial(&self, taken: &HashSet<usize>) -> bool {
@@ -505,7 +522,7 @@ impl Managed {
 
     /// Whether the client has a part of this file.
     pub fn has_begun(&self, file: u64) -> bool {
-        self.share.handle.stats().file_progress.get(file as usize).is_some_and(|n| *n > 0)
+        self.share.progress().get(file as usize).is_some_and(|n| *n > 0)
     }
 
     /// Wait for one file, which is still in the client's folder then. Returns none if others that this download
@@ -537,22 +554,22 @@ impl Managed {
                 if !bridge.session.lock().await.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
                     return Err("BitTorrent has been turned off.".into());
                 }
-                let stats = handle.stats();
-                if let Some(err) = stats.error {
+                if let Some(err) = handle.stats().error {
                     return Err(format!("torrent download failed: {err}"));
                 }
-                let done = stats.file_progress.get(file).copied().unwrap_or(0).min(size);
+                let files = self.share.progress();
+                let done = files.get(file).copied().unwrap_or(0).min(size);
                 let map = api.api_dump_haves(TorrentIdOrHash::Id(*id)).ok().and_then(|(bits, _)| {
                     let have = bits.get(pieces.clone())?;
                     Some(crate::BlockMap::torrent(size, unit.into(), have.len() as u64, |range| {
                         have[range].count_ones() as u32
                     }))
                 });
-                progress(done, map, &stats.file_progress);
+                progress(done, map, &files);
                 if done == size {
                     return Ok(Some(handle.output_folder().join(relative)));
                 }
-                if !self.finished(&stats.file_progress, file).is_empty() {
+                if !self.finished(&files, file).is_empty() {
                     return Ok(None);
                 }
                 tokio::time::sleep(POLL).await;
@@ -572,7 +589,7 @@ impl Managed {
 
     /// The selected files that can be moved out of the client's folder now.
     pub fn ready(&self) -> Vec<Member> {
-        self.finished(&self.share.handle.stats().file_progress, usize::MAX)
+        self.finished(&self.share.progress(), usize::MAX)
     }
 
     pub fn selected(&self) -> Vec<Member> {
