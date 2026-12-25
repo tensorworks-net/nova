@@ -24,6 +24,7 @@ const MAX_COMPARED: usize = 1000;
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
 pub struct Version {
+    pub approvers: Vec<String>,
     pub seq: u64,
     pub id: String,
     pub name: String,
@@ -57,6 +58,8 @@ pub struct Changes {
     pub removed: u64,
     /// The old and new name of the index.
     pub renamed: Option<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publishing: Option<Box<(crate::PublishingPolicy, crate::PublishingPolicy)>>,
     pub schema: Option<(Schema, Schema)>,
     pub semantics: Option<Box<(crate::semantic::Profile, crate::semantic::Profile)>>,
     pub entries: Vec<Change>,
@@ -69,7 +72,11 @@ impl Changes {
 
     /// Whether publishing or following this version makes a difference.
     pub fn is_empty(&self) -> bool {
-        self.total() == 0 && self.renamed.is_none() && self.schema.is_none() && self.semantics.is_none()
+        self.total() == 0
+            && self.publishing.is_none()
+            && self.renamed.is_none()
+            && self.schema.is_none()
+            && self.semantics.is_none()
     }
 
     fn settings(&mut self, old: (&str, &Config), new: (&str, &Config)) {
@@ -299,6 +306,58 @@ impl Draft {
     }
 }
 
+/// Local edits that can be replayed without overwriting another publisher.
+pub(crate) struct Pending {
+    pub name: String,
+    pub next: i64,
+    pub entries: Vec<(u64, Option<FileEntry>)>,
+}
+
+impl Nova {
+    pub(crate) fn rebase_edits(
+        &self,
+        id: &str,
+        incoming: &Manifest,
+        directory: &Directory,
+        config: &Config,
+        source: &mut dyn RangeSource,
+    ) -> Result<Pending, String> {
+        let draft = self.draft(&crate::local_index(&self.dir, id)?, id)?;
+        let (name, _, base) = draft.base.as_ref().ok_or("Missing base version")?;
+        let conflict = "The same settings or entries changed on both devices. Your working copy is unchanged.";
+        let mut pending = Pending {
+            name: incoming.name.clone(),
+            next: incoming.next_file_id().ok_or("Missing file counter")?,
+            entries: vec![],
+        };
+        if draft.name != *name {
+            if name != &incoming.name && draft.name != incoming.name {
+                return Err(conflict.into());
+            }
+            pending.name = draft.name.clone();
+        }
+        if protocol::encode(base)? != protocol::encode(&draft.config)? {
+            return Err(
+                "Local schema or vocabulary edits need review before updating. Your working copy is unchanged.".into(),
+            );
+        }
+        let mut trees = Trees { node: self, source };
+        for &entry in draft.touched.as_ref().ok_or("Missing edit history")?.keys() {
+            let Some(edit) = draft.change(self, entry)? else { continue };
+            if protocol::encode(base)? != protocol::encode(config)?
+                || (edit.kind == ChangeKind::Added && entry < incoming.next_file_id().unwrap() as u64)
+                || protocol::encode(&draft.published(self, entry)?)?
+                    != protocol::encode(&trees.lookup(directory, entry)?)?
+            {
+                return Err(conflict.into());
+            }
+            pending.next = pending.next.max((entry as i64).checked_add(1).ok_or("File ID space exhausted")?);
+            pending.entries.push((entry, edit.after));
+        }
+        Ok(pending)
+    }
+}
+
 impl Nova {
     fn draft(&self, path: &Path, id: &str) -> Result<Draft, String> {
         let conn = index::open_ro(path)?;
@@ -382,6 +441,7 @@ impl Nova {
             }
             let stored = node.files.path(&hash).metadata().and_then(|m| m.modified()).ok();
             versions.push(Version {
+                approvers: manifest.approvers(),
                 seq: manifest.seq,
                 id: hex::encode(hash),
                 name: manifest.name.clone(),
@@ -407,21 +467,31 @@ impl Nova {
         let mut source = node.fetcher().routed(head);
         let version = parse_hash(version).ok_or("Bad version")?;
         let unavailable = |e: String| format!("Peers that are online do not have all records of this version. {e}");
-        let manifest = node.manifest(&mut source, &version).map_err(unavailable)?;
-        let head = node.manifest(&mut source, &head)?;
-        if manifest.signer != head.signer {
-            return Err("That version belongs to a different index".into());
-        }
+        // Only walk hashes committed by our verified head. Two unrelated
+        // indexes can have the same founding key.
+        let mut cursor = head;
+        let manifest = loop {
+            let current = node.manifest(&mut source, &cursor).map_err(unavailable)?;
+            if cursor == version {
+                break current;
+            }
+            cursor = current.prev_hash()?.ok_or("That version belongs to a different index or branch")?;
+        };
         let (new, config) = protocol::header(&mut source, &node.files, &manifest).map_err(unavailable)?;
         if !config.reader.readable() {
             return Err(crate::access::NO_KEY.into());
         }
+        let mut publishing = None;
         let old = match manifest.prev_hash()? {
             None => None,
             Some(prev) => {
-                let manifest = node.manifest(&mut source, &prev).map_err(unavailable)?;
-                let (directory, config) = protocol::header(&mut source, &node.files, &manifest).map_err(unavailable)?;
-                Some((manifest.name, directory, config))
+                let prior = node.manifest(&mut source, &prev).map_err(unavailable)?;
+                let (directory, config) = protocol::header(&mut source, &node.files, &prior).map_err(unavailable)?;
+                let pair = (prior.policy(), manifest.policy());
+                if pair.0 != pair.1 {
+                    publishing = Some(Box::new(pair));
+                }
+                Some((prior.name, directory, config))
             }
         };
         let mut found = Found::default();
@@ -429,7 +499,7 @@ impl Nova {
         let before = old.as_ref().map(|(_, d, _)| Side::Link(d.metadata.clone()));
         trees.compare(before, Some(Side::Link(new.metadata)), "", &mut found).map_err(unavailable)?;
         let [added, changed, removed] = found.counts;
-        let mut changes = Changes { added, changed, removed, ..Default::default() };
+        let mut changes = Changes { added, changed, removed, publishing, ..Default::default() };
         if let Some((name, _, before)) = &old {
             changes.settings((name, before), (&manifest.name, &config));
         }

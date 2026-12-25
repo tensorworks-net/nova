@@ -1,4 +1,6 @@
 //! Blocking API shared by the desktop and command line.
+mod authority;
+pub use authority::{PublishingPolicy, Quorum};
 mod access;
 mod backup;
 mod bencode;
@@ -353,13 +355,24 @@ impl Nova {
     }
 
     pub fn create_index(&self, name: &str) -> Result<IndexSummary, String> {
-        self.create_here(name, None)
+        self.create_here(name, None, None)
     }
 
-    fn create_here(&self, name: &str, encryption: Option<&Secret>) -> Result<IndexSummary, String> {
+    fn create_here(
+        &self,
+        name: &str,
+        encryption: Option<&Secret>,
+        policy: Option<&PublishingPolicy>,
+    ) -> Result<IndexSummary, String> {
         let _lock = write_lock(&self.dir)?;
         let mark = encryption.map(|key| access::save_encryption_key(&self.dir, key)).transpose()?;
         let (id, path) = new_local_index(&self.dir, name, mark.as_ref())?;
+        if let Some(policy) = policy {
+            if let Err(e) = authority::store_draft(&path, policy) {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        }
         summarize(&self.files, &id, &path)
     }
 
@@ -482,17 +495,95 @@ impl Nova {
     }
 
     pub fn publish(&self, id: &str, key_name: &str, passphrase: Option<&str>) -> Result<Published, String> {
+        self.publish_signed(id, &[(key_name, passphrase)], None)
+    }
+
+    /// Supply the version reviewed by the administrator with any policy change.
+    /// None as the reviewed version means first publication only.
+    pub fn publish_signed(
+        &self,
+        id: &str,
+        credentials: &[(&str, Option<&str>)],
+        mut change: Option<(Option<&str>, PublishingPolicy)>,
+    ) -> Result<Published, String> {
         let node = self.of(id);
         let path = local_index(&node.dir, id)?;
-        if !self.is_publishable(id)? {
-            let seq = index::load_published(&node.dir, id).map_or(0, |p| p.seq);
-            return Err(format!("Nothing has changed since version {seq} of this index."));
+        let before = index::load_published(&node.dir, id);
+        let version = before.as_ref().map(|p| p.id.as_str());
+        if let Some((expected, policy)) = &mut change {
+            if *expected != version {
+                return Err("Review the latest version before changing permissions".into());
+            }
+            policy.normalize()?;
         }
-        // Windows Hello can wait for the user, so open the key before taking the lock.
-        let key = keys::unlock(&self.profile, key_name, passphrase).map_err(|e| e.to_string())?;
+        if credentials.is_empty() || credentials.len() > 128 {
+            return Err("Select 1 to 128 signing keys".into());
+        }
+        // Unlock before taking the write lock. System confirmation can wait for user input.
+        let keys = credentials
+            .iter()
+            .map(|(name, pass)| keys::unlock(&self.profile, name, *pass).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let label = credentials.iter().map(|(k, _)| k.trim()).collect::<Vec<_>>().join(", ");
+        let parent = node.publication(id)?;
+        if let Some((hash, m)) = &parent {
+            if m.authority.is_some() || change.is_some() {
+                node.check_latest(*hash, m)?;
+            }
+        }
         let _lock = write_lock(&node.dir)?;
+        if index::load_published(&node.dir, id).as_ref().map(|p| p.id.as_str()) != version {
+            return Err("The published version changed. Review and try again.".into());
+        }
+        if parent.is_none() {
+            if let Some(saved) = authority::draft_policy(&path)? {
+                if change.as_ref().is_some_and(|(_, p)| p != &saved) {
+                    return Err("Draft permissions changed. Review the publishing keys again.".into());
+                }
+                change = Some((None, saved));
+            }
+        }
+        let next_id = index::open_ro(&path)?
+            .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_id'", [], |r| r.get::<_, i64>(0))
+            .map_err(protocol::err)?;
+        if let (Some((hash, m)), Some((_, policy))) = (&parent, &change) {
+            if m.policy() == *policy {
+                return Err("Permissions are unchanged".into());
+            }
+            let signed =
+                m.clone().approve(policy.clone(), m.next_file_id().unwrap_or(next_id), &keys, Some((m, hash)))?;
+            return record(&node, id, &label, &signed);
+        }
+        if !self.is_publishable(id)? {
+            return Err(format!("Nothing has changed since version {} of this index.", before.map_or(0, |p| p.seq)));
+        }
         self.update_listed(&path)?;
-        publish(&node, id, key_name, &key)
+        let meta = index::meta(&path)?;
+        let marks = access::Marks { peering: node.files.realm(), encryption: meta.encryption_mark()? };
+        let manifest = protocol::incremental::checked(&node.files, &path, |root, count| {
+            let first = || Manifest::first(&meta.name, &root, count, marks, &keys[0]);
+            let manifest = match parent {
+                Some((hash, m)) => {
+                    if m.marks()? != marks {
+                        return Err("Index access keys changed".into());
+                    }
+                    if m.authority.is_some() {
+                        first().approve(m.policy(), next_id, &keys, Some((&m, &hash)))?
+                    } else if keys.len() == 1 {
+                        Manifest::next(&m, &hash, &meta.name, &root, count, &keys[0])?
+                    } else {
+                        return Err("Configure publishing keys first".into());
+                    }
+                }
+                None => match change {
+                    Some((_, policy)) => first().approve(policy, next_id, &keys, None)?,
+                    None if keys.len() == 1 => first(),
+                    _ => return Err("Provide a publishing policy to start with multiple keys".into()),
+                },
+            };
+            Ok(manifest)
+        })?;
+        record(&node, id, &label, &manifest)
     }
 
     pub fn followed(&self) -> Result<Vec<KnownIndex>, String> {
@@ -623,7 +714,7 @@ impl Nova {
         // Only manifests have been read so far. Load metadata once, for the
         // newest reachable signed head. An explicit later version stays exact.
         let resolve = requested == chain.index_id || encryption.is_some() || files.peering.is_some() || listed;
-        let newer = resolve.then(|| self.newer_head(id_hash, &chain, fetcher.last_source)).flatten();
+        let newer = resolve.then(|| self.newer_head(id_hash, &chain, fetcher.last_source)).transpose()?.flatten();
         let (id_hash, manifest, chain, mut fetcher) = newer.unwrap_or((id_hash, manifest, chain, fetcher));
         let id = hex::encode(id_hash);
         if light {
@@ -657,6 +748,9 @@ impl Nova {
         let version = hex::encode(hash);
         let bytes = files.get(&hash).map_err(|e| e.to_string())?.ok_or("that version's manifest is not stored")?;
         let manifest = Manifest::decode(&bytes)?;
+        index::verify_chain(&manifest, &hash, &mut |h| {
+            files.fetch_small(&mut files.clone(), h).map_err(protocol::err)
+        })?;
         let path = index::fetched_file(&node.dir, &version);
         if !path.is_file() || index::meta(&path).is_err() {
             let mut local = files.clone();
@@ -704,30 +798,10 @@ fn new_local_index(dir: &Path, name: &str, encryption: Option<&files::Hash>) -> 
     Ok((id, path))
 }
 
-fn publish(node: &Nova, id: &str, key_name: &str, key: &ed25519_dalek::SigningKey) -> Result<Published, String> {
+fn record(node: &Nova, id: &str, key_name: &str, manifest: &Manifest) -> Result<Published, String> {
     let (data_dir, store) = (&node.dir, &node.files);
-    let index_path = local_index(data_dir, id)?;
-
-    let meta = index::meta(&index_path)?;
-    let marks = access::Marks { peering: store.realm(), encryption: meta.encryption_mark()? };
-    let name = meta.name;
-    let (root, count) = protocol::publish(store, &index_path)?;
-
-    let manifest = match index::load_published(data_dir, id) {
-        None => Manifest::first(&name, &root, count, marks, key),
-        Some(prev) => {
-            let prev_hash = parse_hash(&prev.id).ok_or("publish record is corrupt")?;
-            let prev_bytes = store
-                .get(&prev_hash)
-                .map_err(|e| e.to_string())?
-                .ok_or("the previous version's manifest is missing from the store")?;
-            let prev_manifest = Manifest::decode(&prev_bytes)?;
-            if prev_manifest.marks()? != marks {
-                return Err("The index's keys no longer match its published versions".into());
-            }
-            Manifest::next(&prev_manifest, &prev_hash, &name, &root, count, key)?
-        }
-    };
+    let root = manifest.directory_hash()?;
+    let count = manifest.count;
     let (version, _) = store.import_bytes(&manifest.encode()).map_err(|e| e.to_string())?;
 
     let published = Published {

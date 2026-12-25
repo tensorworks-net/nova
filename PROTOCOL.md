@@ -8,7 +8,7 @@ Nova distributes versioned file collections among peers. Each signed version
 identifies a directory with two independent trees. One maps stable IDs
 to metadata for files and folders. The other identifies ranges and blocks that peers can store
 and serve independently. A reader can verify a single result using the
-publisher's key and a path through the directory.
+verified signing history and a path through the directory.
 
 A peering key restricts distribution. A separate encryption key lets a
 publisher authorize storage without granting access to file contents.
@@ -89,15 +89,16 @@ The first version, or **genesis**, establishes the permanent index ID.
 | `index_id` | hash or null | Genesis hash |
 | `prev` | hash or null | Immediately preceding version hash |
 | `peering`, `encryption` | hash or null | Independent key commitments from [§4](#4-private-indexes) |
-| `signer` | b[32] | Publisher's Ed25519 public key |
-| `sig` | b[64] | Ed25519 signature |
+| `signer` | b[32] | Founding Ed25519 public key |
+| `sig` | bytes | Ed25519 signature (64 bytes), empty for shared publishing |
+| `authority?` | map | Shared publishing rules and signatures (§2.3) |
 
 Names MUST exclude leading and trailing whitespace, control characters,
 U+061C, U+200E, U+200F, U+2028–U+202E and U+2066–U+2069.
 
 ### 2.1. Signature input
 
-Let `N` be the UTF-8 bytes of `name`. Let `value(null) = Z(32)` and
+When `authority` is absent, let `N` be the UTF-8 bytes of `name`. Let `value(null) = Z(32)` and
 `value(x) = x` for a hash. Let `mark(null) = 0x00 ∥ Z(32)` and
 `mark(x) = 0x01 ∥ x` otherwise. Sign the following byte string with Ed25519.
 
@@ -109,7 +110,7 @@ Let `N` be the UTF-8 bytes of `name`. Let `value(null) = Z(32)` and
 
 ### 2.2. Chain validation
 
-1. Verify the requested hash and strictly verify each signature with `signer`.
+1. Verify the requested hash. Strictly verify signatures and permissions under §2.1 or §2.3.
 2. At sequence zero, require null `index_id` and `prev`. Use this version's
    hash as the index ID.
 3. For every successor, require both hashes, a sequence increment of one
@@ -120,6 +121,53 @@ Let `N` be the UTF-8 bytes of `name`. Let `value(null) = Z(32)` and
 
 A reader MUST reject a failed check. Acceptance of a new publisher key is
 a local trust decision independent of signature verification.
+
+### 2.3. Shared publishing
+
+An optional manifest extension leaves object addressing and transport unchanged.
+The permanent ID is still the 32-byte genesis hash. Older readers reject
+manifests using this extension. The founding key stays fixed for trust and
+identification, even after its permissions change.
+
+```text
+authority = {policy: Policy, next_id: u64, signers: [text], signatures: [b[64]]}
+Policy    = {publish: Quorum, mint: Quorum, revoke: Quorum, root: Quorum}
+Quorum    = {keys: [text], required: u64}
+```
+
+Keys and signers are lowercase hex Ed25519 public keys. Reject invalid or
+weak keys. Each list MUST be strictly sorted with no duplicates. Each role
+allows at most 64 keys. Its threshold MUST be between 1 and the number of
+keys. Empty mint and revoke lists with threshold 1 disable those grants.
+A key may hold multiple roles. The signing list has 1 to 128 keys with
+exactly one corresponding signature each.
+
+Set `sig` to empty bytes and `authority.signatures` to an empty array.
+Each signer signs `"nova-index-v4" ∥ 0x02 ∥ C(manifest)` in this form.
+The signing roster, founding key and all policy fields remain in the
+message. Strictly verify every signature at its corresponding position.
+The version hash includes the completed signatures. Verifying signatures
+on a successor alone does not establish permission to publish it.
+
+* Genesis requires both root and publish thresholds. The founding key
+  MUST be a signing member of the initial root role.
+* A version without this extension gives its founding key all four roles
+  with threshold 1. Once present, the extension MUST remain present.
+* Each successor uses **its parent's policy** for authorization. An
+  unchanged policy requires the publish threshold. A changed policy MUST
+  retain the name, directory and count. The previous root threshold
+  authorizes any valid policy change. Otherwise only publish membership
+  may change. Adding members requires the mint threshold and removing
+  members requires the revoke threshold. A replacement requires both.
+* `next_id` is the next unused file ID in the range 1 through 2⁶³−1.
+  It MUST never decrease and MUST remain unchanged for policy changes
+  when the previous manifest has a counter. Working copies reject live
+  entries at or beyond this counter.
+
+Each change takes effect for subsequent versions. All prior approvals
+remain verifiable against the policies in effect at the time. A client
+MUST NOT use a higher sequence alone to select between conflicting
+branches. Disconnected signers can produce concurrent versions.
 
 ## 3. Directory and trees
 
@@ -196,7 +244,7 @@ version by its hexadecimal hash. The full mapping is included in Config.
 For RDF export the graph name is `nova:version:<version-hash>`. Identify
 the index by `nova:index:<index-id>` and append `/entry/<decimal-id>` for
 each entry. Link to `nova:content:<root>` where present and identify the
-signer as `nova:publisher:<public-key-hex>`. The same content in two
+founding key as `nova:publisher:<public-key-hex>`. The same content in two
 indexes can carry different assertions. Unmapped fields have predicates
 scoped to the index under `/property/` with form-url-encoded keys.
 An entry's explicit class supplements its structural types. References
@@ -1125,11 +1173,11 @@ signed objects and proofs independently of discovery and inventory.
 **Key handling.** Invites convey bearer secrets. The checksum detects
 transcription errors and provides no authentication. Anyone holding a
 peering key can establish a session.
-A change of shared key requires a new index. Previously distributed copies
+Changing a peering or encryption key requires a new index. Previously distributed copies
 remain accessible to holders of the original keys.
 
 **Information disclosure.** Deterministic encryption preserves equality
-under the same key. Storage peers can observe the index name, signer, file
+under the same key. Storage peers can observe the index name, signing keys, roles, file
 IDs, addition times, counts, sizes and changes between versions. Discovery
 can reveal addresses, timing and repeated topics. LAN head announcements are
 not encrypted, and servers learn the peer ID of each reader. A seed sees registrations

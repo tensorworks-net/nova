@@ -159,7 +159,16 @@ impl Builder<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn publish(store: &FileStore, path: &Path) -> Result<(Hash, u64), String> {
+    checked(store, path, |hash, count| Ok((hash, count)))
+}
+
+pub(crate) fn checked<T>(
+    store: &FileStore,
+    path: &Path,
+    sign: impl FnOnce(Hash, u64) -> Result<T, String>,
+) -> Result<T, String> {
     let mut conn = index::open_rw(path)?;
     let tx = conn.transaction().map_err(err)?;
     let mut settings = config(&tx)?;
@@ -179,10 +188,11 @@ pub(super) fn publish(store: &FileStore, path: &Path) -> Result<(Hash, u64), Str
         Some(result) => result,
         None => super::rebuild(store, &tx, settings)?,
     };
+    let signed = sign(result.0, result.1)?;
     tx.execute("INSERT OR REPLACE INTO meta VALUES('checkpoint',?)", [hex::encode(result.0)]).map_err(err)?;
     tx.execute("DELETE FROM publish_dirty", []).map_err(err)?;
     tx.commit().map_err(err)?;
-    Ok(result)
+    Ok(signed)
 }
 
 #[cfg(test)]

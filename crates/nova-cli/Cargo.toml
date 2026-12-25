@@ -4,6 +4,7 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Use nova-cli to publish and search signed catalogs, download individual files, or preserve entire collections in a peer-to-peer archive."
 
 [[bin]]
 name = "nova-cli"

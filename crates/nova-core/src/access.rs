@@ -549,11 +549,23 @@ pub struct IndexAccess {
 
 impl Nova {
     pub fn create_private_index(&self, name: &str, keys: &IndexKeys) -> Result<crate::IndexSummary, String> {
+        self.create_index_with_policy(name, keys, None)
+    }
+
+    pub fn create_index_with_policy(
+        &self,
+        name: &str,
+        keys: &IndexKeys,
+        mut policy: Option<crate::PublishingPolicy>,
+    ) -> Result<crate::IndexSummary, String> {
         index::validate_name(name)?;
-        let Some(key) = &keys.peering else { return self.create_here(name, keys.encryption.as_ref()) };
+        if let Some(p) = &mut policy {
+            p.normalize()?;
+        }
+        let Some(key) = &keys.peering else { return self.create_here(name, keys.encryption.as_ref(), policy.as_ref()) };
         let (store, created) = self.realms()?.enter(key)?;
         let node = self.view(store);
-        let result = node.create_here(name, keys.encryption.as_ref());
+        let result = node.create_here(name, keys.encryption.as_ref(), policy.as_ref());
         if created && result.is_err() {
             self.realms()?.discard(&node.files);
         }

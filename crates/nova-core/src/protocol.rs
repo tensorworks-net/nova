@@ -550,7 +550,8 @@ impl<'a> Builder<'a> {
         Ok((hash(&put(self.store, &encode(&d)?)?)?, d.metadata.count))
     }
 }
-mod incremental;
+pub(crate) mod incremental;
+#[cfg(test)]
 pub(crate) fn publish(store: &FileStore, path: &Path) -> Result<(Hash, u64), String> {
     incremental::publish(store, path)
 }

@@ -182,10 +182,23 @@ enum Command {
     },
     /// Remove a file or folder by ID.
     Remove { index: String, file: u64 },
+    /// Show effective publishing permissions. Copy the policy object to JSON to edit it.
+    PublishingKeys { index: String },
+    /// Start editing a followed shared index or update its local working copy.
+    Checkout { index: String },
     /// Sign and publish the next version.
     Publish {
         index: String,
         key: String,
+        /// Additional local key names for threshold approvals.
+        #[arg(long)]
+        also: Vec<String>,
+        /// First publication with permissions, or a permission-only change.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Reviewed version hash. Required for changing existing permissions.
+        #[arg(long, requires = "policy")]
+        parent: Option<String>,
         #[arg(long)]
         passphrase_stdin: bool,
     },
@@ -555,6 +568,7 @@ fn run(mut args: Args) -> Result<Value, String> {
     if matches!(
         args.command,
         Serve
+            | Checkout { .. }
             | Peers { .. }
             | Follow { .. }
             | Resolve { .. }
@@ -564,7 +578,8 @@ fn run(mut args: Args) -> Result<Value, String> {
             | Replication { action: ReplicationAction::Sync { .. } }
             | Search { distributed: true, .. }
             | Search { verify: true, .. }
-    ) || matches!(&args.command, Versions { index, version: Some(_), .. } if index.len() == 64)
+    ) || matches!(&args.command, Publish { index,.. } if node.shared_publishing(index)?)
+        || matches!(&args.command, Versions { index, version: Some(_), .. } if index.len() == 64)
     {
         let mut config = nova_core::DiscoveryConfig::from_env()?;
         if !args.bootstrap.is_empty() {
@@ -671,11 +686,39 @@ fn run(mut args: Args) -> Result<Value, String> {
             let rows: Vec<_> = files.iter().map(|f| json!({"path":f.path,"size":f.size,"root":f.root()})).collect();
             return Ok(json!({"files":rows}));
         }
-        Publish { index, key, passphrase_stdin } => {
-            let key = node.keys()?.into_iter().find(|k| k.name == key).ok_or("Signing key not found.")?;
-            let secret =
-                if key.protection == Protection::Passphrase { Some(password(passphrase_stdin, false)?) } else { None };
-            return Ok(json!(node.publish(&index, &key.name, secret.as_ref().map(|s| s.as_str()))?));
+        PublishingKeys { index } => {
+            let version = node
+                .indexes()?
+                .into_iter()
+                .find(|i| i.id == index)
+                .and_then(|i| i.published.map(|p| p.id))
+                .or_else(|| node.followed().ok()?.into_iter().find(|i| i.index_id == index).map(|i| i.version));
+            return Ok(json!({"version":version,"policy":node.publishing_policy(&index)?}));
+        }
+        Checkout { index } => return Ok(json!(node.update_working_copy(&index)?)),
+        Publish { index, key, also, policy, parent, passphrase_stdin } => {
+            let change = policy
+                .map(|path| {
+                    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+                    serde_json::from_slice::<nova_core::PublishingPolicy>(&data)
+                        .map(|p| (parent.as_deref(), p))
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let keys = node.keys()?;
+            let mut unlocked = vec![];
+            for name in std::iter::once(key).chain(also) {
+                let k = keys.iter().find(|k| k.name == name).ok_or("Signing key not found.")?;
+                let secret = if k.protection == Protection::Passphrase {
+                    Some(password(passphrase_stdin, false)?)
+                } else {
+                    None
+                };
+                unlocked.push((name, secret));
+            }
+            let credentials: Vec<_> =
+                unlocked.iter().map(|(name, p)| (name.as_str(), p.as_ref().map(|v| v.as_str()))).collect();
+            return Ok(json!(node.publish_signed(&index, &credentials, change)?));
         }
         Fields { index, file, fields } => {
             node.set_fields(&index, file, serde_json::from_str(&fields).map_err(|e| e.to_string())?)?

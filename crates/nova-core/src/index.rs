@@ -535,6 +535,8 @@ pub struct Manifest {
     pub encryption: Option<ByteBuf>,
     pub signer: ByteBuf,
     pub sig: ByteBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authority: Option<crate::authority::Authority>,
 }
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -602,6 +604,7 @@ impl Manifest {
             encryption: marks.encryption.map(|m| ByteBuf::from(m.to_vec())),
             signer: ByteBuf::from(key.verifying_key().to_bytes().to_vec()),
             sig: ByteBuf::from(sig.to_bytes().to_vec()),
+            authority: None,
         }
     }
 
@@ -622,7 +625,7 @@ impl Manifest {
         count: u64,
         key: &SigningKey,
     ) -> Result<Self, String> {
-        if prev.signer.as_slice() != key.verifying_key().as_bytes() {
+        if prev.authority.is_some() || prev.signer.as_slice() != key.verifying_key().as_bytes() {
             return Err(
                 "this index was first published with a different key; later versions must use the same key".into()
             );
@@ -707,6 +710,10 @@ impl Manifest {
                 return Err("non-genesis version must carry an index_id".into());
             }
         }
+        if self.authority.is_some() {
+            self.marks()?;
+            return self.verify_approvals();
+        }
         let key = self.signer_key()?;
         let sig = Signature::from_slice(&self.sig).map_err(|e| format!("bad signature encoding: {e}"))?;
         key.verify_strict(
@@ -741,6 +748,7 @@ pub fn verify_chain(
         }
         let prev = Manifest::decode(&block)?;
         prev.verify().map_err(|e| format!("version {}: {e}", prev.seq))?;
+        current.authorized_by(&prev)?;
         if prev.signer != signer {
             return Err(format!("version {} was signed by a different key", prev.seq));
         }

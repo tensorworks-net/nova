@@ -264,8 +264,20 @@ impl Nova {
                 if let Ok(Some(mark)) = meta.encryption_mark() {
                     note(KeyKind::Encryption, hex::encode(mark), &meta.name, root);
                 }
-                if let Some(published) = &publication {
-                    note(KeyKind::Signing, published.signer.clone(), &meta.name, root);
+                let policy = match &publication {
+                    Some(published) => self
+                        .publishing_policy(&local)
+                        .ok()
+                        .flatten()
+                        .or_else(|| Some(crate::PublishingPolicy::single(published.signer.clone()))),
+                    None => crate::authority::draft_policy(&path).ok().flatten(),
+                };
+                if let Some(policy) = policy {
+                    for role in policy.roles() {
+                        for key in &role.keys {
+                            note(KeyKind::Signing, key.clone(), &meta.name, root);
+                        }
+                    }
                 }
             }
             for known in index::known_indexes(&base).unwrap_or_default() {

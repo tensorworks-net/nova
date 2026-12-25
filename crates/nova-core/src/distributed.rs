@@ -76,6 +76,8 @@ pub(crate) fn remote_head(fetch: &mut Fetcher, peer: Endpoint, token: &Hash) -> 
     (seq <= index::MAX_CHAIN_LEN && parse_hash(&sealed).is_some()).then_some((seq, sealed))
 }
 
+type VerifiedHead = (Hash, index::Manifest, index::ChainInfo, Fetcher);
+
 impl crate::Nova {
     pub fn follow_for_replication(&self, id: &str, trust: Option<&str>) -> Result<crate::FetchOutcome, String> {
         self.fetch_light(id, trust)
@@ -88,10 +90,10 @@ impl crate::Nova {
         base: Hash,
         chain: &index::ChainInfo,
         source: Option<Endpoint>,
-    ) -> Option<(Hash, index::Manifest, index::ChainInfo, Fetcher)> {
-        let root = parse_hash(&chain.index_id)?;
+    ) -> Result<Option<VerifiedHead>, String> {
+        let root = parse_hash(&chain.index_id).ok_or("Bad index ID")?;
         let alias = hex::encode(self.files.alias(&root));
-        let token = parse_hash(&crate::sync::topic(&alias))?;
+        let token = parse_hash(&crate::sync::topic(&alias)).ok_or("Bad topic")?;
         let mut peers = self.addresses();
         if let Some(peer) = source.filter(|p| !peers.contains(p)) {
             peers.push(peer);
@@ -109,15 +111,22 @@ impl crate::Nova {
                     .collect();
                 for (peer, query) in queries {
                     let Some((seq, sealed)) = query.join().ok().flatten() else { continue };
-                    if seq <= chain.seq {
+                    if seq < chain.seq {
                         continue;
                     }
                     let Some(hash) = parse_hash(&crate::sync::seal_head(&alias, seq, &sealed)) else { continue };
-                    candidates.entry((seq, hash)).or_default().push(peer);
+                    if hash != base {
+                        candidates.entry((seq, hash)).or_default().push(peer);
+                    }
                 }
             });
         }
+        let mut selected = None;
+        let mut ancestry = BTreeSet::new();
         for ((seq, head), sources) in candidates.into_iter().rev() {
+            if ancestry.contains(&head) {
+                continue;
+            }
             // Ask the advertising peers for the manifest before routing any
             // other requests by that hash.
             let mut probe = Fetcher::new(self.files.clone(), sources.clone());
@@ -133,18 +142,25 @@ impl crate::Nova {
                 }
             }
             let mut fetcher = Fetcher::new(self.files.clone(), from).routed(head);
-            let mut extends = false;
+            let mut parents = BTreeSet::new();
             let verified = index::verify_chain(&manifest, &head, &mut |hash| {
-                extends |= *hash == base;
+                parents.insert(*hash);
                 self.files.fetch_small(&mut fetcher, hash).map_err(|e| e.to_string())
             });
             if let Ok(verified) = verified {
-                if extends && self.files.import_bytes(&bytes).is_ok() {
-                    return Some((head, manifest, verified, fetcher));
+                // The highest valid candidate comes first. Another valid head
+                // outside its ancestry is a fork, even at the same sequence.
+                if !parents.contains(&base) || selected.is_some() {
+                    return Err(
+                        "Conflicting signed versions. Coordinate with the other publishers before continuing.".into()
+                    );
                 }
+                self.files.import_bytes(&bytes).map_err(err)?;
+                ancestry = parents;
+                selected = Some((head, manifest, verified, fetcher));
             }
         }
-        None
+        Ok(selected)
     }
 }
 
