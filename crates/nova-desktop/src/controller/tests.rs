@@ -1,5 +1,6 @@
 use super::*;
 use crate::detail::{Chosen, Tab};
+use nova_core::KeyKind;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -12,6 +13,8 @@ struct TestUi {
     typing: Cell<usize>,
     details: Cell<usize>,
     copied: RefCell<String>,
+    preview_title: RefCell<String>,
+    added_signer: RefCell<Option<create::Key>>,
     picked: RefCell<Vec<PathBuf>>,
     answers: RefCell<VecDeque<Option<Vec<String>>>>,
     record: RefCell<String>,
@@ -19,12 +22,19 @@ struct TestUi {
     changed: RefCell<Vec<(usize, String)>>,
     chosen: RefCell<Vec<usize>>,
     shields: RefCell<Shields>,
+    quits: Cell<usize>,
 }
 
 /// What a user does in the settings window. True saves.
 type Visit = Box<dyn FnOnce(&TestUi, &mut dyn Pages) -> bool>;
 
 impl Ui for TestUi {
+    fn add_signer(&self, key: create::Key) {
+        self.added_signer.replace(Some(key));
+    }
+    fn preview(&self, session: Arc<preview::Session>) {
+        self.preview_title.replace(session.title().into());
+    }
     fn draw(&self, _: &Screen) {
         self.draws.set(self.draws.get() + 1);
     }
@@ -34,7 +44,8 @@ impl Ui for TestUi {
     fn shields(&self, shields: &Shields) {
         self.shields.replace(shields.clone());
     }
-    fn alert(&self, _: &str, _: &str) {
+    fn alert(&self, title: &str, text: &str) {
+        println!("alert: {title}: {text}");
         self.alerts.set(self.alerts.get() + 1);
     }
     fn status(&self, _: &str, _: usize) {}
@@ -52,9 +63,18 @@ impl Ui for TestUi {
         visit(self, pages) && pages.check(self).is_ok()
     }
     fn quit(&self) {
-        unreachable!()
+        self.quits.set(self.quits.get() + 1);
     }
     fn form(&self, title: &str, hint: &str, fields: &[Field], ok: &str) -> Option<Vec<String>> {
+        if title == Action::AdvancedSearch.label() {
+            assert!(matches!(fields, [Field::Text("Keywords", _), Field::Table(Table::Filters, ..)]));
+        }
+        if title == "About Nova" {
+            let [Field::Read(license), Field::Path("Data directory", path)] = fields else {
+                panic!("Expected license and directory")
+            };
+            self.record.replace(format!("{hint}\n{license}\n{path}\n{ok}"));
+        }
         if ok == Action::CopyVersionUrl.label() {
             let [Field::Read(details)] = fields else { panic!("Expected a read-only record") };
             self.record.replace(format!("{title}\n{hint}\n{details}"));
@@ -72,8 +92,9 @@ impl Ui for TestUi {
     }
     fn detail_changed(&self) {}
     fn download_changed(&self) {}
-    fn copy(&self, text: &str) {
+    fn try_copy(&self, text: &str) -> bool {
         *self.copied.borrow_mut() = text.into();
+        true
     }
 }
 
@@ -129,6 +150,7 @@ fn values(pages: &dyn Pages, section: usize) -> Vec<String> {
     let value = |field: &Field| match field {
         Field::Text(_, v) | Field::Limit(_, v, _) => v.to_string(),
         Field::Check(_, on) => on.to_string(),
+        Field::Checks(_, _, checks) => checks.iter().map(|on| if *on { '1' } else { '0' }).collect(),
         Field::List(_, _, i, _) => i.to_string(),
         Field::Path(_, v) | Field::Table(_, v, _) => v.to_string(),
         _ => String::new(),
@@ -145,7 +167,10 @@ fn change(pages: &mut dyn Pages, section: usize, field: usize, value: &str) {
 fn press(ui: &TestUi, pages: &mut dyn Pages, section: usize, row: &str, button: &str, answer: &[&[&str]]) {
     ui.answers.borrow_mut().extend(answer.iter().map(|a| form(a)));
     change(pages, section, 0, row);
-    let known = pages.fields(section).iter().any(|f| matches!(f, Field::Buttons(names) if names.contains(&button)));
+    let known = pages.fields(section).iter().any(|f| {
+        matches!(f, Field::Buttons(names) if names.contains(&button))
+            || (matches!(f, Field::Copyable(..)) && button == Field::COPY)
+    });
     assert!(known, "{button}");
     pages.press(ui, section, button);
 }
@@ -282,6 +307,7 @@ fn cancelling_only_stops_the_selected_download_and_does_not_alert() {
             id,
             DownloadJob {
                 key: id.to_string(),
+                queued: 0,
                 folder: None,
                 only: Default::default(),
                 destination: Default::default(),
@@ -437,7 +463,7 @@ fn a_long_list_holds_the_rows_in_view_and_keeps_its_place() {
     let screen = c.current.as_ref().unwrap();
     assert_eq!((screen.rows.len(), screen.more, screen.range().as_str()), (COUNT, false, "1,600 items"));
     assert_eq!(name(&c, 0), Some(first.clone()));
-    assert!(screen.rows.is_long() && screen.rows.iter().len() < 700, "only a part is held");
+    assert!(screen.rows.is_long() && screen.rows.iter().count() < 700, "only a part is held");
     assert_eq!(name(&c, COUNT - 1), None);
 
     // A row that is selected before it was read gets its details once it is there.
@@ -506,6 +532,11 @@ fn preservation_editor_stages_limits_separately_from_file_downloads() {
         let Field::List(_, grid, _, _) = s.fields(2)[0] else { panic!() };
         assert_eq!(grid.columns.iter().map(|c| c.0).collect::<Vec<_>>(), ["Used", "Limit", "Path"]);
         assert_eq!(grid.rows[1], ["New", "2 TiB", &add]);
+        let Field::Limit(_, _, limit) = s.fields(2)[2] else { panic!() };
+        let bar = limit.allocation.as_ref().unwrap();
+        assert_eq!(bar.locations, Some(10_000_000_000 + (2 << 40)));
+        assert!(bar.summary(Some(1000000000)).contains("1.0 GB remaining"));
+        assert!(matches!(s.fields(2)[3], Field::List("Storage by index", _, _, _)));
         true
     });
     run(&mut c);
@@ -575,9 +606,21 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
         change(s, 3, 0, "5 MB/s");
         change(s, 3, 1, "750 KB");
         change(s, 2, 2, "25 GB");
-        for (field, on) in [(1, "false"), (2, "true"), (3, "true")] {
-            change(s, 4, field, on);
+        let fields = s.fields(4);
+        let [Field::Checks(_, grid, checks), Field::Text(_, port)] = fields.as_slice() else { panic!("network") };
+        assert!((20_000..32_000).contains(&port.parse::<u16>().unwrap()));
+        assert_eq!(grid.columns[1].0, "Description");
+        assert_eq!(grid.rows.len(), 12);
+        assert_eq!(grid.rows.last().unwrap()[0], "Gnutella2");
+        assert!(grid.rows.iter().all(|r| !r[1].is_empty()));
+        assert_eq!(&checks[..5], &[false, true, false, true, true]);
+        assert!(grid.check_height.unwrap() >= 280);
+        for bad in ["80", "65535", "x"] {
+            change(s, 4, 1, bad);
+            assert_eq!(s.check(ui), Err(4));
         }
+        change(s, 4, 1, "4321");
+        change(s, 4, 0, "001110000001");
         // Saving this would change the system, so the test leaves it.
         let launches = values(s, 0);
         change(s, 0, 0, if launches[0] == "true" { "false" } else { "true" });
@@ -596,7 +639,7 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
         true
     });
     run(&mut c);
-    assert_eq!(ui.alerts.get(), 2);
+    assert_eq!((ui.alerts.take(), c.node.torrent_port().unwrap()), (5, 4321));
     let limits = nova_core::Bandwidth { download: Some(5_000_000), upload: Some(750_000) };
     assert_eq!(c.node.bandwidth().unwrap(), limits);
     assert_eq!(c.node.replication_status().unwrap().limit, Some(25_000_000_000));
@@ -607,11 +650,15 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
         (e.enabled, e.options[0].value)
     };
     assert_eq!(bridge(&c), (true, true));
+    assert!(!c.node.peer_estimation_enabled().unwrap());
+    assert!(c.node.extensions().unwrap().last().unwrap().enabled);
 
     for private in [true, false] {
         visit(&ui, move |_, s| {
             assert_eq!(values(s, 3), ["5 MB/s", "750 KB/s"]);
-            change(s, 4, 0, &private.to_string());
+            let mut bits = values(s, 4).remove(0);
+            bits.replace_range(0..1, if private { "1" } else { "0" });
+            change(s, 4, 0, &bits);
             true
         });
         run(&mut c);
@@ -627,7 +674,7 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
     run(&mut c);
     assert_eq!(c.node.bandwidth().unwrap(), Default::default());
     assert_eq!(c.node.replication_status().unwrap().limit, None);
-    assert_eq!(ui.alerts.get(), 2);
+    assert_eq!(ui.alerts.get(), 0);
 }
 
 #[test]
@@ -680,8 +727,9 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
     assert_eq!((tabs(&c), tab(&c)), (Tab::ALL.map(|(tab, _)| tab).to_vec(), Tab::Files));
     {
         let detail = c.detail.as_ref().unwrap().borrow();
-        assert!(detail.text(Tab::Details).contains(out.join("single.txt").to_str().unwrap()));
-        assert!(detail.text(Tab::Details).contains("Index  "));
+        let fields = detail.fields(Tab::Details);
+        assert!(fields.iter().any(|f| f.name == "Destination" && f.value == out.join("single.txt").to_string_lossy()));
+        assert!(fields.iter().any(|f| f.name == "Local index ID" && f.value == index.id));
     }
     c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
     let at = c.current.as_ref().unwrap().rows.iter().position(|r| r.cells[0] == "Album").unwrap();
@@ -705,6 +753,7 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
             file: file.into(),
             done,
             total: 20_000,
+            beside: if done < 15_000 { vec![] } else { vec![("early.flac".into(), 100, 400)] },
         }),
         ..Default::default()
     };
@@ -719,8 +768,21 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
         assert_eq!(names(&c), ["Album", "single.txt"]);
     }
     c.handle(Event::Run(Action::Expand, Some(0)), &ui);
+    c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(state("live.flac", 14_999))))), &ui);
+    assert_eq!(*ui.changed.borrow(), [(0, "74%".to_string()), (4, "50%".to_string())]);
+
+    // Files that arrive at the same time have a row each.
     c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(state("live.flac", 15_000))))), &ui);
-    assert_eq!(*ui.changed.borrow(), [(0, "75%".to_string()), (4, "50%".to_string())]);
+    let screen = load(&c);
+    c.present(&ui, screen);
+    assert_eq!(names(&c)[4..], ["early.flac", "live.flac", "single.txt"]);
+    let cells = |c: &Controller, i: usize| c.current.as_ref().unwrap().rows[i].cells.clone();
+    assert_eq!((cells(&c, 4)[2].as_str(), cells(&c, 4)[PROGRESS].as_str()), ("400 B", "25%"));
+    ui.changed.take();
+    let mut next = state("live.flac", 16_000);
+    next.folder.as_mut().unwrap().beside[0].1 = 200;
+    c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(next)))), &ui);
+    assert_eq!(*ui.changed.borrow(), [(0, "80%".to_string()), (4, "50%".to_string()), (5, "50%".to_string())]);
     drop(events);
 }
 
@@ -786,18 +848,29 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
     };
     // A bad name or key is refused, and the page stays as it is.
     let draws = ui.draws.get();
-    submit(&mut c, Page::Create, &["", "false", "false", "", "false", ""]);
-    submit(&mut c, Page::Create, &["Deals", "true", "true", "peering:00", "false", ""]);
+    let keys = |peering: Option<&str>, encryption: Option<&str>| {
+        let mut draft = create::Draft::default();
+        if let Some(id) = peering {
+            draft.add(create::Key::Peering { id: id.into(), label: String::new() });
+        }
+        if let Some(id) = encryption {
+            draft.add(create::Key::Encryption { id: id.into(), label: String::new() });
+        }
+        draft.encode()
+    };
+    submit(&mut c, Page::Create, &["", &keys(None, None)]);
+    submit(&mut c, Page::Create, &["Deals", &keys(Some("peering:00"), None)]);
     submit(&mut c, Page::Follow, &["not an invite", "false"]);
     assert_eq!((ui.alerts.take(), ui.draws.get(), c.active.len()), (3, draws, 0));
-    let good = ["Deals", "true", "true", "", "true", ""];
+    let both = keys(Some(""), Some(""));
+    let good = ["Deals", both.as_str()];
     submit(&mut c, Page::Create, &good);
     submit(&mut c, Page::Create, &good);
     assert_eq!(c.active.len(), 1, "a second press creates nothing");
     wait(&mut c);
     assert!(matches!(c.target.page, Page::Index(_)) && c.submitted.is_none());
-    // Advanced fields only count while they are enabled.
-    submit(&mut c, Page::Create, &["Plain", "false", "true", "peering:00", "true", ""]);
+    // A name alone still creates a public draft.
+    submit(&mut c, Page::Create, &["Plain", &keys(None, None)]);
     wait(&mut c);
     assert_eq!(ui.alerts.get(), 0);
     let plain = c.node.indexes().unwrap().into_iter().find(|i| i.name == "Plain").unwrap();
@@ -815,7 +888,7 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
     c.handle(Event::Run(Action::CopyIndexId, None), &ui);
     assert_eq!(*ui.copied.borrow(), published.index_id);
     for (action, expected) in [
-        ("Copy index ID", published.index_id.clone().into()),
+        (Field::COPY, published.index_id.clone().into()),
         ("Copy invite", c.node.invite(&id, true).unwrap()),
         ("Copy storage invite", c.node.invite(&id, false).unwrap()),
         ("Copy keys", String::new().into()),
@@ -828,7 +901,7 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
         c.handle(Event::Run(Action::Manage, None), &ui);
         assert!(expected.is_empty() || *ui.copied.borrow() == *expected);
     }
-    // A new index can use the same keys. A key that is chosen counts only with its check box.
+    // A new index can use either or both of the same keys.
     let catalog = c.current.as_ref().unwrap().catalog.clone();
     let [peering, encryption] = [KeyKind::Peering, KeyKind::Encryption].map(|kind| {
         let options = catalog.key_options(kind);
@@ -836,9 +909,9 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
         assert_eq!((names, options[0].0.as_str()), (vec!["Generate new key", "Deals"], ""));
         options[1].0.clone()
     });
-    submit(&mut c, Page::Create, &["Both", "true", "true", &peering, "true", &encryption]);
+    submit(&mut c, Page::Create, &["Both", &keys(Some(&peering), Some(&encryption))]);
     wait(&mut c);
-    submit(&mut c, Page::Create, &["One", "true", "false", &peering, "true", &encryption]);
+    submit(&mut c, Page::Create, &["One", &keys(None, Some(&encryption))]);
     wait(&mut c);
     assert_eq!(ui.alerts.get(), 0);
     let made = c.node.indexes().unwrap();
@@ -883,10 +956,27 @@ fn the_sidebar_menu_opens_details_and_unfollows_without_leaving_the_page() {
     assert!(ui.visits.borrow().is_empty());
     // Nothing asks about an index of your own.
     c.handle(Event::OnPage(Page::Index(own), Action::Preserve), &ui);
-    let preserve = |c: &mut Controller, action| {
-        ui.answers.borrow_mut().push_back(form(&["100 MB", "true", "false", "true", "true", action]));
+    let preserve = |c: &mut Controller| {
+        visit(&ui, |ui, s| {
+            assert_eq!(
+                (s.title(), s.names(), s.ok()),
+                ("Help preserve Mine", &["Settings", "Advanced"][..], "Preserve")
+            );
+            assert!(s.tabs() && s.aside().is_none(), "there is nothing to stop yet");
+            for wrong in ["much", "1 KB"] {
+                change(s, 0, 0, wrong);
+                assert_eq!(s.check(ui), Err(0), "{wrong}");
+            }
+            change(s, 0, 0, "100 MB");
+            change(s, 0, 2, "false");
+            change(s, 1, 0, "Library");
+            assert_eq!(s.check(ui), Err(1), "a group needs more than a name");
+            assert_eq!(ui.alerts.replace(0), 3);
+            change(s, 1, 0, "");
+            true
+        });
         c.handle(Event::OnPage(Page::Index(followed.clone()), Action::Preserve), &ui);
-        assert!(ui.answers.borrow().is_empty());
+        assert!(ui.visits.borrow().is_empty());
         while !c.active.is_empty() {
             c.handle(events.recv_timeout(Duration::from_secs(20)).unwrap(), &ui);
         }
@@ -903,7 +993,7 @@ fn the_sidebar_menu_opens_details_and_unfollows_without_leaving_the_page() {
     };
     c.read_shields();
     assert_eq!(shield(&mut c), None);
-    let kept = preserve(&mut c, "Apply");
+    let kept = preserve(&mut c);
     assert_eq!(shield(&mut c), Some(Shield { percent: 100, working: false }), "the sidebar shows what is preserved");
     // Nova also works in the background, without a job.
     let policy = nova_core::replication::Policy { budget: Some(50_000_000), ..Default::default() };
@@ -933,9 +1023,36 @@ fn the_sidebar_menu_opens_details_and_unfollows_without_leaving_the_page() {
     assert_eq!(shield(&mut c), Some(Shield { percent: 100, working: false }));
     assert_eq!((kept.len(), &kept[0].index_id), (1, &followed));
     assert!(kept[0].policy.metadata && !kept[0].policy.content);
-    ui.answers.borrow_mut().push_back(form(&["", "", "", "", "", "Stop and reclaim storage"]));
-    ui.answers.borrow_mut().push_back(form(&[]));
-    c.handle(Event::OnPage(Page::Index(followed.clone()), Action::Preserve), &ui);
+    // Looking at it, or saving what it already is, starts nothing.
+    for save in [false, true] {
+        visit(&ui, move |_, s| {
+            assert_eq!((s.title(), s.names().len(), s.ok()), ("Preserving Mine", 4, "Save"));
+            let [Field::Meter("Up to date", "100%", Some(meter)), Field::Facts(facts)] = s.fields(0)[..] else {
+                panic!("Expected the status")
+            };
+            assert_eq!(meter.0.map(|part| part.2), [1, 1, 0]);
+            assert!(facts[0][1].ends_with(" of 100 MB"), "{facts:?}");
+            assert_eq!(facts[1], ["Records", "1 of 1"]);
+            assert_eq!(facts[2], ["File chunks", "1 of 1"]);
+            for section in 0..4 {
+                s.keep(section, values(s, section));
+            }
+            save
+        });
+        c.handle(Event::OnPage(Page::Index(followed.clone()), Action::Preserve), &ui);
+        assert!(c.active.is_empty());
+    }
+    for yes in [false, true] {
+        visit(&ui, move |ui, s| {
+            ui.answers.borrow_mut().push_back(yes.then(Vec::new));
+            let stop = s.aside().unwrap().to_owned();
+            s.press(ui, 0, &stop);
+            assert_eq!(s.done(), yes, "it asks first");
+            false
+        });
+        c.handle(Event::OnPage(Page::Index(followed.clone()), Action::Preserve), &ui);
+        assert_eq!(c.active.is_empty(), !yes);
+    }
     while !c.active.is_empty() {
         c.handle(events.recv_timeout(Duration::from_secs(5)).unwrap(), &ui);
     }
@@ -1422,7 +1539,9 @@ fn a_form_with_an_error_comes_back_as_it_was_filled_in() {
         fn detail(&self, _: Option<&Shared>) {}
         fn detail_changed(&self) {}
         fn download_changed(&self) {}
-        fn copy(&self, _: &str) {}
+        fn try_copy(&self, _: &str) -> bool {
+            true
+        }
     }
     let ui = Forms::default();
     let fields = [
@@ -1569,7 +1688,7 @@ fn index_details_show_the_history_and_save_edits() {
     let screen = c.current.as_ref().unwrap();
     assert!(screen.subtitle.ends_with("1 unpublished change"), "{}", screen.subtitle);
     assert_eq!(screen.primary(), Some(Action::Publish));
-    let row = screen.rows.iter().find(|r| r.unpublished).unwrap();
+    let row = screen.rows.iter().find(|r| r.unpublished.is_some()).unwrap();
     assert_eq!((tones(&c).iter().filter(|t| **t == Tone::Amber).count(), row.file.as_ref().unwrap().file.id), (1, 1));
     assert!(row.details.contains("\nChanged since version 1\n"));
 
@@ -1599,17 +1718,17 @@ fn index_details_show_the_history_and_save_edits() {
         index::settle(s);
         let now = view(s);
         assert_eq!((now.summary.as_str(), now.lines.len()), ("400 added", COUNT));
-        assert_eq!(now.lines.held.len(), history::PAGE, "a long list holds a part");
+        assert!(now.lines.held.iter().count() < COUNT, "a long list holds a part");
         assert!(now.lines.get(COUNT - 1).is_none() && !now.lines.lacks(&(0..20)));
-        s.told(ui, Told::Seen(COUNT - 20..COUNT));
+        // What the list does as it paints.
+        let mut painted = view(s);
+        while painted.lines.lacks(&(COUNT - 20..COUNT)) {
+            painted.lines.reach(&(COUNT - 20..COUNT));
+        }
         while view(s).lines.get(COUNT - 1).is_none() {
             index::settle(s);
         }
         assert_eq!(view(s).lines.get(COUNT - 1).unwrap().mark, Mark::Added);
-        s.told(ui, Told::Seen(0..20));
-        while view(s).lines.get(0).is_none() {
-            index::settle(s);
-        }
         ui.answers.borrow_mut().push_back(form(&[""]));
         s.told(ui, Told::Line(0));
         assert!(ui.copied.borrow().starts_with("2.txt\n4 B\n"));
@@ -1693,7 +1812,13 @@ fn publish_waits_for_a_change() {
     assert_eq!(*ui.copied.borrow(), first.index_id);
     ui.copied.borrow_mut().clear();
     visit(&ui, |ui, s| {
-        press(ui, s, 0, "Music", "Copy index ID", &[]);
+        assert!(matches!(s.fields(0)[1], Field::Copyable("Index ID", _, false)));
+        press(ui, s, 0, "Music", Field::COPY, &[]);
+        assert!(matches!(s.fields(0)[1], Field::Copyable("Index ID", _, true)));
+        assert!(!s
+            .fields(0)
+            .iter()
+            .any(|field| matches!(field, Field::Buttons(names) if names.contains(&"Copy index ID"))));
         false
     });
     c.handle(Event::Run(Action::Manage, None), &ui);
@@ -1771,11 +1896,8 @@ fn tables_keep_dots_in_names_and_empty_cells_in_place() {
         catalog.warning_cells("Music · Live · 2 of 3 records unavailable"),
         ["Music · Live", "2 of 3 records unavailable"]
     );
-    let keys =
-        vec![(String::new(), "Generate new key".into()), ("peering:1234567890abcdef".into(), "Music · Live".into())];
-    let (choices, selected) = key_choices(&keys, &keys[1].0);
-    assert_eq!(choices[0], "Generate new key");
-    assert_eq!(choices[selected], "Music · Live  ·  1234567890ab");
+    assert_eq!(create::key_label("", "Generate new key"), "Generate new key");
+    assert_eq!(create::key_label("peering:1234567890abcdef", "Music · Live"), "Music · Live  ·  1234567890ab");
 }
 
 #[test]
@@ -1955,4 +2077,443 @@ fn advanced_search_fills_in_the_query_of_the_page() {
     c.target.page = Page::Transfers;
     c.handle(Event::Run(Action::AdvancedSearch, None), &ui);
     assert!(ui.answers.borrow().is_empty());
+}
+
+#[test]
+fn shared_publish_and_threshold_approval_from_index_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(&dir.path().join("node"));
+    let ui = TestUi::default();
+    let owner = c.node.generate_key("owner", None).unwrap();
+    c.node.generate_key("writer", None).unwrap();
+    let id = c.node.create_index("Team").unwrap().id;
+    let run = |c: &mut Controller| {
+        let location = Location { page: Page::Index(id.clone()), ..Default::default() };
+        c.target = location.clone();
+        c.present(&ui, Box::new(Screen::load(&c.node, location, None).unwrap()));
+        c.handle(Event::Run(Action::Publish, None), &ui);
+        while !c.active.is_empty() {
+            c.handle(events.recv_timeout(Duration::from_secs(15)).unwrap(), &ui);
+        }
+        assert!(ui.answers.borrow().is_empty());
+        assert_eq!(ui.alerts.get(), 0);
+    };
+    ui.answers.borrow_mut().extend([
+        form(&["owner", "true"]),
+        form(&["Publish files"]),
+        form(&["11", "", "2"]),
+        form(&["Review and publish"]),
+        form(&[]),
+        form(&["11"]),
+        form(&[]),
+    ]);
+    run(&mut c);
+    let p = c.node.publishing_policy(&id).unwrap().unwrap();
+    assert_eq!(p.root.keys, vec![owner.public_key]);
+    assert_eq!(p.publish.required, 2);
+    assert_eq!(p.publish.keys.len(), 2);
+    let permanent = ui.copied.borrow().clone();
+    c.node.rename_index(&id, "Updated").unwrap();
+    ui.answers.borrow_mut().push_back(form(&["11"]));
+    run(&mut c);
+    let head = c.node.indexes().unwrap().pop().unwrap().published.unwrap();
+    assert_eq!(head.index_id, permanent);
+    assert_eq!(head.seq, 1);
+
+    // Upgrade the policy again from Index details without touching content.
+    let checks = if p.publish.keys[0] == p.root.keys[0] { "10" } else { "01" };
+    ui.visits.borrow_mut().push_back(Box::new(|ui, pages| {
+        pages.press(ui, 0, "Publishing keys…");
+        assert!(pages.done());
+        false
+    }));
+    ui.answers.borrow_mut().extend([
+        form(&["Publish files"]),
+        form(&[checks, "", "1"]),
+        form(&["Review and publish"]),
+        form(&[]),
+        form(&["1"]),
+    ]);
+    let page = Location { page: Page::Index(id.clone()), ..Default::default() };
+    c.target = page.clone();
+    c.present(&ui, Box::new(Screen::load(&c.node, page, None).unwrap()));
+    c.handle(Event::Run(Action::Manage, None), &ui);
+    while !c.active.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(15)).unwrap(), &ui);
+    }
+    assert_eq!(ui.alerts.get(), 0);
+    assert!(ui.answers.borrow().is_empty());
+    assert_eq!(c.node.publishing_policy(&id).unwrap().unwrap().publish.keys, p.root.keys);
+    let changed = c.node.indexes().unwrap().pop().unwrap().published.unwrap();
+    assert_eq!(changed.prev, Some(head.id));
+    assert_eq!(changed.directory, head.directory);
+}
+
+#[test]
+fn create_roles_accept_generated_and_external_keys_without_granting_shared_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut c, _events, _queue) = setup(&tmp.path().join("local"));
+    c.target.page = Page::Create;
+    let external = Nova::open(tmp.path().join("other")).unwrap().generate_key("External", None).unwrap();
+    let ui = TestUi::default();
+    ui.answers.borrow_mut().push_back(form(&["", ""]));
+    c.handle(Event::AddSigner(create::Input::Generate, "Owner".into()), &ui);
+    let local = ui.added_signer.take().unwrap();
+    let mut draft = create::Draft::default();
+    assert!(draft.resolve(&c.node).unwrap().1.is_none());
+    draft.add(local.clone());
+    draft.add(local);
+    assert_eq!(draft.rows.len(), 1);
+    let single = draft.resolve(&c.node).unwrap().1.unwrap();
+    assert_eq!(single.root.keys, single.publish.keys);
+    c.handle(Event::AddSigner(create::Input::External, external.public_key.clone()), &ui);
+    let collaborator = ui.added_signer.take().unwrap();
+    let mut external_first = create::Draft::default();
+    external_first.add(collaborator.clone());
+    assert!(external_first.resolve(&c.node).is_err(), "Pasting a key must not grant root");
+    draft.add(collaborator);
+    let shared = draft.resolve(&c.node).unwrap().1.unwrap();
+    assert_eq!(shared.root, single.root);
+    assert!(shared.publish.keys.contains(&external.public_key));
+    draft.selected = Some(0);
+    draft.toggle(3);
+    assert!(draft.resolve(&c.node).is_err(), "Do not promote a collaborator to root");
+    c.handle(Event::AddSigner(create::Input::External, "unknown".into()), &ui);
+    assert_eq!(ui.alerts.get(), 1);
+    assert!(ui.added_signer.take().is_none());
+}
+
+#[test]
+fn create_page_saves_shared_keys_before_first_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(dir.path());
+    let ui = TestUi::default();
+    let a = c.node.generate_key("Alice", None).unwrap();
+    let b = c.node.generate_key("Bob", None).unwrap();
+    let screen = Screen::load(&c.node, Location { page: Page::Create, ..Default::default() }, None).unwrap();
+    let options = create::options(&screen.catalog);
+    c.target = screen.location.clone();
+    c.present(&ui, Box::new(screen));
+    let submit = |both| {
+        let mut draft = create::Draft::default();
+        draft.choose(&options[1][0].1);
+        draft.choose(&options[2][0].1);
+        draft.add(create::Key::signer("Alice", &a.public_key));
+        draft.toggle(2);
+        if both {
+            draft.add(create::Key::signer("Bob", &b.public_key));
+            draft.toggle(1);
+        }
+        draft.required[0] = 2;
+        Event::Submit(Page::Create, form(&["Team", &draft.encode()]).unwrap().into())
+    };
+    let wait = |c: &mut Controller| {
+        while !c.active.is_empty() {
+            c.handle(events.recv_timeout(Duration::from_secs(15)).unwrap(), &ui);
+        }
+    };
+    c.handle(submit(false), &ui);
+    assert_eq!(ui.alerts.take(), 1);
+    assert!(c.node.indexes().unwrap().is_empty());
+    c.handle(submit(true), &ui);
+    wait(&mut c);
+    assert_eq!(ui.alerts.get(), 0);
+    let draft = c.node.indexes().unwrap().pop().unwrap();
+    assert!(draft.published.is_none() && draft.peered && draft.encrypted);
+    let reopened = Nova::open(dir.path()).unwrap();
+    let policy = reopened.publishing_policy(&draft.id).unwrap().unwrap();
+    assert_eq!(policy.mint.keys, vec![b.public_key.clone()]);
+    assert_eq!(policy.revoke.keys, vec![a.public_key.clone()]);
+    assert_eq!(policy.root.keys, vec![a.public_key]);
+    assert!(policy.publish.keys.contains(&b.public_key));
+    assert_eq!(policy.publish.required, 2);
+    assert!(reopened.publish(&draft.id, "Alice", None).is_err());
+    assert!(reopened.indexes().unwrap()[0].published.is_none());
+    let page = Location { page: Page::Index(draft.id.clone()), ..Default::default() };
+    c.target = page.clone();
+    c.present(&ui, Box::new(Screen::load(&c.node, page, None).unwrap()));
+    ui.answers.borrow_mut().extend([form(&["11"]), form(&[])]);
+    c.handle(Event::Run(Action::Publish, None), &ui);
+    wait(&mut c);
+    assert_eq!(ui.alerts.get(), 0);
+    assert!(ui.answers.borrow().is_empty());
+    let published = c.node.indexes().unwrap().pop().unwrap().published.unwrap();
+    assert_eq!(published.seq, 0);
+    assert_eq!(published.index_id.len(), 64);
+    assert_eq!(c.node.publishing_policy(&draft.id).unwrap().unwrap(), policy);
+}
+
+#[test]
+fn files_pane_previews_the_selected_entry_without_starting_a_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(dir.path());
+    let ui = TestUi::default();
+    let index = c.node.create_index("Preview").unwrap();
+    let path = dir.path().join("note.txt");
+    std::fs::write(&path, b"hello").unwrap();
+    c.node.add_files(&index.id, &[path], &Default::default()).unwrap();
+    c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
+    c.handle(Event::Select(Some(0)), &ui);
+    let detail = c.detail.clone().unwrap();
+    let id = detail.borrow().id;
+    assert_eq!(detail.borrow().tree().unwrap().actions(0), [Action::Download, Action::Preview]);
+    c.handle(Event::Node(id, 0, Action::Preview), &ui);
+    while !c.active.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+    }
+    assert_eq!(ui.preview_title.borrow().as_str(), "note.txt");
+    assert!(c.downloads.is_empty());
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn about_shows_the_license_credit_and_homepage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _events, _queue) = setup(dir.path());
+    let ui = TestUi::default();
+    ui.answers.borrow_mut().push_back(None);
+    c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
+    c.handle(Event::Run(Action::About, None), &ui);
+    let shown = ui.record.borrow();
+    assert!(shown.contains("https://tensorworks.net/labs/nova"));
+    assert!(shown.contains("MIT License"));
+    assert!(shown.contains("Tensorworks and the Nova contributors"));
+    assert!(shown.contains("Visit homepage"));
+    assert!(shown.contains(&*dir.path().to_string_lossy()));
+}
+
+#[test]
+fn metadata_menu_copies_the_selected_relationship_or_full_entry() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _events, _queue) = setup(&dir.path().join("profile"));
+    let ui = TestUi::default();
+    let index = c.node.create_index("Library").unwrap().id;
+    let mut config = c.node.index_config(&index).unwrap();
+    config.schema = serde_json::from_value(json!({"writers": "reference"})).unwrap();
+    config.semantics = serde_json::from_value(json!({
+        "properties": {"writers": {"iri":"dct:creator"}}
+    }))
+    .unwrap();
+    c.node.configure(&index, &config).unwrap();
+    let path = dir.path().join("song.data");
+    std::fs::write(&path, b"song").unwrap();
+    let targets = [nova_core::url(&"ab".repeat(32), Some(1)), nova_core::url(&"cd".repeat(32), Some(2))];
+    let fields = json!({"writers": targets, "record title": "New song", "cover":{"artist":"Jane"}});
+    c.node.add_files(&index, &[path], fields.as_object().unwrap()).unwrap();
+    c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
+    c.handle(Event::Select(Some(0)), &ui);
+    let id = c.detail.as_ref().unwrap().borrow().id;
+    let read = || serde_json::from_str::<Value>(&ui.copied.borrow()).unwrap();
+    c.handle(Event::CopyMetadata(id, Some("writers".into())), &ui);
+    let relation = read();
+    let creator = "http://purl.org/dc/terms/creator";
+    assert_eq!(relation[0]["@id"], nova_core::url(&index, Some(1)));
+    assert_eq!(relation[0][creator], json!([{"@id":targets[0]},{"@id":targets[1]}]));
+    assert_eq!(relation[0].as_object().unwrap().len(), 2);
+    c.handle(Event::CopyMetadata(id, None), &ui);
+    let full = read();
+    assert_eq!(full[0][creator], relation[0][creator]);
+    assert_eq!(full[0][nova_core::semantic::expand("rdf:type")], json!([{"@id":"nova:Entry"},{"@id":"nova:File"}]));
+    assert!(full.to_string().contains("New song"));
+    assert!(full.to_string().contains("Jane"));
+    c.handle(Event::CopyMetadata(id + 1, Some("writers".into())), &ui);
+    assert_eq!(read(), full, "a stale menu must not replace the clipboard");
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn a_torrent_is_opened_into_an_index_after_a_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(&dir.path().join("node"));
+    let ui = TestUi::default();
+    let file = dir.path().join("a b.torrent");
+    let mut bytes = b"d4:infod6:lengthi5e4:name5:a.txt12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend([7; 20]);
+    bytes.extend(b"ee");
+    std::fs::write(&file, bytes).unwrap();
+    let file = file.to_str().unwrap();
+    let on = |c: &Controller| c.node.extensions().unwrap().iter().any(|e| e.id == nova_core::BITTORRENT && e.enabled);
+    let finish = |c: &mut Controller| loop {
+        let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+        if matches!(event, Event::Finished(..)) {
+            return event;
+        }
+        c.handle(event, &ui);
+    };
+    // It waits for the first page.
+    c.handle(Event::Open(file.into()), &ui);
+    assert_eq!(c.link.take().as_deref(), Some(file));
+    c.current = Some(Screen::load(&c.node, Location::default(), None).unwrap().into());
+
+    // The bridge stays off without a yes, also for a link from a website.
+    for what in [file, "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"] {
+        ui.answers.borrow_mut().push_back(None);
+        c.handle(Event::Open(what.into()), &ui);
+        assert!(!on(&c) && c.active.is_empty() && ui.answers.borrow().is_empty());
+    }
+    // Neither is anything added when only the bridge is accepted.
+    ui.answers.borrow_mut().extend([form(&[]), None]);
+    c.handle(Event::Open(file.into()), &ui);
+    assert!(on(&c) && c.active.is_empty() && c.node.indexes().unwrap().is_empty());
+
+    ui.answers.borrow_mut().push_back(form(&["Torrents (new)", "false"]));
+    c.handle(Event::Open(file.into()), &ui);
+    let done = finish(&mut c);
+    c.handle(done, &ui);
+    let own = c.node.indexes().unwrap();
+    assert_eq!((own.len(), own[0].name.as_str(), own[0].file_count), (1, "Torrents", 1));
+    assert_eq!((&c.target.page, c.status.as_str()), (&Page::Index(own[0].id.clone()), "Added to “Torrents”"));
+    assert!(c.sought.is_some() && c.downloads.is_empty());
+
+    // The same one again is only shown, and can be downloaded.
+    let other = c.node.create_index("Another").unwrap().id;
+    assert_eq!(
+        c.torrent_indexes().unwrap(),
+        [(Some(own[0].id.clone()), "Torrents".into()), (Some(other), "Another".into())]
+    );
+    ui.answers.borrow_mut().push_back(form(&["Torrents", "true"]));
+    c.handle(Event::Open(file.into()), &ui);
+    let done = finish(&mut c);
+    // This test contacts nobody.
+    c.node.set_extension(nova_core::BITTORRENT, false).unwrap();
+    c.handle(done, &ui);
+    assert_eq!((c.status.as_str(), c.downloads.len()), ("Already in “Torrents”", 1));
+    assert_eq!(c.node.indexes().unwrap().iter().map(|index| index.file_count).sum::<u64>(), 1);
+
+    assert_eq!(ui.alerts.get(), 0);
+    c.node.set_private_peers_only(true).unwrap();
+    for bad in [file, "/none.torrent", "magnet:?xt=1"] {
+        c.handle(Event::Open(bad.into()), &ui);
+    }
+    assert_eq!(ui.alerts.get(), 3);
+}
+
+#[test]
+fn downloads_go_on_after_a_restart_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("node");
+    let (mut c, _events, _queue) = setup(&profile);
+    let ui = TestUi::default();
+    let idx = c.node.create_index("Test").unwrap();
+    let album = dir.path().join("album");
+    std::fs::create_dir(&album).unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(album.join(name), name).unwrap();
+    }
+    let one = dir.path().join("one.txt");
+    std::fs::write(&one, "one").unwrap();
+    c.node.add_files(&idx.id, &[album, one], &Default::default()).unwrap();
+    let out = dir.path().join("out");
+    let hits: Vec<_> = (1..=2).map(|i| c.node.file(&idx.id, i).unwrap()).collect();
+    let (folder, file) = if hits[0].file.is_folder() { (&hits[0], &hits[1]) } else { (&hits[1], &hits[0]) };
+    c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
+
+    c.handle(Event::Run(Action::PauseAll, None), &ui);
+    c.download(&ui, folder.clone(), vec!["a".into(), "c".into()], Some(out.clone()));
+    c.download(&ui, file.clone(), vec![], Some(out.clone()));
+    let ids: Vec<_> = c.downloads.keys().copied().collect();
+    let at = c.current.as_ref().unwrap().rows.iter().position(|r| r.job == Some(ids[1])).unwrap();
+    c.handle(Event::Run(Action::Pause, Some(at)), &ui);
+    c.handle(Event::Run(Action::Priority(Priority::High), Some(at)), &ui);
+    c.queue.edit(ids[0], Some("c"), Action::Pause);
+    let active = Active { via: "Nova".into(), percent: Some(40), ..Default::default() };
+    c.handle(Event::Progress(ids[1], Arc::new(Mutex::new(Some(active)))), &ui);
+    ui.answers.borrow_mut().extend([None, form(&[])]);
+    for quits in 0..2 {
+        c.handle(Event::Quit, &ui);
+        assert_eq!(ui.quits.get(), quits);
+    }
+    // The threads of the first run stay paused for good.
+    drop(c);
+
+    let (mut c, events, _queue) = setup(&profile);
+    c.go_on();
+    assert_eq!((c.downloads.len(), c.queue.all_action()), (2, Action::ResumeAll));
+    ui.transfers_paused.set(false);
+    c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
+    assert!(ui.transfers_paused.get(), "the menu offers to resume");
+    let row =
+        |c: &Controller, id: u64| c.current.as_ref().unwrap().rows.iter().find(|r| r.job == Some(id)).cloned().unwrap();
+    let (first, second) = (*c.downloads.keys().next().unwrap(), *c.downloads.keys().last().unwrap());
+    assert_eq!((row(&c, first).cells[0].as_str(), row(&c, second).cells[0].as_str()), ("album", "one.txt"));
+    assert_eq!(row(&c, second).cells[PROGRESS], "40%");
+    assert!(row(&c, second).actions.contains(&Action::Priority(Priority::High)));
+    assert_eq!(c.downloads[&first].destination.get(), Some(&Ok(out.clone())));
+
+    // The paused file stays paused, and so does the paused download.
+    c.handle(Event::Run(Action::ResumeAll, None), &ui);
+    while !matches!(
+        events.recv_timeout(Duration::from_secs(10)).map(|e| (matches!(e, Event::Schedule), c.handle(e, &ui))),
+        Ok((true, ()))
+    ) {}
+    let there = |name: &str| out.join(name).is_file();
+    assert!(there("album/a") && !there("album/b") && !there("album/c") && !there("one.txt"));
+    assert_eq!((row(&c, first).held, row(&c, second).held), (Some("Paused"), Some("Paused")));
+    c.queue.edit(first, None, Action::Resume);
+    c.queue.edit(second, None, Action::Resume);
+    while !c.downloads.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+    }
+    assert!(there("album/c") && there("one.txt") && !there("album/b"));
+    assert_eq!(c.node.history_order().unwrap().len(), 2);
+    assert!(c.node.queued().unwrap().is_empty());
+
+    // One that was cancelled does not come back.
+    c.queue.pause_all(true);
+    c.download(&ui, file.clone(), vec![], None);
+    assert_eq!(c.node.queued().unwrap().len(), 1);
+    c.cancel(c.downloads.keys().copied().collect());
+    while !c.downloads.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+    }
+    assert!(c.node.queued().unwrap().is_empty());
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn seeding_ends_from_the_menu_and_frees_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(&dir.path().join("node"));
+    let ui = TestUi::default();
+    let mut bytes = b"d4:infod5:filesld6:lengthi5e4:pathl5:a.txteee4:name1:t12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend([0xaa, 0xf4, 0xc6, 0x1d, 0xdc, 0xc5, 0xe8, 0xa2, 0xda, 0xbe]);
+    bytes.extend([0xde, 0x0f, 0x3b, 0x48, 0x2c, 0xd9, 0xae, 0xa9, 0x43, 0x4d]);
+    bytes.extend(b"ee");
+    let (torrent, folder) = (dir.path().join("a.torrent"), dir.path().join("t"));
+    std::fs::write(&torrent, bytes).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "hello").unwrap();
+    c.node.set_extension(nova_core::BITTORRENT, true).unwrap();
+    let idx = c.node.create_index("Test").unwrap();
+    let (hit, _) = c.node.add_torrent(&idx.id, &c.node.read_torrent(&torrent).unwrap()).unwrap();
+    // The files themselves are linked to the torrent.
+    assert_eq!(c.node.add_files(&idx.id, &[folder], &Default::default()).unwrap().linked, 1);
+    let hit = c.node.file(&idx.id, hit.file.id).unwrap();
+    let show = |c: &mut Controller| {
+        let page = Location { page: Page::Index(idx.id.clone()), ..Default::default() };
+        c.present(&ui, Box::new(Screen::load(&c.node, page, None).unwrap()));
+        c.current.as_ref().unwrap().rows[0].clone()
+    };
+    assert!(!show(&mut c).actions.contains(&Action::StopSeeding));
+    c.download(&ui, hit, vec![], Some(dir.path().join("out")));
+    while !c.downloads.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+    }
+    let row = show(&mut c);
+    assert_eq!(row.actions[..3], [Action::Reveal, Action::Download, Action::StopSeeding]);
+    assert!(row.facts.contains(&["Seeding".into(), "Yes".into()]));
+    ui.answers.borrow_mut().extend([None, form(&[])]);
+    for runs in [false, true] {
+        c.handle(Event::Run(Action::StopSeeding, Some(0)), &ui);
+        assert_eq!(!c.active.is_empty(), runs);
+    }
+    while !c.active.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+    }
+    assert_eq!(c.status, "Stopped seeding  ·  0 B freed", "your own index still needs the copy");
+    let row = show(&mut c);
+    assert!(!row.actions.contains(&Action::StopSeeding) && !row.facts.iter().any(|[name, _]| name == "Seeding"));
+    assert!(dir.path().join("out/t/a.txt").is_file());
+    assert_eq!(ui.alerts.get(), 0);
 }

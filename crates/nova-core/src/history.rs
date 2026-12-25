@@ -374,6 +374,11 @@ impl Nova {
 
 impl Nova {
     fn draft(&self, path: &Path, id: &str) -> Result<Draft, String> {
+        self.draft_among(path, id, None)
+    }
+
+    /// With entries, only find out which of those may differ.
+    fn draft_among(&self, path: &Path, id: &str, entries: Option<&[u64]>) -> Result<Draft, String> {
         let conn = index::open_ro(path)?;
         let meta = index::read_meta(&conn)?;
         let mut config = protocol::config(&conn)?;
@@ -383,19 +388,33 @@ impl Nova {
         let (directory, config) = protocol::catalog(&self.files, &published.id)?;
         let mut touched = BTreeMap::new();
         {
-            let sql =
-                "SELECT d.id, f.id IS NOT NULL, d.size IS NOT NULL FROM publish_dirty d LEFT JOIN files f ON f.id=d.id";
-            let mut stmt = draft.conn.prepare(sql).map_err(err)?;
-            let mut rows = stmt.query([]).map_err(err)?;
-            while let Some(row) = rows.next().map_err(err)? {
-                let kind = match (row.get(1).map_err(err)?, row.get(2).map_err(err)?) {
-                    (true, false) => ChangeKind::Added,
-                    (true, true) => ChangeKind::Changed,
-                    (false, true) => ChangeKind::Removed,
-                    // Added and removed again.
-                    (false, false) => continue,
-                };
-                touched.insert(row.get::<_, i64>(0).map_err(err)? as u64, Some(kind));
+            let mut sql =
+                "SELECT d.id, f.id IS NOT NULL, d.size IS NOT NULL FROM publish_dirty d LEFT JOIN files f ON f.id=d.id"
+                    .to_owned();
+            if entries.is_some() {
+                sql.push_str(" WHERE d.id=?");
+            }
+            let mut stmt = draft.conn.prepare(&sql).map_err(err)?;
+            let mut note = |mut rows: rusqlite::Rows| {
+                while let Some(row) = rows.next().map_err(err)? {
+                    let kind = match (row.get(1).map_err(err)?, row.get(2).map_err(err)?) {
+                        (true, false) => ChangeKind::Added,
+                        (true, true) => ChangeKind::Changed,
+                        (false, true) => ChangeKind::Removed,
+                        // Added and removed again.
+                        (false, false) => continue,
+                    };
+                    touched.insert(row.get::<_, i64>(0).map_err(err)? as u64, Some(kind));
+                }
+                Ok::<_, String>(())
+            };
+            match entries {
+                Some(entries) => {
+                    for &entry in entries {
+                        note(stmt.query([entry as i64]).map_err(err)?)?;
+                    }
+                }
+                None => note(stmt.query([]).map_err(err)?)?,
             }
         }
         let checkpoint: Option<String> = draft
@@ -610,7 +629,7 @@ impl Nova {
     /// Which of these entries of your index are new or changed since its last published version.
     pub fn unpublished_among(&self, id: &str, entries: &[u64]) -> Result<HashMap<u64, ChangeKind>, String> {
         let (node, path) = self.own_path(id).ok_or("That index no longer exists.")?;
-        let draft = node.draft(&path, id)?;
+        let draft = node.draft_among(&path, id, Some(entries))?;
         let Some(touched) = &draft.touched else {
             return Ok(entries.iter().map(|&id| (id, ChangeKind::Added)).collect());
         };

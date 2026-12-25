@@ -1,6 +1,7 @@
 //! The versions of an index above the changes of the selected one.
 use super::*;
 use crate::history::{Mark, Told, View, LINE_COLUMNS, VERSION_COLUMNS};
+use crate::paging::UNREAD;
 
 const VERSIONS_HEIGHT: i32 = 150;
 
@@ -81,7 +82,7 @@ impl Pane {
         let (list, view_of) = (Rc::downgrade(&lines), shown.clone());
         cell_tips(&lines.tree, move |model, iter, col| {
             let (i, view) = (list.upgrade()?.place(model, iter)?, view_of.borrow());
-            Some(view.cell(view.lines.get(i)?, col).to_owned())
+            Some(view.cell(view.lines.get(i)?, col).into_owned())
         });
         lines.frame.set_shadow_type(gtk::ShadowType::In);
         area.pack_start(&lines.frame, true, true, 0);
@@ -103,12 +104,7 @@ impl Pane {
         let tell = {
             let (told, quiet) = (pane.told.clone(), pane.quiet.clone());
             Rc::new(move |what: Option<Told>| {
-                // Something that was pressed goes first.
-                let waits = matches!(
-                    (&*told.borrow(), &what),
-                    (Some(Told::Version(_) | Told::CopyVersion(_) | Told::Line(_)), Some(Told::Seen(_)))
-                );
-                if let Some(what) = what.filter(|_| !quiet.get() && !waits) {
+                if let Some(what) = what.filter(|_| !quiet.get()) {
                     *told.borrow_mut() = Some(what);
                     pressed();
                 }
@@ -137,10 +133,12 @@ impl Pane {
         pane.lines.tree.connect_row_activated(move |_, path, _| {
             act(list.upgrade().and_then(|l| l.at(path)).map(Told::Line));
         });
-        let (act, view_of) = (tell.clone(), pane.view.clone());
+        let (list, view_of) = (Rc::downgrade(&pane.lines), pane.view.clone());
         pane.lines.on_seen(move |seen| {
-            if view_of.borrow().lines.lacks(&seen) {
-                act(Some(Told::Seen(seen)));
+            if view_of.borrow_mut().lines.reach(&seen) {
+                if let Some(list) = list.upgrade() {
+                    list.tree.queue_draw();
+                }
             }
         });
         let list = Rc::downgrade(&pane.lines);
@@ -173,11 +171,18 @@ impl Pane {
                              model: &gtk::TreeModel,
                              iter: &gtk::TreeIter| {
                 let view = shown.borrow();
-                let line = list.upgrade().and_then(|l| l.place(model, iter)).and_then(|i| view.lines.get(i));
+                let place = list.upgrade().and_then(|l| l.place(model, iter));
+                let line = place.and_then(|i| view.lines.get(i));
                 let tone = line.map_or(Tone::Plain, |l| l.mark.tone());
                 cell.set_cell_background(tint.color(tone, model, iter).as_deref());
-                let text = line.map(|l| if i == 0 && n == 0 { l.mark.sign() } else { view.cell(l, i) });
-                cell.set_property("text", text.unwrap_or_default().chars().take(400).collect::<String>());
+                let text = match line {
+                    Some(line) if i == 0 && n == 0 => line.mark.sign().into(),
+                    Some(line) => view.cell(line, i),
+                    // It is still being read.
+                    None if i == 0 && n == 1 => UNREAD.into(),
+                    None => "".into(),
+                };
+                cell.set_property("text", text.chars().take(400).collect::<String>());
             };
             TreeViewColumnExt::set_cell_data_func(&col, cell, Some(Box::new(data)));
         }

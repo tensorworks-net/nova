@@ -1,5 +1,18 @@
 # Discovery, keys and profiles
 
+## Network settings
+
+**Settings > Network** lists each option with a description. **Estimate active
+peers** starts checked. Nova exchanges summaries to estimate network size.
+**Private peers only** suspends these exchanges and all external bridges.
+
+**Keep seeding** also starts checked. It applies when you enable the BitTorrent
+bridge. Every external bridge starts disabled. Saved preferences survive
+restarts, including when you turn either default off.
+
+**Open ports on the router** lets more BitTorrent peers connect, and **BitTorrent
+port** is where they do. See [Connections](bridges.md#connections).
+
 ## Peer discovery
 
 Nova runs LAN discovery and public [libp2p](https://libp2p.io/) discovery
@@ -38,12 +51,17 @@ others cannot download from it.
 
 ## Access to an index
 
-When you create an index, **Advanced settings** offers two independent
-controls. You can use both together.
+On **Create index**, use the key table to add either or both restrictions.
+Each menu lets you choose an existing key or generate one when you create
+the index. You can add one key of each type.
 
-- **Private** limits distribution to peers with the peering key.
-- **Encrypted** requires the encryption key to read file names, metadata
-  and file contents. The index name stays visible.
+- **+ Peering key** limits sharing to peers with that peering key.
+- **+ Encryption key** requires the encryption key to read file names,
+  metadata and file contents. The index name stays visible.
+
+To change a key, select its row and choose **Remove**, then add its
+replacement. Peering and encryption settings are permanent once you create
+the index.
 
 After publishing, use **Index details > Copy invite** to give a reader
 the keys they need. Treat the invite like a password. For an encrypted

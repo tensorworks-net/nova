@@ -163,6 +163,11 @@ fn a_part_that_nobody_has_fails_and_is_left_alone_for_a_while() {
 
 /// Pass everything on to a server, or nothing if it is silent.
 fn relay(port: u16, silent: Arc<std::sync::atomic::AtomicBool>) -> u16 {
+    counted(port, silent, Arc::default())
+}
+
+/// Count what the server sends, too.
+fn counted(port: u16, silent: Arc<std::sync::atomic::AtomicBool>, sent: Arc<std::sync::atomic::AtomicU64>) -> u16 {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
     let listener = std::net::TcpListener::bind(local(0)).unwrap();
@@ -170,14 +175,14 @@ fn relay(port: u16, silent: Arc<std::sync::atomic::AtomicBool>) -> u16 {
     std::thread::spawn(move || {
         for near in listener.incoming().flatten() {
             let far = std::net::TcpStream::connect(local(port)).unwrap();
-            for (mut from, mut into) in [(&near, &far), (&far, &near)]
-                .map(|(a, b)| (a.try_clone(), b.try_clone()))
-                .map(|(a, b)| (a.unwrap(), b.unwrap()))
+            for (mut from, mut into, replies) in [(&near, &far, false), (&far, &near, true)]
+                .map(|(a, b, replies)| (a.try_clone().unwrap(), b.try_clone().unwrap(), replies))
             {
-                let silent = silent.clone();
+                let (silent, sent) = (silent.clone(), sent.clone());
                 std::thread::spawn(move || {
                     let mut buffer = [0; 16 * 1024];
                     while let Ok(n @ 1..) = from.read(&mut buffer) {
+                        sent.fetch_add(if replies { n as u64 } else { 0 }, Ordering::Relaxed);
                         if !silent.load(Ordering::Relaxed) && into.write_all(&buffer[..n]).is_err() {
                             break;
                         }
@@ -229,9 +234,9 @@ fn a_peer_that_hangs_does_not_hold_up_a_read() {
     let requests = file.0.board.lock().unwrap().requests - requests;
     assert!(requests <= 6, "{requests} requests");
     // The next file starts with that peer too.
-    let begun = Instant::now();
-    assert_eq!(node.contents(&hit, Some(&member)).unwrap().read(0, 100).unwrap(), big[..100]);
-    assert!(begun.elapsed() < Duration::from_millis(140), "{:?}", begun.elapsed());
+    let next = node.contents(&hit, Some(&member)).unwrap();
+    assert_eq!(next.0.board.lock().unwrap().peers.source, Some(local(ports[0]).into()));
+    assert_eq!(next.read(0, 100).unwrap(), big[..100]);
 }
 
 #[test]
@@ -256,4 +261,85 @@ fn a_part_can_be_on_its_way_before_it_is_read() {
     assert_eq!(file.0.board.lock().unwrap().requests, 1);
     node.contents(&hit, Some(&only(&node, "empty").1)).unwrap().begin(0);
     owner.contents(&only(&owner, "big").0, Some(&member)).unwrap().begin(0);
+}
+
+#[test]
+fn preserved_copies_are_read_before_any_peer_is_asked() {
+    use crate::{protocol::range_key, replication::Policy};
+    use std::sync::atomic::Ordering;
+    let tmp = tempfile::tempdir().unwrap();
+    // Nothing of it can shrink on the way.
+    let mut noise = vec![0; 8 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let big = &noise[..5 * 1024 * 1024 + 12_345];
+    let names: Vec<_> = (0..40).map(|i| format!("small{i:02}")).collect();
+    let small = |i: usize| &noise[6 * 1024 * 1024 + i * 20_000..][..20_000];
+    let mut files: Vec<_> = names.iter().enumerate().map(|(i, name)| (name.as_str(), small(i).to_vec())).collect();
+    files.push(("big", big.to_vec()));
+    let (owner, _, v) = publisher(tmp.path(), &IndexKeys::default(), &files);
+    let server = owner.serve_direct().unwrap();
+
+    let mut wrong = vec![];
+    for some_missing in [false, true] {
+        let sent = Arc::<std::sync::atomic::AtomicU64>::default();
+        let port = counted(server.port, Arc::default(), sent.clone());
+        let name = format!("volunteer{some_missing}");
+        let node = reader(tmp.path(), &name, port, &v.id, &v.signer);
+        let done = node.replicate(&v.id, Policy { budget: None, ..Default::default() }).unwrap();
+        assert_eq!((done.failed, done.chunks_held), (0, done.chunks_total));
+        let (hit, member) = only(&node, "big");
+        let root = parse_hash(&member.root().unwrap()).unwrap();
+        let mut absent = [0, 0];
+        if some_missing {
+            // Half of it is gone, the other half is damaged.
+            let lose = |root: &Hash, start, damage: bool| {
+                let key = format!("r{}", range_key(root, start));
+                let dirs = crate::replication::object_dirs(node.directory());
+                let path = dirs.iter().map(|dir| dir.join(&key)).find(|path| path.exists()).unwrap();
+                let mut bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                if damage {
+                    let middle = bytes.len() / 2;
+                    bytes[middle] ^= 1;
+                    std::fs::write(&path, bytes).unwrap();
+                }
+            };
+            lose(&root, 2 * RANGE_BYTES, false);
+            lose(&root, 3 * RANGE_BYTES, true);
+            (10..20).for_each(|i| lose(&crate::files::hash_bytes(small(i)), 0, i % 2 == 0));
+            absent = [2 * RANGE_BYTES, 10 * 20_000];
+        }
+        let mut check = |what: &str, before: u64, absent: u64| {
+            let got = sent.load(Ordering::Relaxed) - before;
+            println!("{what}, some missing: {some_missing}, absent {absent}, from peers {got}");
+            // Requests for what is missing carry proofs.
+            if got < absent || got > absent + absent / 8 {
+                wrong.push(format!("{what}: {got} instead of {absent}"));
+            }
+        };
+
+        let before = sent.load(Ordering::Relaxed);
+        let file = node.contents(&hit, Some(&member)).unwrap();
+        for start in (0..big.len()).step_by(300_000) {
+            let end = big.len().min(start + 300_000);
+            assert!(file.read(start as u64, 300_000).unwrap() == big[start..end]);
+        }
+        check("preview", before, absent[0]);
+
+        let before = sent.load(Ordering::Relaxed);
+        let mut fetcher = Fetcher::new(node.files.clone(), node.addresses());
+        let mut have = vec![];
+        fetcher.pieces(&root, big.len() as u64, RANGE_BYTES, &mut have).unwrap();
+        assert!(have == big[1024 * 1024..2 * 1024 * 1024]);
+        check("download after a failure", before, 0);
+
+        let before = sent.load(Ordering::Relaxed);
+        let out = tmp.path().join(name + "-out");
+        node.download(&hit, &[], Some(&out), |_| {}).unwrap();
+        for (name, bytes) in &files {
+            assert!(std::fs::read(out.join("Folder").join(name)).unwrap() == *bytes, "{name}");
+        }
+        check("download", before, absent.iter().sum());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

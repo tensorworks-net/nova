@@ -1,12 +1,18 @@
 //! Changes between versions of an index, as rows to show.
 use crate::metadata::shown;
+use crate::paging::{Feed, Held};
 use crate::view::{short, size, Action, Tone};
-use nova_core::{Change, ChangeKind, Changes, FileEntry};
+use nova_core::{Change, ChangeKind, Changes, Diff, FileEntry, Nova};
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-/// Changes to hold of a long list, and how close to their end others are read.
-pub const PAGE: usize = 300;
-pub const MARGIN: usize = 80;
+/// An index may have many unrelated fields. This bounds the number of native controls created from peer data. Details
+/// always includes every field.
+const MAX_FIELDS: usize = 144;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mark {
@@ -65,7 +71,7 @@ impl Line {
 }
 
 /// A list of versions with the changes of the selected one below, or only changes.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct View {
     /// Name, date, item count and signed version ID. Drafts have no ID.
     pub versions: Vec<[String; 4]>,
@@ -107,49 +113,73 @@ impl View {
     }
 
     pub fn add_columns(&mut self) {
-        // An index may have many unrelated fields. Bound the number of native
-        // controls created from peer data. Details always includes every field.
-        const MAX_FIELDS: usize = 144;
         let mut known: std::collections::HashSet<_> = self.columns.iter().cloned().collect();
-        for line in self.lines.held.iter_mut().chain(&mut self.lines.head) {
-            let mut more = 0;
-            for (name, _) in &line.fields {
-                if known.len() < MAX_FIELDS {
-                    if known.insert(name.clone()) {
-                        self.columns.push(name.clone());
-                    }
-                } else if !known.contains(name) {
-                    more += 1;
-                }
-            }
-            if more > 0 {
-                line.text.push_str(&format!(" (+{more} more)"));
+        let lines = self.lines.held.items().map(|listed| &listed.line).chain(&self.lines.head);
+        for (name, _) in lines.flat_map(|line| &line.fields) {
+            if known.len() < MAX_FIELDS && known.insert(name.clone()) {
+                self.columns.push(name.clone());
             }
         }
     }
 
-    pub fn cell<'a>(&self, line: &'a Line, column: usize) -> &'a str {
+    pub fn cell<'a>(&self, line: &'a Line, column: usize) -> Cow<'a, str> {
         match column {
-            0 => &line.name,
-            1 => &line.text,
+            0 => line.name.as_str().into(),
+            1 if self.columns.len() >= MAX_FIELDS => {
+                match line.fields.iter().filter(|(name, _)| !self.columns.contains(name)).count() {
+                    0 => line.text.as_str().into(),
+                    more => format!("{} (+{more} more)", line.text).into(),
+                }
+            }
+            1 => line.text.as_str().into(),
             _ => self
                 .columns
                 .get(column - 2)
                 .and_then(|header| line.fields.iter().find(|(name, _)| name == header))
-                .map_or("", |(_, value)| value.as_str()),
+                .map_or("", |(_, value)| value.as_str())
+                .into(),
         }
     }
 }
 
+/// A change in the list, and how it looks. The change is missing if its place turned out to be empty.
+pub struct Listed {
+    pub line: Line,
+    pub change: Option<Change>,
+}
+
+/// Reads the changes of a version.
+pub struct Reader {
+    pub node: Arc<Nova>,
+    pub diff: Arc<Diff>,
+    /// Set when changes came in later.
+    pub news: Arc<AtomicBool>,
+}
+
+impl Feed for Reader {
+    type Item = Arc<Listed>;
+
+    fn len(&self) -> usize {
+        self.diff.listed()
+    }
+
+    fn load(&self, range: Range<usize>) -> Result<Vec<Arc<Listed>>, String> {
+        let count = range.len();
+        let changes = self.node.diff_entries(&self.diff, range.start, count)?;
+        let listed = changes.into_iter().map(|change| Listed { line: line(&change), change: Some(change) });
+        // An edit that was undone since is not a change any more.
+        let empty = || Listed { line: Line::new(Mark::Note, "", ""), change: None };
+        Ok(listed.chain(std::iter::repeat_with(empty)).take(count).map(Arc::new).collect())
+    }
+}
+
 /// The changes, of which a long list only holds a part.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct Lines {
     /// Changes to the index itself.
     pub head: Vec<Line>,
     pub count: usize,
-    /// Where the held changes start.
-    pub start: usize,
-    pub held: Vec<Line>,
+    pub held: Held<Reader>,
     pub tail: Option<Line>,
 }
 
@@ -158,11 +188,21 @@ impl Lines {
         self.head.len() + self.count + usize::from(self.tail.is_some())
     }
 
-    /// Whether lines in view, or close to them, still have to be read.
-    pub fn lacks(&self, seen: &Range<usize>) -> bool {
+    /// These lines without the ones around the changes.
+    fn changes(&self, lines: &Range<usize>) -> Range<usize> {
         let place = |i: usize| i.saturating_sub(self.head.len()).min(self.count);
-        let near = place(seen.start).saturating_sub(MARGIN)..(place(seen.end) + MARGIN).min(self.count);
-        near.start < self.start || near.end > self.start + self.held.len()
+        place(lines.start)..place(lines.end)
+    }
+
+    /// Whether lines still have to be read.
+    #[cfg(any(windows, test))]
+    pub fn lacks(&self, seen: &Range<usize>) -> bool {
+        !self.held.has(&self.changes(seen))
+    }
+
+    /// Have the lines in view before they are painted, as [`Held::reach`] does.
+    pub fn reach(&mut self, seen: &Range<usize>) -> bool {
+        self.held.reach(&self.changes(seen), |source| source.feed.news.store(true, Ordering::Release))
     }
 
     /// None for a line that has not been read yet.
@@ -171,7 +211,17 @@ impl Lines {
         if i >= self.count {
             return self.tail.as_ref().filter(|_| i == self.count);
         }
-        self.held.get(i.checked_sub(self.start)?)
+        self.held.get(i).map(|listed| &listed.line)
+    }
+
+    pub fn change(&self, i: usize) -> Option<&Change> {
+        self.held.get(i.checked_sub(self.head.len())?)?.change.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn of(lines: Vec<Line>, tail: Option<Line>) -> Self {
+        let held = lines.into_iter().map(|line| Arc::new(Listed { line, change: None })).collect::<Vec<_>>();
+        Self { count: held.len(), held: Held::whole(held), tail, ..Default::default() }
     }
 }
 
@@ -184,8 +234,6 @@ pub enum Told {
     Version(usize),
     CopyVersion(usize),
     Line(usize),
-    /// These lines are in view.
-    Seen(Range<usize>),
 }
 
 pub fn date(secs: u64) -> String {
@@ -347,6 +395,24 @@ pub fn details(change: &Change) -> String {
 /// Changes to the index itself.
 pub fn settings(changes: &Changes) -> Vec<Line> {
     let mut lines = vec![];
+    if let Some(pair) = &changes.publishing {
+        let names = ["Publish files", "Add publishers", "Remove publishers", "Root administrators"];
+        for ((old, new), name) in pair.0.roles().into_iter().zip(pair.1.roles()).zip(names) {
+            if old.required != new.required {
+                lines.push(Line::new(
+                    Mark::Changed,
+                    name,
+                    format!("Signatures required  {} → {}", old.required, new.required),
+                ));
+            }
+            for k in new.keys.iter().filter(|k| !old.keys.contains(k)) {
+                lines.push(Line::new(Mark::Changed, name, format!("Granted to {k}")));
+            }
+            for k in old.keys.iter().filter(|k| !new.keys.contains(k)) {
+                lines.push(Line::new(Mark::Changed, name, format!("Revoked from {k}")));
+            }
+        }
+    }
     if let Some((old, new)) = &changes.renamed {
         lines.push(Line::new(Mark::Changed, "Index name", format!("{old} → {new}")));
     }
@@ -377,6 +443,9 @@ pub fn summary(changes: &Changes) -> String {
     let parts = [(changes.added, "added"), (changes.changed, "changed"), (changes.removed, "removed")];
     let mut parts: Vec<_> =
         parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{} {what}", number(*n))).collect();
+    if changes.publishing.is_some() {
+        parts.push("publishing permissions changed".into());
+    }
     if changes.renamed.is_some() {
         parts.push("renamed".into());
     }
@@ -415,8 +484,7 @@ mod tests {
             .to_vec();
         let mut view = View { versions, selected: 1, ..Default::default() };
         let removed = Change { id: 5, before: None, after: None, kind: ChangeKind::Removed };
-        view.lines.held.push(line(&removed));
-        view.lines.count = 1;
+        view.lines = Lines::of(vec![line(&removed)], None);
         assert_eq!(
             view.urls(0).unwrap(),
             [
@@ -424,7 +492,7 @@ mod tests {
                 (Action::CopyVersionUrl, nova_core::version_url("previous", 5)),
             ]
         );
-        view.lines.held[0].mark = Mark::Added;
+        view.lines = Lines::of(vec![Line { mark: Mark::Added, ..line(&removed) }], None);
         assert_eq!(view.urls(0).unwrap()[1].1, nova_core::version_url("new", 5));
         view.selected = 0;
         assert_eq!(view.urls(0), None);
@@ -480,14 +548,20 @@ mod tests {
                 after: Some(entry("Music · Live", 2, fields)),
             })
         };
-        view.lines.held = vec![added(json!({"genre": "Rock · Jazz"}))];
+        view.lines = Lines::of(vec![added(json!({"genre": "Rock · Jazz"}))], None);
         view.add_columns();
-        assert_eq!(view.cell(&view.lines.held[0], 3), "Rock · Jazz");
-        view.lines.held = vec![added(json!({"artist": "A"}))];
+        assert_eq!(view.cell(view.lines.get(0).unwrap(), 3), "Rock · Jazz");
+        view.lines = Lines::of(vec![added(json!({"artist": "A"}))], None);
         view.add_columns();
         assert_eq!(view.columns, ["Size", "genre", "artist"]);
-        assert_eq!(view.cell(&view.lines.held[0], 3), "");
-        assert_eq!(view.cell(&view.lines.held[0], 4), "A");
+        assert_eq!(view.cell(view.lines.get(0).unwrap(), 3), "");
+        assert_eq!(view.cell(view.lines.get(0).unwrap(), 4), "A");
+        // A list of peer data only gets so many columns. The others are counted.
+        let fields: serde_json::Map<_, _> = (0..200).map(|i| (format!("f{i:03}"), json!("x"))).collect();
+        view.lines = Lines::of(vec![added(fields.into())], None);
+        view.add_columns();
+        assert_eq!(view.columns.len(), MAX_FIELDS);
+        assert_eq!(view.cell(view.lines.get(0).unwrap(), 1), format!("Added (+{} more)", 200 - (MAX_FIELDS - 3)));
     }
 
     #[test]

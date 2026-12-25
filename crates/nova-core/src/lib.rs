@@ -8,6 +8,7 @@ mod blocks;
 mod bridges;
 mod compression;
 mod contents;
+mod database;
 mod discovery;
 mod distributed;
 mod drive;
@@ -36,6 +37,8 @@ mod pins;
 mod profile;
 pub mod protocol;
 pub mod query;
+mod queue;
+pub use queue::Queued;
 pub mod replication;
 mod search;
 pub mod semantic;
@@ -54,7 +57,7 @@ pub use contents::{Contents, MAX_READ};
 pub use discovery::{DiscoveryConfig, Peer, PeerEstimate};
 pub use distributed::{Coverage, Mode as SearchMode};
 pub use drive::drive_size;
-pub use extensions::{DownloadLocation, ExtensionState, OptionState, BITTORRENT, SEED, USENET};
+pub use extensions::{DownloadLocation, ExtensionState, OptionState, BITTORRENT, FORWARD, SEED, USENET};
 pub use fields::SearchField;
 pub use folder::{covers, Added, FolderFile};
 pub use hello::NAME as CONFIRMATION;
@@ -70,8 +73,14 @@ pub use profile::{data_dir, APP_ID};
 pub use search::{Hit, SearchPage};
 pub use sync::IndexUpdate;
 pub use throttle::{Bandwidth, MIN_BANDWIDTH};
+pub use torrent::{
+    magnet::{Magnet, Torrent},
+    seeder::Seeding,
+    seeding::{Seeded, TORRENT_PORTS},
+};
 pub use transfers::{
-    DownloadCancel, FolderProgress, FolderTransfer, Past, PastFolder, Progress, Transfer, DOWNLOAD_CANCELLED,
+    DownloadCancel, FolderProgress, FolderTransfer, Past, PastFolder, Progress, Transfer, Turn, DOWNLOAD_CANCELLED,
+    WAITING,
 };
 pub use url::{parse_url, parse_version_url, url, version_url};
 
@@ -276,6 +285,11 @@ impl Nova {
         self.network.as_ref().map(|n| n.discovery.peer_id())
     }
 
+    /// Saved preference, including when discovery is offline or private-only.
+    pub fn peer_estimation_enabled(&self) -> Result<bool, String> {
+        Ok(extensions::load(&self.profile)?.estimate_peers)
+    }
+
     pub fn set_peer_estimation(&self, enabled: bool) -> Result<(), String> {
         let _lock = write_lock(&self.profile)?;
         let mut settings = extensions::load(&self.profile)?;
@@ -448,6 +462,18 @@ impl Nova {
         paths: &[PathBuf],
         fields: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Added, String> {
+        let index = self.torrent_index(id)?;
+        serde_ipld_dagcbor::to_vec(&entry::Fields(fields.clone())).map_err(|e| e.to_string())?;
+        let mut rows = Vec::new();
+        for path in paths {
+            let bytes = torrent::magnet::read_file(path)?;
+            rows.push(torrent::import(&self.files, &bytes, fields).map_err(|e| format!("{}: {e}", path.display()))?);
+        }
+        self.insert(&index, &access::Reader::Plain, rows, fields, Added::default())
+    }
+
+    /// The file of an index that torrents can be added to.
+    fn torrent_index(&self, id: &str) -> Result<PathBuf, String> {
         let access = self.index_access(id)?;
         if access.peered || access.encrypted {
             return Err("Private indexes cannot hold torrents. BitTorrent would reveal and transfer the files outside your group.".into());
@@ -455,18 +481,15 @@ impl Nova {
         if !extensions::is_enabled(&self.profile, BITTORRENT) {
             return Err("Enable the BitTorrent bridge in Settings to import torrents.".into());
         }
-        let index = local_index(&self.dir, id)?;
-        serde_ipld_dagcbor::to_vec(&entry::Fields(fields.clone())).map_err(|e| e.to_string())?;
-        let mut rows = Vec::new();
-        for path in paths {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            fs::File::open(path)
-                .and_then(|f| f.take(torrent::MAX_INFO_SIZE + 1).read_to_end(&mut bytes))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            rows.push(torrent::import(&self.files, &bytes, fields).map_err(|e| format!("{}: {e}", path.display()))?);
+        local_index(&self.dir, id)
+    }
+
+    /// What the BitTorrent client runs on.
+    fn runtime(&self) -> Result<&tokio::runtime::Runtime, String> {
+        if self.runtime.get().is_none() {
+            let _ = self.runtime.set(tokio::runtime::Runtime::new().map_err(|e| e.to_string())?);
         }
-        self.insert(&index, &access::Reader::Plain, rows, fields, Added::default())
+        Ok(self.runtime.get().unwrap())
     }
 
     fn insert(
@@ -554,6 +577,9 @@ impl Nova {
             let signed =
                 m.clone().approve(policy.clone(), m.next_file_id().unwrap_or(next_id), &keys, Some((m, hash)))?;
             return record(&node, id, &label, &signed);
+        }
+        if node.dir == node.profile {
+            index::separate_trackers(&path, &node.files)?;
         }
         if !self.is_publishable(id)? {
             return Err(format!("Nothing has changed since version {} of this index.", before.map_or(0, |p| p.seq)));

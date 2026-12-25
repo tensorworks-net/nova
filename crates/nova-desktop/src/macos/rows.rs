@@ -1,6 +1,7 @@
 //! The table of names, types and values in a form.
-use super::form::{chosen, dress, fill_popup, popup, text_box, Typed};
+use super::form::{chosen, dress, fill_popup, popup, style_box, Typed};
 use super::kit::*;
+use crate::filters;
 use crate::metadata::{decode, encode, Entry, Pick, Picks, Table, ANSWERS};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -14,6 +15,8 @@ const HEIGHT: f64 = 214.;
 const NAME: f64 = 160.;
 const KIND: f64 = 126.;
 const REMOVE: f64 = 28.;
+const FILTER_HEIGHT: f64 = 38.;
+const EDITOR_HEIGHT: f64 = 24.;
 
 struct Line {
     row: Retained<NSStackView>,
@@ -35,7 +38,6 @@ struct Line {
 
 fn combo(choices: impl IntoIterator<Item = String>) -> Retained<NSComboBox> {
     let combo = NSComboBox::initWithFrame(NSComboBox::alloc(main()), rect(0., 0., 100., 25.));
-    dress(&combo);
     combo.setCompletes(true);
     combo.setNumberOfVisibleItems(12);
     offer(&combo, choices);
@@ -56,19 +58,35 @@ fn text(field: &NSTextField) -> String {
 
 impl Line {
     fn new(table: Table, entry: &Entry, picks: &Picks) -> Self {
-        let row = line(6.);
+        let search = table == Table::Filters;
+        let row = line(if search { 12. } else { 6. });
         let name = combo(picks.options().iter().map(|p| p.label.clone()));
-        name.setPlaceholderString(Some(&ns(table.headings()[0])));
+        name.setPlaceholderString(Some(&ns(table.name_hint())));
         name.setStringValue(&ns(picks.label(&entry.name)));
         row.addArrangedSubview(&name);
         let kind = popup([], 0);
         width(&kind, if table.has_values() { KIND } else { 180. });
         row.addArrangedSubview(&kind);
-        let (value, pick) = (text_box(""), combo([]));
+        let (value, pick) = (NSTextField::textFieldWithString(&ns(""), main()), combo([]));
         let at = ANSWERS.iter().position(|a| *a == entry.value).unwrap_or_default();
         let answer = popup(ANSWERS.map(String::from), at);
+        for editor in [&*value, &*name as &NSTextField, &*pick] {
+            if search {
+                style_box(editor);
+                height(editor, EDITOR_HEIGHT);
+            } else {
+                dress(editor);
+            }
+        }
+        if search {
+            height(&kind, EDITOR_HEIGHT);
+            height(&answer, EDITOR_HEIGHT);
+            pick.setPlaceholderString(Some(&ns(filters::VALUE_HINT)));
+            height(&row, FILTER_HEIGHT - 1.);
+            row.setEdgeInsets(NSEdgeInsets { top: 0., left: 8., bottom: 0., right: 8. });
+        }
         if table.has_values() {
-            width(&name, NAME);
+            width(&name, if search { 184. } else { NAME });
             for view in [&**value as &NSView, &pick, &answer] {
                 row.addArrangedSubview(view);
             }
@@ -128,14 +146,11 @@ impl Line {
         let i = if from_list {
             usize::try_from(self.name.indexOfSelectedItem()).ok()
         } else if table == Table::Filters {
-            picks.options().iter().position(|p| p.label.eq_ignore_ascii_case(name.trim()))
+            filters::typed_field(picks, &name)
         } else {
             return;
         };
-        if i.is_none() && self.field.get().is_none() {
-            return;
-        }
-        if self.field.get() != i || from_list {
+        if self.field.get() != i || table != Table::Filters {
             self.offer(table, i.map_or(0, |i| picks.options()[i].kind));
             self.set_field(picks, i, None);
             self.show_value(table, picks);
@@ -169,11 +184,18 @@ struct Lines {
     table: Table,
     picks: Picks,
     list: Retained<NSStackView>,
+    viewport: Retained<NSLayoutConstraint>,
     add: RefCell<Option<Retained<Push>>>,
     lines: RefCell<Vec<Rc<Line>>>,
 }
 
 impl Lines {
+    fn fit(&self) {
+        if self.table == Table::Filters {
+            self.viewport.setConstant(FILTER_HEIGHT * self.lines.borrow().len().min(5) as f64);
+        }
+    }
+
     fn add(self: &Rc<Self>, entry: &Entry) -> Rc<Line> {
         let line = Rc::new(Line::new(self.table, entry, &self.picks));
         let (all, own) = (Rc::downgrade(self), Rc::downgrade(&line));
@@ -203,21 +225,33 @@ impl Lines {
                 all.remove(&line);
             }
         });
-        remove.setToolTip(Some(&ns("Remove")));
-        remove.setAccessibilityLabel(Some(&ns("Remove")));
+        remove.setToolTip(Some(&ns(self.table.remove_label())));
+        remove.setAccessibilityLabel(Some(&ns(self.table.remove_label())));
         width(&remove, REMOVE);
         line.row.addArrangedSubview(&remove);
-        add_wide(&self.list, &line.row);
+        if self.table == Table::Filters {
+            let cell = column(0.);
+            add_wide(&cell, &line.row);
+            let rule = Area::new(Some(LINE), None);
+            height(&rule, 1.);
+            add_wide(&cell, &rule);
+            add_wide(&self.list, &cell);
+        } else {
+            add_wide(&self.list, &line.row);
+        }
         self.lines.borrow_mut().push(line.clone());
+        self.fit();
         line
     }
 
     fn remove(&self, line: &Rc<Line>) {
         let Some(at) = self.lines.borrow().iter().position(|l| Rc::ptr_eq(l, line)) else { return };
         // The button that was pressed is in the row, so the row goes after this.
-        let line = self.lines.borrow_mut().remove(at);
-        self.list.removeArrangedSubview(&line.row);
-        line.row.removeFromSuperview();
+        self.lines.borrow_mut().remove(at);
+        let row = self.list.arrangedSubviews().objectAtIndex(at);
+        self.list.removeArrangedSubview(&row);
+        row.removeFromSuperview();
+        self.fit();
         // Keep the keyboard in the table.
         if let Some(below) = self.lines.borrow().get(at) {
             focus(&below.name);
@@ -234,33 +268,32 @@ pub fn add_table(
     text_of: &str,
     picks: Picks,
 ) -> (Option<Retained<NSView>>, Box<dyn Fn() -> String>) {
-    let list = column(6.);
-    let lines = Rc::new(Lines { table, picks, list: list.clone(), add: RefCell::default(), lines: RefCell::default() });
+    let search = table == Table::Filters;
+    let list = column(if search { 0. } else { 6. });
+    let body = column(6.);
+    add_wide(&body, &list);
+    let sheet = Area::new(Some(0xffffff), None);
+    inside(&sheet, &body, [if search { 0. } else { 8. }; 4]);
+    let frame = scroll(&sheet);
+    let viewport = frame.heightAnchor().constraintEqualToConstant(HEIGHT);
+    viewport.setActive(true);
+    let lines = Rc::new(Lines { table, picks, list, viewport, add: RefCell::default(), lines: RefCell::default() });
     for entry in decode(text_of) {
         lines.add(&entry);
     }
-    let head = line(6.);
-    head.setEdgeInsets(NSEdgeInsets { top: 0., left: 9., bottom: 0., right: 9. });
-    let titles = table.headings().map(|title| label(title, SMALL, MUTED));
+    let head = line(if search { 12. } else { 6. });
+    let titles = table.headings().map(|title| label(title, SMALL, if search { INK } else { MUTED }));
     let used = if table.has_values() { 3 } else { 2 };
     for (i, title) in titles.iter().enumerate().take(used) {
         head.addArrangedSubview(title);
         match (i, table.has_values()) {
-            (0, true) => width(title, NAME),
+            (0, true) => width(title, if search { 184. } else { NAME }),
             (1, true) => width(title, KIND),
             (1, false) => width(title, 180. + 6. + REMOVE),
             _ => title.setContentHuggingPriority_forOrientation(1., NSLayoutConstraintOrientation::Horizontal),
         }
     }
-    add_wide(area, &head);
-
-    let body = column(6.);
-    add_wide(&body, &list);
-    let sheet = Area::new(Some(0xffffff), None);
-    inside(&sheet, &body, [8.; 4]);
-    let frame = scroll(&sheet);
     frame.setHasHorizontalScroller(false);
-    frame.setBorderType(NSBorderType::LineBorder);
     sheet.setTranslatesAutoresizingMaskIntoConstraints(false);
     let clip = frame.contentView();
     sheet.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
@@ -277,12 +310,32 @@ pub fn add_table(
         view.scrollRectToVisible(rect(0., view.bounds().size.height - 1., 1., 1.));
         focus(&line.name);
     });
-    body.addArrangedSubview(&add);
+    if search {
+        let border = Area::new(None, Some(BORDER));
+        let grid = column(0.);
+        inside(&border, &grid, [1.; 4]);
+        let header = Area::new(Some(0xe8eef7), None);
+        inside(&header, &head, [7., 8., 7., 8.]);
+        add_wide(&grid, &header);
+        add_wide(&grid, &frame);
+        let foot = line(12.);
+        foot.addArrangedSubview(&add);
+        foot.addArrangedSubview(&spring());
+        foot.addArrangedSubview(&label(filters::NOTE, SMALL, MUTED));
+        let footer = Area::new(Some(PAGE), None);
+        inside(&footer, &foot, [7., 8., 7., 8.]);
+        add_wide(&grid, &footer);
+        add_wide(area, &border);
+    } else {
+        head.setEdgeInsets(NSEdgeInsets { top: 0., left: 9., bottom: 0., right: 9. });
+        add_wide(area, &head);
+        frame.setBorderType(NSBorderType::LineBorder);
+        body.addArrangedSubview(&add);
+        add_wide(area, &frame);
+    }
     lines.add.replace(Some(add));
-    height(&frame, HEIGHT);
-    add_wide(area, &frame);
 
-    // The words come before the filters.
+    // Keywords come before the filters.
     let first = lines.lines.borrow().first().filter(|_| table != Table::Filters).map(|line| -> Retained<NSView> {
         // A field with a name waits for its value.
         let view: &NSView = if text(&line.name).is_empty() || !table.has_values() {

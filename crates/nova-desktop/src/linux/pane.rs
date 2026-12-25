@@ -30,7 +30,6 @@ pub(super) struct Pane {
     body: gtk::Stack,
     tree: gtk::TreeView,
     fields: gtk::TreeView,
-    text: gtk::TextView,
     note: gtk::Label,
     spinner: gtk::Spinner,
     detail: RefCell<Option<Shared>>,
@@ -38,7 +37,7 @@ pub(super) struct Pane {
     /// The tabs on screen.
     shown: RefCell<Vec<Tab>>,
     updating: Cell<bool>,
-    /// The metadata in the table.
+    /// Rows of the current tab.
     listed: RefCell<Vec<Shown>>,
     /// The selected row of the list above.
     selected: Box<dyn Fn() -> Option<usize>>,
@@ -48,28 +47,6 @@ pub(super) struct Pane {
 
 fn node(model: &gtk::TreeModel, iter: &gtk::TreeIter) -> usize {
     model.value(iter, 0).get::<u32>().unwrap_or(PENDING) as usize
-}
-
-fn text_view(side: i32) -> gtk::TextView {
-    let text = gtk::TextView::new();
-    text.set_editable(false);
-    text.set_cursor_visible(false);
-    text.set_wrap_mode(gtk::WrapMode::WordChar);
-    text.set_left_margin(side);
-    text.set_right_margin(side);
-    text.set_top_margin(8);
-    text.set_bottom_margin(8);
-    text
-}
-
-/// Returns whether the text was replaced.
-fn set_text(view: &gtk::TextView, text: &str) -> bool {
-    let buffer = view.buffer().unwrap();
-    let differs = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).is_none_or(|old| old != text);
-    if differs {
-        buffer.set_text(text);
-    }
-    differs
 }
 
 impl Pane {
@@ -121,8 +98,6 @@ impl Pane {
         fields.set_enable_search(false);
         fields.set_headers_clickable(false);
         body.add_named(&scroll(&fields), "metadata");
-        let text = text_view(10);
-        body.add_named(&scroll(&text), "text");
         let note = label("", "muted");
         note.set_xalign(0.5);
         let message = Panel::new(Horizontal, 8);
@@ -176,7 +151,6 @@ impl Pane {
             body,
             tree,
             fields,
-            text,
             note,
             spinner,
             detail: RefCell::default(),
@@ -450,6 +424,8 @@ impl Pane {
             move |shown: &Shown, act: Act| match act {
                 Act::Open => bus.send(Event::Open(shown.link().unwrap_or_default().into())),
                 Act::Copy => gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&shown.value),
+                Act::Relationship(id) => bus.send(Event::CopyMetadata(id, shown.key.clone())),
+                Act::FullMetadata(id) => bus.send(Event::CopyMetadata(id, None)),
                 Act::CopyUrl => gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&shown.urls.join("\n")),
                 Act::Search => search.set_text(shown.query.as_deref().unwrap_or_default()),
                 Act::Edit => {
@@ -468,9 +444,11 @@ impl Pane {
         let menu_for = {
             let (weak, run) = (Rc::downgrade(self), run.clone());
             Rc::new(move |row: usize| {
-                let (shown, own) = weak.upgrade()?.field(row)?;
+                let pane = weak.upgrade()?;
+                let (shown, own) = pane.field(row)?;
+                let id = pane.detail.borrow().as_ref()?.borrow().id;
                 let menu = gtk::Menu::new();
-                for act in shown.acts(own) {
+                for act in shown.acts(own, id) {
                     let item = gtk::MenuItem::with_label(act.label());
                     let (run, shown) = (run.clone(), shown.clone());
                     item.connect_activate(move |_| run(&shown, act));
@@ -519,7 +497,7 @@ impl Pane {
     fn field(&self, row: usize) -> Option<(Shown, bool)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?.borrow();
-        Some((detail.metadata.get(row)?.clone(), detail.own))
+        Some((self.listed.borrow().get(row)?.clone(), detail.editable(self.chosen.get())))
     }
 
     fn with_tree<T>(&self, run: impl FnOnce(&mut Tree) -> T) -> Option<T> {
@@ -607,18 +585,26 @@ impl Pane {
         self.layout();
     }
 
-    pub fn changed(&self) {
-        let shared = self.detail.borrow();
-        let detail = shared.as_ref().map(|d| d.borrow());
-        if set_text(&self.text, &detail.as_ref().map_or_else(String::new, |d| d.text(d.tab(self.chosen.get())))) {
-            // Text that is replaced while scrolled would start a few pixels down.
-            if let Some(scroll) = self.text.vadjustment() {
-                scroll.set_value(0.);
-            }
-        }
-        // Rows that stay keep the selection and the scroll position.
-        let rows = detail.as_ref().map_or(vec![], |d| d.metadata.clone());
+    fn update_fields(&self) {
+        let rows = self.detail.borrow().as_ref().map_or(vec![], |d| {
+            let d = d.borrow();
+            d.fields(d.tab(self.chosen.get()))
+        });
         if *self.listed.borrow() != rows {
+            // Update transfer values in place so progress changes keep the user's selection.
+            if let Some(store) = self.fields.model().and_then(|m| m.downcast::<gtk::ListStore>().ok()) {
+                let old = self.listed.borrow();
+                if old.iter().map(|r| &r.name).eq(rows.iter().map(|r| &r.name)) {
+                    for (i, row) in rows.iter().enumerate().filter(|(i, r)| old[*i] != **r) {
+                        if let Some(iter) = store.iter_nth_child(None, i as i32) {
+                            store.set(&iter, &[(1, &row.line())]);
+                        }
+                    }
+                    drop(old);
+                    self.listed.replace(rows);
+                    return;
+                }
+            }
             let store = gtk::ListStore::new(&[String::static_type(); FIELD_COLUMNS.len()]);
             for row in &rows {
                 store.insert_with_values(None, &[(0, &row.name), (1, &row.line())]);
@@ -626,6 +612,12 @@ impl Pane {
             self.fields.set_model(Some(&store));
             self.listed.replace(rows);
         }
+    }
+
+    pub fn changed(&self) {
+        self.update_fields();
+        let shared = self.detail.borrow();
+        let detail = shared.as_ref().map(|d| d.borrow());
         self.note.set_text(detail.as_ref().map_or("Nothing selected", |d| d.note(self.chosen.get())));
         let moved =
             detail.as_ref().is_some_and(|d| d.tabs().map(|(tab, _)| tab).ne(self.shown.borrow().iter().copied()));
@@ -643,12 +635,13 @@ impl Pane {
         if let Some(detail) = self.detail.borrow().as_ref() {
             let d = detail.borrow();
             if d.tab(self.chosen.get()) == Tab::Details {
-                set_text(&self.text, &d.text(Tab::Details));
+                self.update_fields();
             }
         }
     }
 
     fn layout(&self) {
+        self.update_fields();
         // Showing a page can move the focus and with it the selection, which reads the detail again.
         let (tab, tabs, fields, tree, loading, folder) = {
             let detail = self.detail.borrow();
@@ -656,7 +649,6 @@ impl Pane {
             let is = |test: fn(&crate::detail::Detail) -> bool| detail.as_ref().is_some_and(|d| test(d));
             if let Some(d) = &detail {
                 self.note.set_text(d.note(self.chosen.get()));
-                set_text(&self.text, &d.text(d.tab(self.chosen.get())));
             }
             (
                 detail.as_ref().map(|d| d.tab(self.chosen.get())),
@@ -690,7 +682,7 @@ impl Pane {
         WidgetExt::set_visible(&self.tabs, tab.is_some());
         WidgetExt::set_visible(&self.filter, tree && folder);
         self.body.set_visible_child_name(match tab {
-            Some(Tab::Details | Tab::Related) => "text",
+            Some(Tab::Details | Tab::Related) => "metadata",
             Some(Tab::Metadata) if fields => "metadata",
             Some(Tab::Files) if tree => "files",
             _ => "note",
@@ -717,7 +709,8 @@ pub(super) fn check_files() {
         index_name: "Test".into(),
         version: None,
     };
-    let mut detail = Detail::new(1, Some(hit), String::new(), Files::None);
+    let fields = Detail::entry_fields(&hit, None, None);
+    let mut detail = Detail::new(1, Some(hit), fields, Files::None);
     let mut row = Row {
         job: Some(1),
         actions: vec![Action::Pause, Action::Priority(Priority::Normal)],
@@ -726,7 +719,9 @@ pub(super) fn check_files() {
     };
     row.cells[PROGRESS] = "25%".into();
     detail.follow(&row);
-    pane.set(Some(Shared::new(detail.into())));
+    detail.own = true;
+    let selected = Shared::new(detail.into());
+    pane.set(Some(selected.clone()));
     while gtk::events_pending() {
         gtk::main_iteration_do(false);
     }
@@ -734,6 +729,26 @@ pub(super) fn check_files() {
     assert!(!WidgetExt::is_visible(&pane.filter));
     assert_eq!(pane.tree.columns().len(), 4);
     assert_eq!(pane.with_tree(|tree| tree.bar(0).map(|b| b.percent)), Some(Some(25)));
+    pane.tabs.set_current_page(Some(Tab::Related as u32));
+    assert_eq!(pane.body.visible_child_name().as_deref(), Some("metadata"));
+    assert_eq!(pane.field(0).unwrap().0.name, "Links");
+    selected.borrow_mut().related = vec![Shown::field("→ author", "Mara")];
+    pane.changed();
+    assert_eq!(pane.field(0), Some((Shown::field("→ author", "Mara"), false)));
+    pane.tabs.set_current_page(Some(Tab::Details as u32));
+    assert_eq!(pane.fields.columns().len(), 2);
+    assert_eq!(pane.field(0), Some((Shown::field("Name", "one.bin"), false)));
+    row.facts = vec![["Status".into(), "Downloading".into()]];
+    selected.borrow_mut().follow(&row);
+    pane.download();
+    pane.fields.selection().select_path(&gtk::TreePath::from_indicesv(&[0]));
+    row.facts[0][1] = "Complete".into();
+    selected.borrow_mut().follow(&row);
+    pane.download();
+    assert!(pane.fields.selection().selected().is_some());
+    assert_eq!(pane.field(0).unwrap().0.value, "Complete");
+    pane.tabs.set_current_page(Some(Tab::Files as u32));
+    assert_eq!(pane.body.visible_child_name().as_deref(), Some("files"));
     assert!(window.pixbuf().is_some());
     window.hide();
 }

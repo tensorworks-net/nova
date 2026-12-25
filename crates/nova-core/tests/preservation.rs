@@ -195,6 +195,12 @@ fn budgets_deduplication_updates_and_gc() {
     n.replicate(&v2.id, policy.clone()).unwrap();
     let report = n.replication_status().unwrap();
     assert!(report.used < full.used + 500000);
+    let split = n.preservation_breakdown().unwrap();
+    assert_eq!(split.used, report.used);
+    assert_eq!(split.datasets.len(), 2);
+    let exclusive = split.datasets.iter().map(|s| s.used).sum::<u64>();
+    assert!(exclusive < 500000, "shared file must not be charged twice");
+    assert!(split.used - exclusive >= data.len() as u64);
     n.remove_replication(&v.id).unwrap();
     assert!(!dir.exists());
     let hit = n.file(&v2.id, 1).unwrap();
@@ -479,6 +485,29 @@ fn location_changes_preserve_existing_objects_and_reject_impossible_moves() {
     assert_eq!(n.preservation_usage().unwrap()[0].used, initial.used);
     n.set_preservation_locations(&[initial.location]).unwrap();
     assert_eq!(names(), before);
+}
+
+#[test]
+fn removing_a_contribution_ends_its_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (owner, _, v, _) = dataset(tmp.path());
+    let server = owner.serve_direct().unwrap();
+    let n = std::sync::Arc::new(light(&tmp.path().join("volunteer"), server.port, &v));
+    let (began, start) = std::sync::mpsc::channel();
+    let (worker, id) = (n.clone(), v.id.clone());
+    let pass = std::thread::spawn(move || {
+        worker.replicate_with_progress(&id, Policy::default(), |_| {
+            let _ = began.send(());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        })
+    });
+    start.recv().unwrap();
+    n.remove_replication(&v.id).unwrap();
+    assert_eq!(pass.join().unwrap().unwrap_err(), tensorworks_nova::replication::STOPPED);
+    assert!(n.replication_snapshot().unwrap().datasets.is_empty());
+    assert!(!n.directory().join("replicas").join(&v.id).exists());
+    // It can be preserved again.
+    assert_eq!(n.replicate(&v.id, Policy::default()).unwrap().failed, 0);
 }
 
 #[test]

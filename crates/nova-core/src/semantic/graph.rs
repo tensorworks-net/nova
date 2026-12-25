@@ -4,7 +4,7 @@ use super::*;
 use crate::{index, protocol, Hit};
 use oxigraph::{
     io::{RdfFormat, RdfSerializer},
-    model::{Literal, NamedNode, Quad, Term},
+    model::{GraphName, Literal, NamedNode, Quad, Term},
     sparql::{
         results::{QueryResultsFormat, QueryResultsSerializer},
         QueryResults, SparqlEvaluator,
@@ -39,7 +39,7 @@ fn object(value: &Value, kind: Option<&FieldType>) -> Result<Term, String> {
 }
 
 struct Graph<'a> {
-    name: NamedNode,
+    name: GraphName,
     index: NamedNode,
     config: &'a Config,
     emit: &'a mut dyn FnMut(Quad) -> Result<(), String>,
@@ -52,7 +52,8 @@ impl Graph<'_> {
         let id = self.index.clone();
         self.add(&id, "rdf:type", node("nova:Index")?)?;
         self.add(&id, "rdfs:label", Literal::new_simple_literal(title))?;
-        self.add(&id, "dct:hasVersion", self.name.clone())?;
+        let GraphName::NamedNode(version) = &self.name else { return Err("Missing version graph".into()) };
+        self.add(&id, "dct:hasVersion", version.clone())?;
         self.add(&id, "dct:publisher", node(&format!("nova:publisher:{signer}"))?)?;
         if let Some(source) = &self.config.semantics.source {
             self.add(&id, "dct:conformsTo", node(&format!("nova:version:{source}"))?)?;
@@ -89,24 +90,33 @@ impl Graph<'_> {
             self.add(&id, "rdf:type", node(&expand(&profile.class))?)?;
         }
         for (key, val) in &file.fields {
-            let property = profile.properties.get(key);
-            let kind = self.config.schema.get(key);
-            let pred = property.map(|p| p.iri.clone()).unwrap_or_else(|| {
-                format!(
-                    "{}/property/{}",
-                    self.index.as_str(),
-                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
-                )
-            });
-            for v in items(val).iter().filter(|v| !v.is_null()) {
-                // Unmapped structured JSON remains a literal, including objects named @id.
-                let term = if v.is_object() || v.is_array() {
-                    Literal::new_typed_literal(v.to_string(), node(&expand("rdf:JSON"))?).into()
-                } else {
-                    object(v, kind)?
-                };
-                self.add(&id, &pred, term)?;
-            }
+            self.property(&id, key, val)?;
+        }
+        Ok(())
+    }
+
+    fn property(&mut self, id: &NamedNode, key: &str, val: &Value) -> Result<(), String> {
+        let property = self.config.semantics.properties.get(key);
+        let kind = self.config.schema.get(key);
+        let pred = property.map(|p| p.iri.clone()).unwrap_or_else(|| {
+            format!(
+                "{}/property/{}",
+                self.index.as_str(),
+                url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
+            )
+        });
+        // Nulls and empty arrays have no RDF edges. Preserve them in clipboard JSON.
+        if self.name.is_default_graph() && (items(val).is_empty() || items(val).iter().any(Value::is_null)) {
+            return self.add(id, &pred, Literal::new_typed_literal(val.to_string(), node(&expand("rdf:JSON"))?));
+        }
+        for v in items(val).iter().filter(|v| !v.is_null()) {
+            // Unmapped structured JSON remains a literal, including objects named @id.
+            let term = if v.is_object() || v.is_array() {
+                Literal::new_typed_literal(v.to_string(), node(&expand("rdf:JSON"))?).into()
+            } else {
+                object(v, kind)?
+            };
+            self.add(id, &pred, term)?;
         }
         Ok(())
     }
@@ -164,7 +174,7 @@ impl Nova {
             }
             let index = hex::encode(m.index_id_or(&hash)?);
             let mut graph = Graph {
-                name: node(&format!("nova:version:{version}"))?,
+                name: node(&format!("nova:version:{version}"))?.into(),
                 index: node(&format!("nova:index:{index}"))?,
                 config: &config,
                 emit: &mut emit,
@@ -174,6 +184,48 @@ impl Nova {
                 .map_err(|e| format!("{} needs complete local metadata. {e}", m.name))?;
         }
         Ok(())
+    }
+
+    /// Expanded JSON-LD for the visible entry or one of its original metadata keys.
+    /// Local edits use the default graph, never a graph named for a signed snapshot.
+    pub fn entry_jsonld(&self, hit: &Hit, key: Option<&str>) -> Result<String, String> {
+        let config = self.index_config(&hit.index_id)?;
+        let id = index::load_published(&self.of(&hit.index_id).dir, &hit.index_id)
+            .map(|p| p.index_id)
+            .unwrap_or_else(|| hit.index_id.clone());
+        let index = node(&crate::url(&id, None))?;
+        let mut out =
+            RdfSerializer::from_format(RdfFormat::JsonLd { profile: Default::default() }).for_writer(Vec::new());
+        let mut graph = Graph {
+            name: GraphName::DefaultGraph,
+            index,
+            config: &config,
+            emit: &mut |q| out.serialize_quad(&q).map_err(err),
+        };
+        if let Some(key) = key {
+            let value = hit.file.fields.get(key).ok_or("This metadata property is no longer available.")?;
+            graph.property(&node(&crate::url(&id, Some(hit.file.id)))?, key, value)?;
+        } else {
+            graph.entry(&hit.file)?;
+        }
+        // The streaming serializer can emit separate nodes for each predicate.
+        // A clipboard record has one subject, including when a field has multiple targets.
+        let fragments: Vec<Map<String, Value>> = serde_json::from_slice(&out.finish().map_err(err)?).map_err(err)?;
+        let mut record = Map::new();
+        for fragment in fragments {
+            for (key, value) in fragment {
+                match value {
+                    Value::Array(mut values) => {
+                        let slot = record.entry(key).or_insert_with(|| Value::Array(vec![]));
+                        slot.as_array_mut().ok_or("Inconsistent JSON-LD property")?.append(&mut values);
+                    }
+                    value => {
+                        record.insert(key, value);
+                    }
+                }
+            }
+        }
+        serde_json::to_string_pretty(&[record]).map_err(err)
     }
 
     /// Stream expanded JSON-LD without materializing the dataset.

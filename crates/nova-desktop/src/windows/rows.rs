@@ -1,5 +1,6 @@
 //! The table of names, types and values in a form.
 use super::*;
+use crate::filters;
 use crate::metadata::{decode, encode, Entry, Pick, Picks, Table, ANSWERS};
 
 const NAME: usize = 501;
@@ -11,9 +12,26 @@ pub(super) const ADD: usize = 506;
 /// A value to pick from a list or to type.
 const PICK: usize = 507;
 const REMOVED: u32 = WM_APP + 4;
-pub(super) const HEIGHT: i32 = 214;
+const HEIGHT: i32 = 214;
 const PITCH: i32 = 33;
 const PAD: i32 = 8;
+
+const HEADER: i32 = 30;
+const FILTER: i32 = 40;
+const FOOTER: i32 = 44;
+const VISIBLE: usize = 5;
+
+fn filter_height(count: usize) -> i32 {
+    HEADER + FILTER * count.min(VISIBLE) as i32 + FOOTER
+}
+
+pub(super) fn height(table: Table, text: &str) -> i32 {
+    if table == Table::Filters {
+        filter_height(decode(text).len()) + 11
+    } else {
+        HEIGHT + 34
+    }
+}
 
 struct Line {
     name: HWND,
@@ -31,7 +49,7 @@ struct Line {
 struct Rows {
     table: Table,
     picks: Picks,
-    font: HFONT,
+    fonts: FormFonts,
     scale: Scale,
     /// Without the frame and the scroll bar.
     width: i32,
@@ -124,6 +142,7 @@ impl Line {
 impl Rows {
     unsafe fn line(&self, panel: HWND, entry: &Entry) -> Line {
         let s = self.scale;
+        let search = self.table == Table::Filters;
         let edit = |id, text: &str| {
             let edit = child(panel, w!("EDIT"), id, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
             SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
@@ -134,7 +153,7 @@ impl Rows {
             // Values can be typed as well.
             let style = if id == PICK { CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS } else { CBS_DROPDOWNLIST };
             let combo = child(panel, w!("COMBOBOX"), id, WS_VSCROLL | style as u32, 0);
-            set_font(combo, self.font);
+            set_font(combo, if search || id == PICK { self.fonts.compact } else { self.fonts.normal });
             SendMessageW(combo, CB_SETITEMHEIGHT, usize::MAX, s.px(19) as isize);
             for item in items {
                 SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
@@ -150,7 +169,7 @@ impl Rows {
             WS_VSCROLL | (CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS) as u32,
             0,
         );
-        set_font(name, self.font);
+        set_font(name, self.fonts.compact);
         SendMessageW(name, CB_SETITEMHEIGHT, usize::MAX, s.px(19) as isize);
         SendMessageW(name, CB_SETDROPPEDWIDTH, s.px(245) as usize, 0);
         for option in self.picks.options() {
@@ -173,12 +192,17 @@ impl Rows {
             kinds: RefCell::default(),
             field: Cell::default(),
         };
+        if search {
+            for (combo, hint) in [(name, self.table.name_hint()), (line.pick, filters::VALUE_HINT)] {
+                let input = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+                SendMessageW(input, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
+            }
+        }
         line.offer(self.table, entry.kind);
         let field = self.picks.options().iter().position(|p| p.key == entry.name);
         line.set_field(&self.picks, field, Some(&entry.value));
-        for h in [line.value, line.remove] {
-            set_font(h, self.font);
-        }
+        set_font(line.value, self.fonts.compact);
+        set_font(line.remove, if search { self.fonts.input } else { self.fonts.normal });
         SetWindowPos(self.add, line.remove, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         line.show_value(self.table, &self.picks);
         for h in [line.name, line.kind, line.remove] {
@@ -189,14 +213,129 @@ impl Rows {
 
     fn columns(&self) -> [(i32, i32); 3] {
         let end = self.width - PAD - 30;
-        let (name, kind) = if self.table.has_values() { (172, 96) } else { (end - PAD - 156, 150) };
-        let value = PAD + name + kind + 12;
-        [(PAD, name), (PAD + name + 6, kind), (value, end - value - 6)]
+        let (name, kind, gap) = match self.table {
+            Table::Filters => (184, 120, PAD * 2),
+            Table::Values => (172, 96, 6),
+            Table::Types => (end - PAD - 156, 150, 6),
+        };
+        let value = PAD + name + kind + 2 * gap;
+        [(PAD, name), (PAD + name + gap, kind), (value, end - value - gap)]
+    }
+
+    /// Keep the header and Add filter in place. Scroll by whole rows so the
+    /// native editors can never cover either one, even while dragging the thumb.
+    unsafe fn place_filters(&self, panel: HWND, lines: &[Line]) {
+        let s = self.scale;
+        let height = filter_height(lines.len());
+        let mut area = RECT::default();
+        GetWindowRect(panel, &mut area);
+        let change = s.px(height) - (area.bottom - area.top);
+        if change != 0 {
+            // Filters are the last field in the search dialog.
+            let dlg = GetParent(panel);
+            for window in [panel, dlg] {
+                GetWindowRect(window, &mut area);
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    0,
+                    0,
+                    area.right - area.left,
+                    area.bottom - area.top + change,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            for id in [IDOK, IDCANCEL] {
+                let button = GetDlgItem(dlg, id);
+                if !button.is_null() {
+                    GetWindowRect(button, &mut area);
+                    MapWindowPoints(null_mut(), dlg, (&mut area as *mut RECT).cast(), 2);
+                    SetWindowPos(
+                        button,
+                        null_mut(),
+                        area.left,
+                        area.top + change,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        let first = self.top.get().min(lines.len().saturating_sub(VISIBLE) as i32);
+        self.top.set(first);
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMax: lines.len().saturating_sub(1) as i32,
+            nPage: VISIBLE as u32,
+            nPos: first,
+            ..Default::default()
+        };
+        SetScrollInfo(panel, SB_VERT, &info, 1);
+        GetClientRect(panel, &mut area);
+        let [name, kind, (value, _)] = self.columns();
+        let remove = area.right - s.px(PAD + 26);
+        SendMessageW(panel, WM_SETREDRAW, 0, 0);
+        for (i, line) in lines.iter().enumerate() {
+            let row = i as i32 - first;
+            // Offscreen controls remain in the tab order. Focus brings them back.
+            let top = if (0..VISIBLE as i32).contains(&row) { HEADER + row * FILTER } else { -FILTER };
+            let y = s.px(top + 7);
+            let width = remove - s.px(value + PAD);
+            for (control, x, w) in [
+                (line.name, s.px(name.0), s.px(name.1)),
+                (line.kind, s.px(kind.0), s.px(kind.1)),
+                (line.pick, s.px(value), width),
+                (line.answer, s.px(value), width),
+            ] {
+                MoveWindow(control, x, y, w, s.px(230), 0);
+            }
+            // A combo sizes its closed portion from its font, theme and DPI.
+            let mut closed = RECT::default();
+            GetWindowRect(line.name, &mut closed);
+            let h = closed.bottom - closed.top;
+            MoveWindow(line.value, s.px(value), y, width, h, 0);
+            MoveWindow(line.remove, remove, y, s.px(26), h, 0);
+        }
+        s.place(self.add, PAD, height - FOOTER + 8, 110, 28);
+        SendMessageW(panel, WM_SETREDRAW, 1, 0);
+        RedrawWindow(panel, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+
+    unsafe fn draw_filters(&self, panel: HWND, dc: HDC) {
+        let s = self.scale;
+        let mut area = RECT::default();
+        GetClientRect(panel, &mut area);
+        let header = RECT { bottom: s.px(HEADER), ..area };
+        let footer = RECT { top: area.bottom - s.px(FOOTER), ..area };
+        fill(dc, area, rgb(255, 255, 255));
+        fill(dc, header, rgb(232, 238, 247));
+        fill(dc, footer, PAGE_BG);
+        for ((x, w), name) in self.columns().into_iter().zip(self.table.headings()) {
+            let cell = RECT { left: s.px(x), right: s.px(x + w), ..header };
+            draw_text(dc, self.fonts.header, INK, cell, name, false);
+            if x > PAD {
+                let left = s.px(x - PAD);
+                fill(dc, RECT { left, right: left + 1, bottom: footer.top, ..area }, rgb(216, 225, 237));
+            }
+        }
+        for i in 0..=self.lines.borrow().len().min(VISIBLE) {
+            let bottom = s.px(HEADER + FILTER * i as i32);
+            fill(dc, RECT { top: bottom - 1, bottom, ..area }, TABLE_BORDER);
+        }
+        draw_text(dc, self.fonts.normal, MUTED, RECT { left: s.px(136), ..footer }, filters::NOTE, false);
+        SetDCBrushColor(dc, TABLE_BORDER);
+        FrameRect(dc, &area, GetStockObject(DC_BRUSH));
     }
 
     unsafe fn place(&self, panel: HWND) {
         let s = self.scale;
         let lines = self.lines.borrow();
+        if self.table == Table::Filters {
+            self.place_filters(panel, &lines);
+            return;
+        }
         let mut area = RECT::default();
         GetClientRect(panel, &mut area);
         let all = s.px(PAD * 2 + PITCH * lines.len() as i32 + 26);
@@ -238,6 +377,13 @@ impl Rows {
 
     /// Scroll to the control that got the focus.
     unsafe fn reveal(&self, panel: HWND, control: HWND) {
+        if self.table == Table::Filters {
+            let at = self.lines.borrow().iter().position(|l| l.windows().contains(&control));
+            if let Some(i) = at {
+                self.scroll(panel, self.top.get().clamp((i + 1).saturating_sub(VISIBLE) as i32, i as i32));
+            }
+            return;
+        }
         let (mut r, mut area) = (RECT::default(), RECT::default());
         GetClientRect(panel, &mut area);
         GetWindowRect(control, &mut r);
@@ -265,6 +411,9 @@ impl Rows {
                 let lines = self.lines.borrow();
                 let Some(line) = lines.iter().find(|l| l.name == control) else { return };
                 let i = SendMessageW(control, CB_GETCURSEL, 0, 0) as usize;
+                if self.table == Table::Filters && line.field.get() == Some(i) {
+                    return;
+                }
                 if let Some(option) = self.picks.options().get(i) {
                     line.offer(self.table, option.kind);
                     line.set_field(&self.picks, Some(i), None);
@@ -275,8 +424,7 @@ impl Rows {
             (NAME, CBN_EDITCHANGE) if self.table == Table::Filters => {
                 let lines = self.lines.borrow();
                 let Some(line) = lines.iter().find(|l| l.name == control) else { return };
-                let typed = text(control);
-                let i = self.picks.options().iter().position(|p| p.label.eq_ignore_ascii_case(typed.trim()));
+                let i = filters::typed_field(&self.picks, &text(control));
                 if i != line.field.get() {
                     line.offer(self.table, i.map_or(0, |i| self.picks.options()[i].kind));
                     line.set_field(&self.picks, i, None);
@@ -314,7 +462,16 @@ impl Rows {
 unsafe extern "system" fn rows_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let owned = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Rows;
     let Some(rows) = owned.as_ref() else { return DefWindowProcW(hwnd, msg, w, l) };
+    let step = if rows.table == Table::Filters { 1 } else { rows.scale.px(PITCH) };
     match msg {
+        WM_ERASEBKGND if rows.table == Table::Filters => return 1,
+        WM_PAINT if rows.table == Table::Filters => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            rows.draw_filters(hwnd, dc);
+            EndPaint(hwnd, &ps);
+        }
+        WM_PRINTCLIENT if rows.table == Table::Filters => rows.draw_filters(hwnd, w as HDC),
         WM_COMMAND => rows.command(hwnd, w & 0xffff, (w >> 16) as u32, l as HWND),
         REMOVED => rows.remove(hwnd, l as HWND),
         WM_SETFOCUS => {
@@ -334,13 +491,13 @@ unsafe extern "system" fn rows_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             SetFocus(target);
         }
         WM_MOUSEWHEEL => {
-            let by = rows.scale.px(PITCH) * (w >> 16) as i16 as i32 / 120;
+            let by = step * (w >> 16) as i16 as i32 / 120;
             rows.scroll(hwnd, rows.top.get() - by);
         }
         WM_VSCROLL => {
             let mut info = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
             GetScrollInfo(hwnd, SB_VERT, &mut info);
-            let (at, line, page) = (rows.top.get(), rows.scale.px(PITCH), info.nPage as i32);
+            let (at, line, page) = (rows.top.get(), step, info.nPage as i32);
             match (w & 0xffff) as i32 {
                 SB_LINEUP => rows.scroll(hwnd, at - line),
                 SB_LINEDOWN => rows.scroll(hwnd, at + line),
@@ -364,7 +521,7 @@ unsafe extern "system" fn rows_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 pub(super) unsafe fn add_table(
     dlg: HWND,
     s: Scale,
-    font: HFONT,
+    fonts: FormFonts,
     id: usize,
     (left, y, width): (i32, i32, i32),
     (table, text, picks): (Table, &str, Picks),
@@ -381,17 +538,24 @@ pub(super) unsafe fn add_table(
         ..Default::default()
     });
     let style = WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN;
-    let panel = child(dlg, w!("NovaRows"), id, style, WS_EX_CLIENTEDGE | WS_EX_CONTROLPARENT);
-    s.place(panel, left, y + 23, width, HEIGHT);
+    let search = table == Table::Filters;
+    let edge = if search { 0 } else { WS_EX_CLIENTEDGE };
+    let panel = child(dlg, w!("NovaRows"), id, style, edge | WS_EX_CONTROLPARENT);
+    if search {
+        s.place(panel, left, y, width, height(table, text) - 11);
+        SetWindowTextW(panel, wide(&format!("{} · {}", table.headings().join(", "), filters::NOTE)).as_ptr());
+    } else {
+        s.place(panel, left, y + 23, width, HEIGHT);
+    }
     let mut area = RECT::default();
     GetClientRect(panel, &mut area);
     let add = button(panel, ADD, table.add_label(), WS_VISIBLE | (BS_PUSHBUTTON | BS_NOTIFY) as u32);
-    set_font(add, font);
+    set_font(add, fonts.normal);
     let width = area.right * 96 / s.0;
-    let rows = Rows { table, picks, font, scale: s, width, add, top: Cell::new(0), lines: RefCell::default() };
+    let rows = Rows { table, picks, fonts, scale: s, width, add, top: Cell::new(0), lines: RefCell::default() };
     for ((x, w), name) in rows.columns().into_iter().zip(table.headings()) {
-        if name != "Value" || table.has_values() {
-            labels.push(static_text(dlg, s, font, name, (left + 2 + x, y, w, 20)));
+        if !search && (name != "Value" || table.has_values()) {
+            labels.push(static_text(dlg, s, fonts.normal, name, (left + 2 + x, y, w, 20)));
         }
     }
     for entry in decode(text) {
@@ -399,6 +563,15 @@ pub(super) unsafe fn add_table(
         rows.lines.borrow_mut().push(line);
     }
     rows.place(panel);
+    if search {
+        // Windows selects all text when an editable combo is first sized.
+        for line in rows.lines.borrow().iter() {
+            for combo in [line.name, line.pick] {
+                let edit = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+                SendMessageW(edit, EM_SETSEL, 0, 0);
+            }
+        }
+    }
     SetWindowLongPtrW(panel, GWLP_USERDATA, Box::into_raw(Box::new(rows)) as isize);
     panel
 }
@@ -416,14 +589,14 @@ fn rows_are_added_removed_and_read() {
         let form = child_free_form();
         let entry = |name: &str, kind, value: &str| Entry { name: name.into(), kind, value: value.into() };
         let shown = [entry("genre", 0, "Ambient & dub"), entry("live", 2, "No"), entry("rating", 1, "8.5")];
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let fonts = Fonts::new(Scale(96));
         let mut labels = vec![];
         let text = encode(&shown);
         let area = (20, 10, 544);
         let panel = add_table(
             form,
             Scale(96),
-            font,
+            fonts.form(),
             10,
             area,
             (Table::Values, &text, Picks::new(Table::Values, &shown, None)),
@@ -481,9 +654,9 @@ fn filters_offer_the_conditions_and_values_of_their_field() {
             Entry::default(),
             Entry { name: "dct:creator".into(), kind: creator, value: "nova:index:aa/entry/2".into() },
         ];
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let fonts = Fonts::new(Scale(96));
         let table = (Table::Filters, &*encode(&shown), picks);
-        let panel = add_table(form, Scale(96), font, 10, (20, 10, 544), table, &mut vec![]);
+        let panel = add_table(form, Scale(96), fonts.form(), 10, (20, 10, 544), table, &mut vec![]);
         assert_eq!(decode(&read_table(panel)), shown);
         let rows = &*(GetWindowLongPtrW(panel, GWLP_USERDATA) as *const Rows);
         let [name, kind, value, answer, _, pick] = rows.lines.borrow()[0].windows();
@@ -502,6 +675,8 @@ fn filters_offer_the_conditions_and_values_of_their_field() {
         assert_eq!(SendMessageW(pick, CB_GETCOUNT, 0, 0), 2);
         SendMessageW(pick, CB_SETCURSEL, 0, 0);
         let picked = text(pick);
+        choose("Creator");
+        assert_eq!(text(pick), picked, "picking the same field keeps its value");
         assert_eq!(read().value, rows.lines.borrow()[0].field(&rows.picks).unwrap().value(&picked));
         assert!(read().value.starts_with("nova:index:aa/entry/"));
         choose("rating");
@@ -512,6 +687,47 @@ fn filters_offer_the_conditions_and_values_of_their_field() {
         choose("Live");
         assert_eq!(shows(), [false, false, true]);
         DestroyWindow(form);
+    }
+}
+
+#[test]
+fn filter_editors_line_up_and_the_header_and_add_button_stay_in_view() {
+    unsafe {
+        register_form();
+        for dpi in [96, 144] {
+            let s = Scale(dpi);
+            let form = child_free_form();
+            let picks = crate::filters::sample();
+            let (_, entries) = crate::filters::read("name:*Sky size>=2KB schema:genre=Dub rating>=8 live=true", &picks);
+            assert_eq!(entries.len(), VISIBLE);
+            let table = (Table::Filters, &*encode(&entries), picks);
+            let fonts = Fonts::new(s);
+            let panel = add_table(form, s, fonts.form(), 10, (0, 0, 636), table, &mut vec![]);
+            let rows = &*(GetWindowLongPtrW(panel, GWLP_USERDATA) as *const Rows);
+            let bounds = |h| {
+                let mut r = RECT::default();
+                GetWindowRect(h, &mut r);
+                MapWindowPoints(null_mut(), panel, (&mut r as *mut RECT).cast(), 2);
+                r
+            };
+            for line in rows.lines.borrow().iter() {
+                let field = bounds(line.name);
+                for edit in line.windows() {
+                    let r = bounds(edit);
+                    assert_eq!((r.top, r.bottom), (field.top, field.bottom), "at {dpi} dpi");
+                }
+            }
+            let add = bounds(rows.add);
+            SendMessageW(rows.add, BM_CLICK, 0, 0);
+            assert_eq!(rows.top.get(), 1);
+            assert_eq!(bounds(rows.add).top, add.top);
+            assert!(bounds(rows.lines.borrow().last().unwrap().name).bottom < add.top);
+            SendMessageW(panel, WM_VSCROLL, SB_LINEUP as usize, 0);
+            assert_eq!(rows.top.get(), 0);
+            assert!(bounds(rows.lines.borrow()[0].name).top >= s.px(HEADER));
+            assert_eq!(bounds(rows.add).top, add.top);
+            DestroyWindow(form);
+        }
     }
 }
 

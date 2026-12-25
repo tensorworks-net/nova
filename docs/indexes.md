@@ -16,6 +16,90 @@ with the required keys. Copying the ID alone grants no access.
 You can use **Copy index ID** again from the index's context menu or
 **Index details**.
 
+## Shared publishing
+
+For a personal index, choose one key and publish as usual. You can add
+people later without changing the 64-character index ID. Everyone needs a
+version of Nova that understands shared publishing to read shared updates.
+
+1. Ask collaborators to generate their own keys in **Settings > Keys**.
+   Have them send you their **public** keys and verify them independently.
+2. On **Create index**, enter an index name. Choose **+ Signing key** and
+   select your existing key or **Generate new key**. Generating a signing key
+   saves it immediately. If your local key is the first signer, it can publish
+   files and manage permissions by default.
+3. Choose **+ Signing key > Paste public key** for each collaborator. Select a
+   signing key in the table to change its permissions. When several keys have
+   the same permission, choose how many signatures it requires. Leave the add
+   and remove roles empty to reserve those changes for root.
+4. Choose **Create index** to save the draft. Nothing is published yet.
+   You can also skip adding signing keys and choose one at first publication.
+5. Use **Index details > Publishing keys** to edit a draft or update a
+   published index. First publication signs content and permissions together.
+   For a published index, choose **Review and publish** to sign the permission
+   changes separately. Pending file edits stay local.
+
+| Role | What it allows |
+| --- | --- |
+| Publish files | Publish files, folders, names and metadata |
+| Add publishers (mint) | Authorize additional public keys to publish |
+| Remove publishers (revoke) | Remove publishing permission from a key |
+| Root administrators | Change any role or threshold and replace lost keys |
+
+The first owner starts with all four roles. Remove the same key from every
+role it should lose. A root can grant itself publishing access and a mint
+key can authorize a new key its holder controls. Keep backups of enough
+root keys to meet the threshold. Losing that many approvals can lock you
+out of administration. Each approval threshold must be achievable on one
+device. Nova does not gather signatures over the network.
+
+Revocation applies to later versions. Previously signed versions remain
+valid. Peering and encryption keys control separate access. Public keys
+and roles are visible to peers storing the index, even for encrypted data.
+The founding key shown in **Index details** identifies the original trust
+relationship. Check **Publishing keys** for current permissions.
+
+### Publishing from another device
+
+Follow the index with complete metadata and open **Index details > Create
+working copy**. You need a listed key and, for encrypted content, its
+reader key. Open the editable copy under **My indexes**. Use **Update
+working copy** before editing and whenever another publisher has published.
+Updates preserve disjoint entry edits. Conflicting edits stop the update
+and leave the local copy intact. Coordinate with other writers before
+publishing, especially when offline. Reachable peers can report newer
+versions, but two disconnected devices can still sign competing histories.
+Nova stops when it detects a fork. It cannot merge published branches.
+
+### Command line
+
+Use `nova-cli publishing-keys INDEX` to inspect the policy and current
+version. Save just the `policy` object as JSON. For first publication you
+can create the file directly. Replace the placeholders with full public
+keys from `nova-cli keys`.
+
+```json
+{
+  "publish": {"keys": ["OWNER", "WRITER"], "required": 1},
+  "mint": {"keys": ["ISSUER"], "required": 1},
+  "revoke": {"keys": ["REVOKER"], "required": 1},
+  "root": {"keys": ["OWNER"], "required": 1}
+}
+```
+
+```sh
+nova-cli publish LOCAL_ID owner --policy policy.json
+nova-cli publishing-keys LOCAL_ID
+nova-cli publish LOCAL_ID issuer --policy edited.json --parent REVIEWED_VERSION_HASH
+nova-cli checkout FOLLOWED_INDEX_ID
+nova-cli checkout LOCAL_ID
+nova-cli publish LOCAL_ID writer
+```
+
+Use `--also KEY_NAME` once for each additional signature. With
+`--passphrase-stdin`, supply one line per protected key in argument order.
+Use `nova-cli versions INDEX` to see which keys approved each version.
+
 ## Link to an entry
 
 Right-click a file, a folder or a published index and choose **Copy URL** to
@@ -53,7 +137,9 @@ registers the `nova:` scheme for your account. On Windows it uses
 `HKEY_CURRENT_USER\Software\Classes\nova`, on Linux a desktop entry in
 `~/.local/share/applications`, and on macOS Launch Services with `Nova.app`.
 Nova skips registration if another program owns the scheme or you set
-`NOVA_DATA_DIR`.
+`NOVA_DATA_DIR`. To turn it off, or to take the scheme from another program,
+use **Open nova: links** in **Settings > General**. Nova can also
+[open magnet links and torrent files](bridges.md#open-torrents-with-nova).
 
 To have Nova running from the start, turn on **Launch when Windows starts** in
 **Settings > General**, or **Launch when you log in** on Linux and macOS. It is off at first.

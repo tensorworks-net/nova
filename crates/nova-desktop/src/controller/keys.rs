@@ -69,6 +69,33 @@ impl NewKey {
     }
 }
 
+pub(super) fn generate_named(ui: &dyn Ui, node: &Nova, name: &str) -> Result<Option<nova_core::KeyInfo>, String> {
+    node.check_key_name(name)?;
+    let key = if node.keystore().is_ok() {
+        NewKey { name: name.into(), passphrase: None, ask: false }
+    } else {
+        let Some(passphrase) = ask_passphrase(ui, name) else { return Ok(None) };
+        NewKey { name: name.into(), passphrase: Some(passphrase), ask: false }
+    };
+    wait(ui, || key.create(node)).map(Some)
+}
+
+fn ask_passphrase(ui: &dyn Ui, name: &str) -> Option<Zeroizing<String>> {
+    super::ask(
+        ui,
+        "Protect signing key",
+        &format!("No system keystore is available. Leave both fields blank to store “{name}” unencrypted."),
+        &[Field::Secret("Passphrase"), Field::Secret("Confirm passphrase")],
+        "Generate",
+        |v| {
+            if v[0] != v[1] {
+                return Err("The passphrases differ.".into());
+            }
+            Ok(Zeroizing::new(v[0].clone()))
+        },
+    )
+}
+
 pub(super) fn ask_new(ui: &dyn Ui, node: &Nova) -> Option<NewKey> {
     let title = "Generate signing key";
     if node.keystore().is_ok() {

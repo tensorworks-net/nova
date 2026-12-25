@@ -797,10 +797,8 @@ impl Fetcher {
 
     pub(crate) fn chunk(&mut self, root: &Hash, size: u64, start: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
         let len = size.checked_sub(start).ok_or("Bad offset")?.min(crate::files::RANGE_BYTES);
-        if let Ok(Some(proof)) = self.files.encode_range(root, start, len) {
-            if let Ok(bytes) = crate::files::verified(root, size, start, &proof) {
-                return Ok((proof, bytes));
-            }
+        if let Some(kept) = self.kept(root, size, start) {
+            return Ok(kept);
         }
         if size <= crate::files::RANGE_BYTES {
             if let Some(bytes) = self.ahead(root).filter(|bytes| bytes.len() as u64 == size) {
@@ -817,9 +815,23 @@ impl Fetcher {
         Ok((proof, bytes.unwrap()))
     }
 
-    /// Verified bytes from a start on, or of the whole range around it if no peer has less, with the place of the first.
+    /// A whole range that is stored or preserved here, with its proof.
+    fn kept(&mut self, root: &Hash, size: u64, start: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let len = size.checked_sub(start)?.min(crate::files::RANGE_BYTES);
+        let proof = self.files.encode_range(root, start, len).ok()??;
+        let bytes = crate::files::verified(root, size, start, &proof).ok()?;
+        self.failed.clear();
+        Some((proof, bytes))
+    }
+
+    /// Verified bytes from a start on, with the place of the first. They are the whole range around it if this device
+    /// has that or no peer has less.
     pub(crate) fn part(&mut self, root: &Hash, size: u64, start: u64, len: u64) -> Result<(u64, Vec<u8>), String> {
         let len = size.checked_sub(start).ok_or("Bad offset")?.min(len);
+        let range = start / crate::files::RANGE_BYTES * crate::files::RANGE_BYTES;
+        if let Some((_, bytes)) = self.kept(root, size, range) {
+            return Ok((range, bytes));
+        }
         let mut bytes = None;
         self.request_peers(root, start, len, |p| {
             bytes = crate::files::verified_part(root, size, start, len, p).ok();
@@ -828,14 +840,17 @@ impl Fetcher {
         if let Some(bytes) = bytes {
             return Ok((start, bytes));
         }
-        // Members of a group store whole ranges only, and so does this device for them.
-        let range = start / crate::files::RANGE_BYTES * crate::files::RANGE_BYTES;
+        // Members of a group store whole ranges only.
         self.chunk(root, size, range).map(|(_, bytes)| (range, bytes))
     }
 
     /// Complete a range whose first bytes are known, in pieces that are verified one by one. If the connection breaks,
     /// the pieces that arrived remain.
     pub(crate) fn pieces(&mut self, root: &Hash, size: u64, start: u64, have: &mut Vec<u8>) -> Result<(), String> {
+        if let Some((_, bytes)) = self.kept(root, size, start) {
+            *have = bytes;
+            return Ok(());
+        }
         let end = size.min(start + crate::files::RANGE_BYTES);
         while start + (have.len() as u64) < end {
             let at = start + have.len() as u64;

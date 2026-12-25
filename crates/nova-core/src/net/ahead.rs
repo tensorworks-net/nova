@@ -102,13 +102,18 @@ impl Fetcher {
     fn gather(&mut self, place: usize) {
         let mut wanted = vec![];
         let mut amount = 0;
+        // The caller reads what is stored or preserved here by itself.
+        let preserved = crate::replication::object_dirs(self.files.base());
+        let here = |hash: &Hash| {
+            let names = [hex::encode(hash), format!("r{}", crate::protocol::range_key(hash, 0))];
+            self.files.has(hash) || preserved.iter().any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+        };
         for (hash, size) in &self.ahead.queue[place..] {
             if wanted.len() == DEPTH * MOST || (amount > 0 && amount + size > self.ahead.amount) {
                 break;
             }
             // Each is asked for once. A caller asks for what is missing by itself, at more peers.
-            if self.ahead.places.remove(hash).is_some() && !self.ahead.ready.contains_key(hash) && !self.files.has(hash)
-            {
+            if self.ahead.places.remove(hash).is_some() && !self.ahead.ready.contains_key(hash) && !here(hash) {
                 wanted.push((*hash, *size));
                 amount += size;
             }

@@ -330,7 +330,7 @@ fn download_location_persists_and_explicit_destinations_take_precedence() {
 
 #[test]
 fn a_suspended_peer_download_resumes_committed_blocks_with_one_history_entry() {
-    use tensorworks_nova::DownloadCancel;
+    use tensorworks_nova::{DownloadCancel, Turn};
     let base = tempdir().unwrap();
     let owner = Nova::open(base.path().join("owner")).unwrap();
     let index = owner.create_index("Shared").unwrap();
@@ -359,11 +359,11 @@ fn a_suspended_peer_download_resumes_committed_blocks_with_one_history_entry() {
                 assert_eq!(pending.len(), 1);
                 attempts += 1;
                 if attempts == 1 {
-                    return Ok((0, first.clone()));
+                    return Ok(Turn::new(0, first.clone()));
                 }
                 assert!(reader.history().unwrap().is_empty());
                 assert!(!out.join("sample.bin").exists());
-                Ok((0, cancel.child_token()))
+                Ok(Turn::new(0, cancel.child_token()))
             },
             |p| {
                 let map = p.blocks.unwrap();

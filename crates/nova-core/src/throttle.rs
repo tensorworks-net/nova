@@ -72,6 +72,14 @@ impl Throttle {
         self.charge(bytes, true)
     }
 
+    /// The same, and wait. Without a limit this does not take the millisecond that an empty sleep does.
+    pub async fn pay(&self, bytes: usize) {
+        let wait = self.spend(bytes);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// Account for bytes that must not wait.
     pub fn note(&self, bytes: usize) {
         self.charge(bytes, false);

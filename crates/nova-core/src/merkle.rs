@@ -13,8 +13,12 @@ pub(crate) fn verifies(digest: &[u8], data: &[u8]) -> bool {
     if !valid(digest, data.len() as u64) {
         return false;
     }
-    let mut leaves = data.chunks(LEAF as usize).map(|b| Sha256::digest(b).into());
+    let mut leaves = data.chunks(LEAF as usize).map(leaf);
     fold(&mut leaves, 0, digest[0]) == digest[1..]
+}
+
+pub(crate) fn leaf(data: &[u8]) -> Hash {
+    Sha256::digest(data).into()
 }
 
 fn parent(left: Hash, right: Hash) -> Hash {
@@ -22,7 +26,7 @@ fn parent(left: Hash, right: Hash) -> Hash {
 }
 
 // Pad missing subtrees by folding zero leaves to the required height.
-fn fold(nodes: &mut impl ExactSizeIterator<Item = Hash>, base: u8, levels: u8) -> Hash {
+pub(crate) fn fold(nodes: &mut impl ExactSizeIterator<Item = Hash>, base: u8, levels: u8) -> Hash {
     if nodes.len() == 0 {
         return (0..base + levels).fold([0; 32], |h, _| parent(h, h));
     }

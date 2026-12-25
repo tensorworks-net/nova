@@ -58,6 +58,14 @@ impl Source {
         }
     }
 
+    pub(crate) fn torrent_mut(&mut self) -> Option<&mut TorrentSource> {
+        match self {
+            Self::Torrent(t) | Self::TorrentV2(t) => Some(t),
+            Self::Usenet(m) | Self::Mirrors(m) => m.torrent.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_folder(&self) -> bool {
         self.torrent().is_some_and(|t| t.file.is_none())
     }

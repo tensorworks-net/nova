@@ -41,17 +41,35 @@ In **Index details** you can do the following.
   SPARQL query. Both use local signed records. Use complete metadata for
   graph queries. An export is readable plaintext even for an encrypted index.
 
-The **Related** tab shows outgoing references and up to 100 backlinks
-from complete local indexes. Nova resolves labels locally, including version
+In the **Metadata** tab, right-click a property to copy its displayed value or
+choose one of two JSON-LD options. **Copy semantic relationship** includes
+the entry identifier, the full property IRI and all values of that property.
+For a nested field, this copies the containing top-level property.
+**Copy full metadata** includes the selected entry’s types, label, index,
+content identifier when available, and all metadata including outgoing links.
+Both commands use expanded JSON-LD and preserve reference addresses and
+data types. They include local edits. They do not copy other entries or
+backlinks from other indexes.
+
+The **Related** tab lists each reference in a **Property** and **Value** table.
+An arrow points out (→) for a reference from this entry or in (←) for a
+backlink from another entry. Nova shows up to 100 backlinks from complete
+local indexes. Right-click a named reference and choose **Copy URL** to copy
+its address. Nova resolves labels locally, including version
 labels and removal notices when it has the relevant history. It never
 retrieves an external context or automatically follows a reference.
 
 ## Search across publishers
 
-**Advanced search**, next to the search box, lists the fields of your library
-or of the open index, with the values they hold. Pick a field, a condition
-and a value, and add as many filters as you need. An entry has to match all
-of them. Nova writes the query into the search box, where you can edit it.
+Open **Advanced search** next to the search box. Enter keywords or a query in
+**Keywords**, or leave it blank to search by filters alone. In the table,
+choose or type a **Field** from your library or the open index. Nova offers
+conditions and values for that field. Use **Add filter** for more rows.
+
+All filters must match. For example, use two **Size** rows with **at least**
+and **at most** to search within a range. Nova ignores rows with blank values.
+Choose **Search** to put the query in the search box. You can edit it there
+or reopen **Advanced search** to adjust the rows.
 
 You can also type a query. In **All files**, try `schema:genre=ambient`, `rdf:type=schema:Book` or
 `dct:issued>=2025-01-01`. A full property IRI goes in angle brackets, as in

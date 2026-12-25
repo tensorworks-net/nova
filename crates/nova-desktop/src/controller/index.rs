@@ -1,12 +1,11 @@
 //! The Index details window.
 mod vocabulary;
 use super::{keys, metadata, Action, Controller, Field, Nova, Outcome, Page, Pages, Target, Ui};
-use crate::history::{self, count, date, Line, Lines, Mark, Told, View, PAGE};
-use crate::rows::PATIENCE;
-use nova_core::{Change, Diff, IndexAccess, Version};
+use crate::history::{self, count, date, Line, Lines, Mark, Reader, Told, View};
+use crate::paging::Held;
+use nova_core::{Diff, IndexAccess, Version};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -19,10 +18,13 @@ const HISTORY: usize = 1;
 const SCHEMA: usize = 2;
 const EXPORT_GRAPH: &str = "Export JSON-LD…";
 const QUERY_GRAPH: &str = "Query graph…";
-const COPY_ID: &str = Action::CopyIndexId.label();
+const ID_COPIED: &str = "Index ID copied";
 const COPY_INVITE: &str = "Copy invite";
 const COPY_STORAGE: &str = "Copy storage invite";
 const COPY_KEYS: &str = "Copy keys";
+const PERMISSIONS: &str = "Publishing keys…";
+const CHECKOUT: &str = "Create working copy";
+const UPDATE: &str = "Update working copy";
 const DELETE: &str = "Delete index…";
 const UNFOLLOW: &str = Action::Unfollow.label();
 const COMPLETE: &str = "Fetch complete metadata";
@@ -34,6 +36,8 @@ enum Then {
     Delete,
     Unfollow,
     Fetch(bool),
+    Permissions,
+    Checkout,
 }
 
 /// The version that stands for changes since the last one.
@@ -42,20 +46,18 @@ const DRAFT: &str = "";
 /// The changes of a version, of which a long list holds a part.
 #[derive(Default)]
 struct Read {
-    diff: Option<Arc<Diff>>,
-    start: usize,
-    entries: Vec<Change>,
+    part: Option<Part>,
     loading: bool,
     error: Option<String>,
 }
 
-impl Read {
-    fn listed(&self) -> usize {
-        self.diff.as_ref().map_or(0, |d| d.listed())
-    }
-}
+type Part = (Arc<Diff>, Held<Reader>);
 
-type Part = (Arc<Diff>, usize, Vec<Change>);
+/// Read the first changes. The list reads the others when it is scrolled to them.
+fn part(node: &Arc<Nova>, diff: Diff, news: Arc<AtomicBool>) -> Result<Part, String> {
+    let diff = Arc::new(diff);
+    Ok((diff.clone(), Held::around(Reader { node: node.clone(), diff, news }, 0)?))
+}
 
 enum Got {
     Versions(Result<(Vec<Version>, Option<Part>), String>),
@@ -74,8 +76,6 @@ struct History {
     /// Hashes in the order shown.
     order: Vec<String>,
     read: HashMap<String, Read>,
-    /// The lines in view.
-    seen: Range<usize>,
     view: View,
     readers: RefCell<Vec<JoinHandle<()>>>,
 }
@@ -94,24 +94,21 @@ impl History {
             versions: vec![],
             order: vec![],
             read: HashMap::new(),
-            seen: 0..0,
             view,
             readers: RefCell::default(),
         };
+        let news = this.news.clone();
         this.start(move |node, id| {
             Got::Versions((|| {
                 let draft = if own { Some(node.unpublished_diff(id)?) } else { None };
-                let draft = draft.filter(|d| !d.changes.is_empty()).map(|diff| {
-                    let entries = node.diff_entries(&diff, 0, PAGE)?;
-                    Ok::<_, String>((Arc::new(diff), 0, entries))
-                });
+                let draft = draft.filter(|d| !d.changes.is_empty()).map(|diff| part(node, diff, news));
                 Ok((node.versions(id)?, draft.transpose()?))
             })())
         });
         this
     }
 
-    fn start(&self, read: impl FnOnce(&Nova, &str) -> Got + Send + 'static) {
+    fn start(&self, read: impl FnOnce(&Arc<Nova>, &str) -> Got + Send + 'static) {
         let (node, id, sender, news) = (self.node.clone(), self.id.clone(), self.sender.clone(), self.news.clone());
         let reader = std::thread::spawn(move || {
             // The window can be closed by now.
@@ -125,44 +122,36 @@ impl History {
     }
 
     fn load(&mut self, version: &str) {
-        let head = self.view.lines.head.len();
-        let seen = self.seen.start.saturating_sub(head)..self.seen.end.saturating_sub(head);
         let read = self.read.entry(version.into()).or_default();
         if read.loading {
             return;
         }
         (read.loading, read.error) = (true, None);
-        let middle = (seen.start + seen.end) / 2;
-        let start = middle.saturating_sub(PAGE / 2).min(read.listed().saturating_sub(PAGE));
-        let (version, diff) = (version.to_owned(), read.diff.clone());
+        let (version, news) = (version.to_owned(), self.news.clone());
         self.start(move |node, id| {
-            let part = || {
-                let diff = match diff {
-                    Some(diff) => diff,
-                    None if version == DRAFT => Arc::new(node.unpublished_diff(id)?),
-                    None => Arc::new(node.version_diff(id, &version)?),
-                };
-                let entries = node.diff_entries(&diff, start, PAGE)?;
-                Ok((diff, start, entries))
-            };
-            let part = part();
+            let diff = if version == DRAFT { node.unpublished_diff(id) } else { node.version_diff(id, &version) };
+            let part = diff.and_then(|diff| part(node, diff, news));
             Got::Part(version, part)
         });
-    }
-
-    /// Read the changes in view, unless they are held.
-    fn catch_up(&mut self) {
-        let Some(version) = self.order.get(self.view.selected).cloned() else { return };
-        let failed = self.read.get(&version).is_none_or(|r| r.error.is_some());
-        if !failed && self.view.lines.lacks(&self.seen) {
-            self.load(&version);
-        }
     }
 
     fn update(&mut self) {
         while let Ok(got) = self.inbox.try_recv() {
             self.take(got);
         }
+        // Changes that the list was scrolled to can bring other columns.
+        let read = self.order.get(self.view.selected).and_then(|version| self.read.get_mut(version));
+        if read.and_then(|read| read.part.as_mut()).is_some_and(|(_, held)| held.adopt()) {
+            self.show();
+        }
+    }
+
+    /// Stop reading. Windows cannot delete a file that is still being read.
+    fn end(&mut self) -> Vec<JoinHandle<()>> {
+        let mut readers = self.readers.take();
+        let held = self.read.drain().filter_map(|(_, read)| read.part).map(|(_, held)| held);
+        readers.extend(held.filter_map(|held| held.source().cloned()).map(|s| std::thread::spawn(move || s.end())));
+        readers
     }
 
     fn take(&mut self, got: Got) {
@@ -181,13 +170,12 @@ impl History {
                     })
                     .collect();
                 self.versions = versions;
-                if let Some((diff, start, entries)) = draft {
+                if let Some(part) = draft {
                     self.order.insert(0, DRAFT.into());
                     self.view
                         .versions
                         .insert(0, ["Not published yet".into(), String::new(), String::new(), String::new()]);
-                    let read = Read { diff: Some(diff), start, entries, ..Default::default() };
-                    self.read.insert(DRAFT.into(), read);
+                    self.read.insert(DRAFT.into(), Read { part: Some(part), ..Default::default() });
                 }
                 self.choose(0);
             }
@@ -195,14 +183,10 @@ impl History {
                 let read = self.read.entry(version.clone()).or_default();
                 read.loading = false;
                 match part {
-                    Ok((diff, start, entries)) => {
-                        (read.diff, read.start, read.entries) = (Some(diff), start, entries);
-                    }
+                    Ok(part) => read.part = Some(part),
                     Err(e) => read.error = Some(e),
                 }
                 self.show();
-                // The list can be elsewhere by now.
-                self.catch_up();
             }
         }
     }
@@ -212,8 +196,10 @@ impl History {
         self.view.columns.clear();
         if let Some(version) = self.order.get(row).cloned() {
             // Long lists take room and are quick to read again.
-            self.read.retain(|id, read| *id == version || read.loading || read.listed() < 10_000);
-            self.seen = 0..0;
+            self.read.retain(|id, read| {
+                let long = read.part.as_ref().is_some_and(|(diff, _)| diff.listed() >= 10_000);
+                *id == version || !long
+            });
             if self.read.get(&version).is_none_or(|r| r.error.is_some()) {
                 self.load(&version);
             }
@@ -228,7 +214,7 @@ impl History {
             return;
         };
         let Some(read) = self.read.get(version) else { return };
-        let Some(diff) = &read.diff else {
+        let Some((diff, held)) = &read.part else {
             self.view.summary = if read.error.is_some() { "The changes could not be read" } else { "Loading…" }.into();
             let retry = read.error.as_ref().map(|e| Line::new(Mark::Retry, "Try again", e.as_str()));
             self.view.lines = Lines { tail: retry, ..Default::default() };
@@ -241,31 +227,20 @@ impl History {
             None => None,
         };
         self.view.summary = history::summary(&diff.changes);
-        self.view.lines = Lines {
-            head: history::settings(&diff.changes),
-            count: diff.listed(),
-            start: read.start,
-            held: read.entries.iter().map(history::line).collect(),
-            tail,
-        };
+        self.view.lines =
+            Lines { head: history::settings(&diff.changes), count: diff.listed(), held: held.clone(), tail };
         self.view.add_columns();
     }
 
     fn told(&mut self, ui: &dyn Ui, told: Told) {
+        // The list can show changes that did not come up here yet.
+        self.update();
         match told {
             Told::Version(row) if row != self.view.selected => self.choose(row),
             Told::Version(_) => (),
             Told::CopyVersion(row) => {
                 if let Some(hash) = self.order.get(row).filter(|v| !v.is_empty()) {
                     ui.copy(hash);
-                }
-            }
-            Told::Seen(range) => {
-                self.seen = range;
-                self.catch_up();
-                // They are often there before the next frame.
-                if let Ok(got) = self.inbox.recv_timeout(PATIENCE) {
-                    self.take(got);
                 }
             }
             Told::Line(row) => {
@@ -278,10 +253,8 @@ impl History {
                     }
                     Mark::Note => (),
                     _ => {
-                        let read = &self.read[&version];
-                        let entry = row.checked_sub(self.view.lines.head.len() + read.start);
-                        let entry = entry.and_then(|i| read.entries.get(i));
-                        let mut text = entry.map_or_else(|| format!("{}\n", line.details()), history::details);
+                        let change = self.view.lines.change(row);
+                        let mut text = change.map_or_else(|| format!("{}\n", line.details()), history::details);
                         if let Some(url) = self.view.version_url(&line) {
                             text.push_str(&format!("\nVersion URL\n{url}\n"));
                         }
@@ -301,6 +274,7 @@ pub struct IndexWindow {
     title: String,
     own: bool,
     light: bool,
+    shared: bool,
     access: IndexAccess,
     /// Permanent ID (or a draft placeholder) and signer.
     facts: [String; 2],
@@ -319,21 +293,22 @@ pub struct IndexWindow {
 impl IndexWindow {
     fn sharing(&self) -> &'static [&'static str] {
         match (self.published, self.access.peered || self.access.encrypted) {
-            (false, false) => &[],
+            (_, false) => &[],
             (false, true) => &[COPY_KEYS],
-            (true, false) => &[COPY_ID],
-            _ if !self.access.readable => &[COPY_ID, COPY_STORAGE, COPY_KEYS],
-            _ if self.access.encrypted => &[COPY_ID, COPY_INVITE, COPY_STORAGE, COPY_KEYS],
-            _ => &[COPY_ID, COPY_INVITE, COPY_KEYS],
+            _ if !self.access.readable => &[COPY_STORAGE, COPY_KEYS],
+            _ if self.access.encrypted => &[COPY_INVITE, COPY_STORAGE, COPY_KEYS],
+            _ => &[COPY_INVITE, COPY_KEYS],
         }
     }
 
     fn removal(&self) -> &'static [&'static str] {
         match (self.own, self.light, self.access.readable) {
-            (true, ..) => &[DELETE],
+            (true, ..) if self.shared => &[PERMISSIONS, UPDATE, DELETE],
+            (true, ..) => &[PERMISSIONS, DELETE],
             (_, _, false) => &[UNFOLLOW],
-            (_, true, _) => &[COMPLETE, UNFOLLOW],
-            _ => &[LIGHT, UNFOLLOW],
+            (_, true, _) => &[COMPLETE, PERMISSIONS, UNFOLLOW],
+            _ if self.shared => &[LIGHT, PERMISSIONS, CHECKOUT, UNFOLLOW],
+            _ => &[LIGHT, PERMISSIONS, UNFOLLOW],
         }
     }
 
@@ -403,8 +378,12 @@ impl Pages for IndexWindow {
                 let [id, signer] = &self.facts;
                 let mut fields = vec![
                     if self.own { Field::Text("Name", name) } else { Field::Path("Name", name) },
-                    Field::Path("Index ID", id),
-                    Field::Path("Signed by", signer),
+                    if self.published {
+                        Field::Copyable("Index ID", id, self.note == ID_COPIED)
+                    } else {
+                        Field::Path("Index ID", id)
+                    },
+                    Field::Path("Founding key", signer),
                 ];
                 if self.published && self.access.readable {
                     fields.push(Field::Buttons(&[EXPORT_GRAPH, QUERY_GRAPH]));
@@ -503,7 +482,7 @@ impl Pages for IndexWindow {
         }
         let invite = |readable| keys::wait(ui, || node.invite(id, readable));
         let copied = match button {
-            COPY_ID => Ok((self.facts[0].clone().into(), "Index ID copied")),
+            Field::COPY if self.published => Ok((self.facts[0].clone().into(), ID_COPIED)),
             COPY_INVITE => invite(true).map(|text| (text, "Invite copied · treat it like a password")),
             COPY_STORAGE => invite(false).map(|text| (text, "Storage invite copied")),
             COPY_KEYS => keys::wait(ui, || node.index_keys(id)).map(|keys| {
@@ -511,6 +490,14 @@ impl Pages for IndexWindow {
                 let lines: Vec<&str> = lines.iter().flatten().map(|k| k.as_str()).collect();
                 (lines.join("\n").into(), "Keys copied · store them somewhere safe")
             }),
+            PERMISSIONS => {
+                self.then = Some(Then::Permissions);
+                return;
+            }
+            CHECKOUT | UPDATE => {
+                self.then = Some(Then::Checkout);
+                return;
+            }
             COMPLETE | LIGHT => {
                 self.then = Some(Then::Fetch(button == LIGHT));
                 return;
@@ -526,8 +513,7 @@ impl Pages for IndexWindow {
         };
         match copied {
             Ok((text, note)) => {
-                ui.copy(&text);
-                self.note = note.into();
+                self.note = if ui.try_copy(&text) { note.into() } else { String::new() };
             }
             Err(e) => ui.alert(button, &e),
         }
@@ -581,7 +567,7 @@ impl Controller {
             let items = count(i.file_count, "item", "items");
             match &i.published {
                 Some(p) => (
-                    [p.index_id.clone(), format!("{}  ·  {}", p.key_name, p.signer)],
+                    [p.index_id.clone(), p.signer.clone()],
                     format!("{items}  ·  Version {} published {}\nLocal ID {}", p.seq, date(p.published_at), i.id),
                 ),
                 None => (
@@ -615,6 +601,7 @@ impl Controller {
             id: id.to_owned(),
             title: name.clone(),
             own: own.is_some(),
+            shared: self.node.shared_publishing(id).unwrap_or(false),
             light: followed.is_some_and(|i| i.light),
             access,
             facts,
@@ -638,8 +625,17 @@ impl Controller {
         };
         let before = window.saved.clone();
         let saved = ui.settings(&mut window, OVERVIEW);
-        let readers = window.history.readers.take();
+        let readers = window.history.end();
         match window.then {
+            Some(Then::Permissions) => self.publishing_keys(ui, id, None),
+            Some(Then::Checkout) => self.job("Updating working copy", move |n, _| {
+                let updated = n.update_working_copy(&id)?;
+                Ok(Outcome::Go(
+                    Page::Index(updated.id),
+                    None,
+                    format!("Working copy at version {}", updated.published.unwrap().seq),
+                ))
+            }),
             Some(Then::Fetch(light)) => {
                 if window.published {
                     self.fetch(Target::Text(window.facts[0].clone(), light, None), None);

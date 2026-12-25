@@ -15,7 +15,6 @@ pub(super) const TAB_HEIGHT: i32 = 24;
 pub(super) struct Pane {
     pub tree: HWND,
     pub fields: HWND,
-    pub text: HWND,
     pub filter: HWND,
     pub tabs: HWND,
     pub chosen: Cell<Chosen>,
@@ -138,15 +137,11 @@ impl Pane {
         SendMessageW(fields, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_INFOTIP as usize, LVS_EX_INFOTIP as isize);
         let filter = child(parent, w!("EDIT"), FILTER, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
         SendMessageW(filter, EM_SETCUEBANNER, 1, w!("Filter files") as isize);
-        let style = WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
-        let text = child(parent, w!("EDIT"), DETAILS, style, 0);
-        SendMessageW(text, EM_SETLIMITTEXT, 0, 0);
         let tabs = child(parent, WC_TABCONTROLW, TABS, WS_CLIPSIBLINGS, 0);
         SetWindowSubclass(tabs, Some(tabs_proc), TABS, 0);
         Self {
             tree,
             fields,
-            text,
             filter,
             tabs,
             chosen: Cell::default(),
@@ -216,8 +211,8 @@ impl Pane {
     }
 
     /// The tree comes first.
-    pub fn windows(&self) -> [HWND; 5] {
-        [self.tree, self.fields, self.text, self.filter, self.tabs]
+    pub fn windows(&self) -> [HWND; 4] {
+        [self.tree, self.fields, self.filter, self.tabs]
     }
 
     /// Keep a few rows of the list in view.
@@ -254,7 +249,8 @@ impl Pane {
         let detail = self.detail.borrow();
         let detail = detail.as_ref().filter(|_| shown).map(|d| d.borrow());
         let tab = detail.as_ref().map(|d| d.tab(self.chosen.get()));
-        let fields = tab == Some(Tab::Metadata) && detail.as_ref().is_some_and(|d| !d.metadata.is_empty());
+        let fields = matches!(tab, Some(Tab::Related | Tab::Details))
+            || (tab == Some(Tab::Metadata) && detail.as_ref().is_some_and(|d| !d.metadata.is_empty()));
         let tree = tab == Some(Tab::Files) && detail.as_ref().is_some_and(|d| d.loading() || d.tree().is_some());
         let mut body = RECT { top: area.top + s.px(GAP + HEADER), ..area };
         InflateRect(&mut body, -1, -1);
@@ -277,9 +273,6 @@ impl Pane {
         );
         layout.place(self.tree, tree.then_some(body));
         layout.place(self.fields, fields.then_some(body));
-        let inner = RECT { top: body.top + s.px(6), left: body.left + s.px(4), ..body };
-        let text = matches!(tab, Some(Tab::Details | Tab::Related));
-        layout.place(self.text, (text && inner.bottom - inner.top >= s.px(20)).then_some(inner));
     }
 
     pub unsafe fn column_widths(&self, s: Scale, area: i32) {
@@ -308,7 +301,7 @@ impl Win {
         if let Some(detail) = &*self.pane.detail.borrow() {
             self.pane.chosen.set(self.pane.chosen.get().choose(&detail.borrow(), tab));
         }
-        self.update_detail_text();
+        self.update_fields();
         self.layout(false);
         self.flush();
     }
@@ -344,7 +337,7 @@ impl Win {
                     pane.loading_frame.set(0);
                     pane.previous.replace(last.map(|d| (d, rows)));
                 }
-                self.update_detail_text();
+                self.update_fields();
                 if moved {
                     self.layout(false);
                 }
@@ -369,48 +362,27 @@ impl Win {
         self.refresh_detail();
     }
 
-    /// The text has a scroll bar only while it is longer than its area.
-    pub(super) unsafe fn fit_text(&self) {
-        let area = self.pane.text;
-        let mut r = RECT::default();
-        GetClientRect(area, &mut r);
-        let dc = GetDC(area);
-        let old = SelectObject(dc, self.fonts.borrow().normal);
-        let mut metrics: TEXTMETRICW = std::mem::zeroed();
-        GetTextMetricsW(dc, &mut metrics);
-        SelectObject(dc, old);
-        ReleaseDC(area, dc);
-        let lines = SendMessageW(area, EM_GETLINECOUNT, 0, 0) as i32;
-        let shown = GetWindowLongPtrW(area, GWL_STYLE) as u32 & WS_VSCROLL != 0;
-        let long = lines * metrics.tmHeight > r.bottom;
-        if long != shown {
-            ShowScrollBar(area, SB_VERT, i32::from(long));
-        }
-    }
-
-    unsafe fn update_detail_text(&self) {
+    unsafe fn update_fields(&self) {
         let pane = &self.pane;
-        let value = pane.detail.borrow().as_ref().map_or(String::new(), |d| {
+        let rows = pane.detail.borrow().as_ref().map_or(vec![], |d| {
             let d = d.borrow();
-            d.text(d.tab(pane.chosen.get())).replace('\n', "\r\n")
+            d.fields(d.tab(pane.chosen.get()))
         });
-        if text(pane.text) != value {
-            SetWindowTextW(pane.text, wide(&value).as_ptr());
-            self.fit_text();
-        }
-        // Rows that stay keep the selection and the scroll position.
-        let rows = pane.detail.borrow().as_ref().map_or(vec![], |d| d.borrow().metadata.clone());
         if *pane.listed.borrow() != rows {
             let count = rows.len();
+            let same_keys = pane.tab() == Some(Tab::Details)
+                && pane.listed.borrow().iter().map(|r| &r.name).eq(rows.iter().map(|r| &r.name));
             pane.listed.replace(rows);
-            select_in(pane.fields, None);
-            SendMessageW(pane.fields, LVM_SETITEMCOUNT, count, 0);
+            if !same_keys {
+                select_in(pane.fields, None);
+                SendMessageW(pane.fields, LVM_SETITEMCOUNT, count, 0);
+            }
             InvalidateRect(pane.fields, null(), 0);
         }
     }
 
     fn field(&self, row: usize) -> Option<(Shown, bool)> {
-        let own = self.pane.detail.borrow().as_ref()?.borrow().own;
+        let own = self.pane.detail.borrow().as_ref()?.borrow().editable(self.pane.chosen.get());
         Some((self.pane.listed.borrow().get(row)?.clone(), own))
     }
 
@@ -418,6 +390,8 @@ impl Win {
         match act {
             Act::Open => self.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
             Act::Copy => self.copy(&shown.value),
+            Act::Relationship(id) => self.bus.send(Event::CopyMetadata(id, shown.key.clone())),
+            Act::FullMetadata(id) => self.bus.send(Event::CopyMetadata(id, None)),
             Act::CopyUrl => self.copy(&shown.urls.join("\r\n")),
             Act::Search => {
                 SetWindowTextW(self.search, wide(shown.query.as_deref().unwrap_or_default()).as_ptr());
@@ -450,7 +424,8 @@ impl Win {
         let place = menu_target(self.pane.fields, location, self.scale.get().px(16));
         let Some((row, point)) = place else { return };
         let Some((shown, own)) = self.field(row) else { return };
-        let acts = shown.acts(own);
+        let Some(id) = self.pane.detail.borrow().as_ref().map(|d| d.borrow().id) else { return };
+        let acts = shown.acts(own, id);
         let menu = CreatePopupMenu();
         for (i, act) in acts.iter().enumerate() {
             AppendMenuW(menu, MF_STRING, i + 1, wide(act.label()).as_ptr());
@@ -541,7 +516,7 @@ impl Win {
 
     pub(super) unsafe fn refresh_detail(&self) {
         let pane = &self.pane;
-        self.update_detail_text();
+        self.update_fields();
         let tabs = pane.detail.borrow().as_ref().map(|d| d.borrow().tabs().map(|(tab, _)| tab).collect::<Vec<_>>());
         if tabs.is_some_and(|tabs| tabs != *pane.shown.borrow() || pane.tab() != pane.selected_tab()) {
             self.layout(false);
@@ -554,7 +529,7 @@ impl Win {
 
     pub(super) unsafe fn refresh_download(&self) {
         match self.pane.tab() {
-            Some(Tab::Details) => self.update_detail_text(),
+            Some(Tab::Details) => self.update_fields(),
             Some(Tab::Files) => {
                 InvalidateRect(self.pane.tree, null(), 0);
             }
@@ -871,7 +846,7 @@ fn changing_rows_keeps_the_tree_visible_and_animates_only_pending_reads() {
     let detail = |id, files| {
         let hit =
             Hit { index_id: "library".into(), index_name: "Music".into(), version: None, file: FileEntry::default() };
-        Shared::new(Detail::new(id, Some(hit), String::new(), files).into())
+        Shared::new(Detail::new(id, Some(hit), vec![], files).into())
     };
     let loaded =
         |name: &str| Files::Tree(Box::new(Tree::new(name.into(), vec![FolderFile::new("song", 12)], vec![None])));

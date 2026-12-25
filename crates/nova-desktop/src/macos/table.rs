@@ -736,11 +736,6 @@ impl Table {
         self.in_view().start
     }
 
-    /// Tell which rows are in view, as after scrolling.
-    pub fn report(&self, seen: Range<usize>) {
-        (self.view.ivars().hooks.borrow().seen)(seen);
-    }
-
     fn offset(&self) -> f64 {
         self.frame.contentView().bounds().origin.y + self.view.inset()
     }
@@ -774,11 +769,24 @@ impl Table {
         self.refresh();
     }
 
-    /// Show the contents of the rows in view again.
+    /// The rows that have contents. The system prepares some that are out of view, so that scrolling is smooth.
+    fn prepared(&self) -> Range<usize> {
+        let (seen, more) = (self.in_view(), self.view.rowsInRect(self.view.preparedContentRect()));
+        let end = seen.end.max(more.location.saturating_add(more.length));
+        let start = if more.length > 0 { seen.start.min(more.location) } else { seen.start };
+        start..end.min(self.len())
+    }
+
+    /// Show the contents of the rows again.
     pub fn refresh(&self) {
+        self.refresh_where(|_| true);
+    }
+
+    /// Show the contents of some rows again.
+    pub fn refresh_where(&self, differs: impl Fn(usize) -> bool) {
         let (view, hooks) = (&self.view, self.view.ivars().hooks.borrow());
         let columns = view.tableColumns();
-        for row in self.in_view().filter(|row| *row < self.len()) {
+        for row in self.prepared().filter(|row| differs(*row)) {
             let Some(shown) = view.rowViewAtRow_makeIfNecessary(row as NSInteger, false) else { continue };
             if let Ok(shown) = shown.downcast::<RowView>() {
                 shown.set((hooks.tone)(row), (hooks.can_pick)(row));

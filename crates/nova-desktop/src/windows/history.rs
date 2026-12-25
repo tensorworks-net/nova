@@ -1,6 +1,7 @@
 //! The versions of an index above the changes of the selected one.
 use super::*;
 use crate::history::{Mark, Told, View, LINE_COLUMNS, VERSION_COLUMNS};
+use crate::paging::UNREAD;
 
 const VERSIONS: usize = 511;
 pub(super) const LINES: usize = 512;
@@ -12,6 +13,8 @@ pub(super) const ACTIVATE: u32 = WM_APP + 5;
 pub(super) const HEIGHT: i32 = 448;
 const VERSIONS_HEIGHT: i32 = 150;
 const SIGN: i32 = 20;
+/// Paints changes that were not there in time.
+const LATE: usize = 1;
 
 struct State {
     versions: HWND,
@@ -65,19 +68,15 @@ impl State {
         }
     }
 
-    /// Ask for the changes in view, and those close to them, unless they are held.
+    /// Have the changes in view. Those that take longer are painted later, also while the scrollbar is held, which
+    /// keeps the window from hearing of them.
     unsafe fn seen(&self, list: HWND) {
         let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         let seen = top..top + SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize + 1;
-        let waits = {
-            // Something that was pressed goes first.
-            let told = self.told.take();
-            let waits = told.as_ref().is_some_and(|told| !matches!(told, Told::Seen(_)));
-            self.told.set(told);
-            waits
-        };
-        if !waits && self.view.borrow().lines.lacks(&seen) {
-            self.tell(GetParent(list), Told::Seen(seen));
+        let mut view = self.view.borrow_mut();
+        view.lines.reach(&seen);
+        if view.lines.lacks(&seen) {
+            SetTimer(list, LATE, 30, None);
         }
     }
 
@@ -86,7 +85,9 @@ impl State {
         if list == self.versions {
             return Some((Tone::Plain, view.versions.get(row)?.get(column)?.clone()));
         }
-        let line = view.lines.get(row)?;
+        let Some(line) = view.lines.get(row) else {
+            return (row < view.lines.len() && column == 0).then(|| (Tone::Plain, UNREAD.into()));
+        };
         // Long lists of tags stay one line of text.
         let text = view.cell(line, column).chars().take(400).collect();
         Some((line.mark.tone(), text))
@@ -164,6 +165,11 @@ impl State {
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
     if msg == WM_CONTEXTMENU && w as HWND == hwnd && GetDlgCtrlID(hwnd) as usize == LINES {
         url_menu(hwnd, l, |row| state(GetParent(hwnd))?.view.borrow().urls(row));
+        return 0;
+    }
+    if msg == WM_TIMER && w == LATE {
+        KillTimer(hwnd, LATE);
+        InvalidateRect(hwnd, null(), 0);
         return 0;
     }
     if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {

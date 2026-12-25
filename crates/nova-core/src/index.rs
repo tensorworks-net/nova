@@ -406,6 +406,88 @@ pub(crate) fn folders(path: &Path, size: u64) -> Result<Vec<FileEntry>, String> 
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
+/// The entry with this torrent, by the hash of its information in hexadecimal.
+pub(crate) fn with_torrent(path: &Path, infohash: &str) -> Result<Option<FileEntry>, String> {
+    let conn = open_ro(path)?;
+    let mut stmt = conn
+        .prepare(&format!("{} WHERE instr(source, ?) ORDER BY id", crate::search::COLUMNS))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([infohash], file_row).map_err(|e| e.to_string())?;
+    for row in rows {
+        let row = row.map_err(|e| e.to_string())?;
+        let source = row.source.as_ref().and_then(|source| Source::from_json(source).ok());
+        if source.as_ref().and_then(Source::torrent).is_some_and(|t| hex::encode(&t.infohash) == infohash) {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+/// Call this for each entry that has a source.
+fn with_sources(
+    conn: &Connection,
+    mut each: impl FnMut(FileEntry, Source) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("{} WHERE source IS NOT NULL ORDER BY id", crate::search::COLUMNS))
+        .map_err(crate::protocol::err)?;
+    for row in stmt.query_map([], file_row).map_err(crate::protocol::err)? {
+        let row = row.map_err(crate::protocol::err)?;
+        if let Some(Ok(source)) = row.source.as_ref().map(Source::from_json) {
+            each(row, source)?;
+        }
+    }
+    Ok(())
+}
+
+/// Move trackers with a personal key out of an index, as all its readers would get them.
+pub(crate) fn separate_trackers(path: &Path, files: &crate::files::FileStore) -> Result<(), String> {
+    let mut conn = open_rw(path)?;
+    let tx = conn.transaction().map_err(crate::protocol::err)?;
+    let mut changed = vec![];
+    with_sources(&tx, |row, mut source| {
+        let Some(t) = source.torrent_mut().filter(|t| !t.trackers.is_empty()) else { return Ok(()) };
+        let mut local = files.clone();
+        let private = crate::torrent::fetch_layout(&mut local, files, t).is_ok_and(|(layout, _)| layout.private);
+        let all = t.trackers.clone();
+        let public = crate::torrent::ledger::separate(files.base(), &t.infohash, all, private)?;
+        if public != t.trackers {
+            t.trackers = public;
+            changed.push((row.id, source.to_json().to_string()));
+        }
+        Ok(())
+    })?;
+    for (id, source) in changed {
+        tx.execute("UPDATE files SET source=? WHERE id=?", params![source, id as i64]).map_err(crate::protocol::err)?;
+    }
+    tx.commit().map_err(crate::protocol::err)
+}
+
+/// Which of these files an index lists, by themselves or in a folder.
+pub(crate) fn lists(
+    path: &Path,
+    files: &crate::files::FileStore,
+    roots: &std::collections::HashSet<Hash>,
+) -> Result<std::collections::HashSet<Hash>, String> {
+    let conn = open_ro(path)?;
+    let mut found = std::collections::HashSet::new();
+    let mut stmt = conn.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE root=?)").map_err(crate::protocol::err)?;
+    for root in roots {
+        if stmt.query_row([root], |r| r.get(0)).map_err(crate::protocol::err)? {
+            found.insert(*root);
+        }
+    }
+    let mut stmt =
+        conn.prepare(&format!("{} WHERE files IS NOT NULL", crate::search::COLUMNS)).map_err(crate::protocol::err)?;
+    for row in stmt.query_map([], file_row).map_err(crate::protocol::err)? {
+        let row = row.map_err(crate::protocol::err)?;
+        let members = crate::folder::open(files, &mut files.clone(), &crate::access::Reader::Plain, &row)?;
+        let members = members.iter().filter_map(|f| Hash::try_from(f.root.as_ref()?.as_slice()).ok());
+        found.extend(members.filter(|root| roots.contains(root)));
+    }
+    Ok(found)
+}
+
 /// Whether an entry with the same contents is in this index.
 pub(crate) fn contains(path: &Path, new: &FileEntry) -> Result<bool, String> {
     let content = |f: &FileEntry| (f.root.clone(), f.files.as_ref().map(|l| l.root.clone()));

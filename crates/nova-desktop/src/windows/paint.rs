@@ -204,7 +204,8 @@ impl Samples {
         } else {
             Files::None
         };
-        let mut detail = Detail::new(row as u64, Some(hit), shown.details.clone(), files);
+        let fields = Detail::entry_fields(&hit, shown.unpublished.as_deref(), screen.catalog.index_id(&hit.index_id));
+        let mut detail = Detail::new(row as u64, Some(hit), fields, files);
         detail.follow(shown);
         detail.transfers = screen.location.page == Page::Transfers;
         Shared::new(detail.into())
@@ -427,6 +428,7 @@ fn steady_progress_does_not_hold_back_painting() {
     unsafe {
         let b = Bench::new();
         let (tx, rx) = mpsc::channel();
+        let inbox = Inbox::new(rx);
         with_ui(|ui| {
             ui.draw(&many);
             assert_ne!(SetWindowSubclass(ui.table, Some(count), 99, 0), 0);
@@ -439,7 +441,7 @@ fn steady_progress_does_not_hold_back_painting() {
                 PostMessageW(b.hwnd, WAKE, 0, 0);
                 GetMessageW(&mut msg, null_mut(), 0, 0);
                 DispatchMessageW(&msg);
-                assert!(ui.run_events(&rx, &painted, |_| {
+                assert!(ui.run_events(&inbox, &painted, |_| {
                     InvalidateRect(ui.table, null(), 0);
                 }));
             }
@@ -694,7 +696,7 @@ fn the_metadata_tab_copies_searches_and_edits() {
             ui.detail(Some(&detail));
             ui.show_tab(Tab::Metadata);
             assert_eq!(ui.pane.tab(), Some(Tab::Metadata));
-            assert!(IsWindowVisible(ui.pane.fields) != 0 && IsWindowVisible(ui.pane.text) == 0);
+            assert!(IsWindowVisible(ui.pane.fields) != 0);
             assert_eq!(SendMessageW(ui.pane.fields, LVM_GETITEMCOUNT, 0, 0), 3);
             let header = SendMessageW(ui.pane.fields, LVM_GETHEADER, 0, 0) as HWND;
             assert_eq!(SendMessageW(header, HDM_GETITEMCOUNT, 0, 0), 2);
@@ -721,6 +723,15 @@ fn the_metadata_tab_copies_searches_and_edits() {
             ui.notify(&tip as *const _ as isize);
             let end = value.iter().position(|c| *c == 0).unwrap();
             assert_eq!(String::from_utf16_lossy(&value[..end]), iri);
+            for tab in [Tab::Related, Tab::Details] {
+                ui.show_tab(tab);
+                assert_ne!(IsWindowVisible(ui.pane.fields), 0);
+                assert_eq!(
+                    SendMessageW(ui.pane.fields, LVM_GETITEMCOUNT, 0, 0) as usize,
+                    detail.borrow().fields(tab).len()
+                );
+                assert!(!detail.borrow().editable(crate::detail::Chosen::default().choose(&detail.borrow(), tab)));
+            }
             detail.borrow_mut().metadata.clear();
             ui.detail(Some(&detail));
             ui.show_tab(Tab::Metadata);
@@ -746,36 +757,33 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
             ui.draw(create);
             ui.focus_form();
             assert_eq!(GetFocus(), field(ui, 0));
+            let font = |h| SendMessageW(h, WM_GETFONT, 0, 0) as HFONT;
+            let fonts = ui.fonts.borrow();
+            assert_eq!(font(field(ui, 0)), fonts.input);
+            assert_eq!(font(ui.form.borrow().as_ref().unwrap().keys.as_ref().unwrap().add[0]), fonts.normal);
+            assert_eq!(font(ui.search), fonts.compact);
+            assert_eq!(font(ui.pane.filter), fonts.compact);
+            let mut rect = RECT::default();
+            GetWindowRect(field(ui, 0), &mut rect);
+            assert_eq!(rect.bottom - rect.top, ui.scale.get().px(31));
             assert_eq!(IsWindowVisible(ui.refresh), 0);
         });
         b.check("create page");
         with_ui(|ui| {
-            let enabled = || (2..6).map(|i| IsWindowEnabled(field(ui, i)) != 0).collect::<Vec<_>>();
-            let click = |at| SendMessageW(field(ui, at), BM_CLICK, 0, 0);
-            assert_eq!(enabled(), [false; 4]);
-            click(1);
-            assert_eq!(enabled(), [true, false, true, false], "a key needs its check box");
-            click(4);
-            assert_eq!(enabled(), [true, false, true, true]);
-            click(4);
-            click(2);
-            assert_eq!(enabled(), [true, true, true, false]);
-            click(1);
-            assert_eq!(enabled(), [false; 4]);
-            click(1);
-            assert_eq!(enabled(), [true, true, true, false]);
             SetWindowTextW(field(ui, 0), w!("Deals"));
-            let count = |at| SendMessageW(field(ui, at), CB_GETCOUNT, 0, 0);
-            assert_eq!((count(3), count(5), SendMessageW(field(ui, 3), CB_GETCURSEL, 0, 0)), (2, 1, 0));
-            SendMessageW(field(ui, 3), CB_SETCURSEL, 1, 0);
+            let keys = ui.form.borrow().as_ref().unwrap().keys.clone().unwrap();
+            assert_eq!(SendMessageW(keys.add[1], CB_GETCOUNT, 0, 0), 3);
+            keys.pick(1, 2);
+            assert_eq!(IsWindowEnabled(keys.add[1]), 0);
+            assert_ne!(IsWindowVisible(keys.warnings[0]), 0);
             ui.draw(create);
         });
-        b.check("create page with advanced settings");
+        b.check("create page with a peering key");
         with_ui(|ui| {
             ui.remake_form(&create.catalog);
             rx.try_iter().for_each(drop);
             let enter =
-                MSG { hwnd: field(ui, 3), message: WM_KEYDOWN, wParam: VK_RETURN as usize, ..Default::default() };
+                MSG { hwnd: field(ui, 0), message: WM_KEYDOWN, wParam: VK_RETURN as usize, ..Default::default() };
             assert!(ui.shortcut(&enter));
             let press = GetDlgItem(ui.form.borrow().as_ref().unwrap().panel, IDOK);
             SendMessageW(press, BM_CLICK, 0, 0);
@@ -783,13 +791,16 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
             assert_eq!(sent.len(), 2);
             for event in sent {
                 let Event::Submit(Page::Create, values) = event else { panic!("not the form") };
-                assert_eq!(*values, ["Deals", "true", "true", &create.catalog.secrets[0].id, "false", ""]);
+                assert_eq!(values[0], "Deals");
+                let draft = crate::controller::create::Draft::restore(&values);
+                let [crate::controller::create::Key::Peering { id, .. }] = draft.rows.as_slice() else { panic!() };
+                assert_eq!(id, &create.catalog.secrets[0].id);
             }
             // Back from another program.
-            SetFocus(field(ui, 3));
+            SetFocus(field(ui, 0));
             SendMessageW(ui.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
             SetFocus(ui.hwnd);
-            assert_eq!(GetFocus(), field(ui, 3));
+            assert_eq!(GetFocus(), field(ui, 0));
             ui.draw(follow);
             assert_eq!((GetFocus(), text(field(ui, 0))), (ui.nav, String::new()));
         });

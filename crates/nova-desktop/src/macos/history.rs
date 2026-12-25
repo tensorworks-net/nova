@@ -3,11 +3,11 @@ use super::form::url_menu;
 use super::kit::*;
 use super::table::{Cell, Hooks, Key, Lead, Look, Table, LIST};
 use crate::history::{Mark, Told, View, LINE_COLUMNS, VERSION_COLUMNS};
+use crate::paging::UNREAD;
 use crate::view::Tone;
 use objc2::rc::Retained;
 use objc2_app_kit::*;
 use std::cell::{Cell as Shared, RefCell};
-use std::ops::Range;
 use std::rc::Rc;
 
 const VERSIONS_HEIGHT: f64 = 150.;
@@ -22,8 +22,6 @@ pub struct Pane {
     told: Rc<RefCell<Option<Told>>>,
     /// Set while the lists change by themselves.
     quiet: Rc<Shared<bool>>,
-    /// Lines that `set` asked for already.
-    asked: RefCell<Option<Range<usize>>>,
 }
 
 /// Whether there is more to say about a change.
@@ -38,12 +36,7 @@ impl Pane {
         let tell = {
             let (told, quiet) = (told.clone(), quiet.clone());
             Rc::new(move |what: Option<Told>| {
-                // Something that was pressed goes first.
-                let waits = matches!(
-                    (&*told.borrow(), &what),
-                    (Some(Told::Version(_) | Told::CopyVersion(_) | Told::Line(_)), Some(Told::Seen(_)))
-                );
-                if let Some(what) = what.filter(|_| !quiet.get() && !waits) {
+                if let Some(what) = what.filter(|_| !quiet.get()) {
                     *told.borrow_mut() = Some(what);
                     pressed();
                 }
@@ -76,9 +69,10 @@ impl Pane {
         let hooks = Hooks {
             cell: Box::new(move |row, col| {
                 let view = rows.borrow();
-                let Some(line) = view.lines.get(row) else { return Cell::default() };
-                let short = |text: &str| text.chars().take(400).collect::<String>();
-                let mut cell = Cell::text(short(view.cell(line, col)));
+                let Some(line) = view.lines.get(row) else {
+                    return if col == 0 { Cell::text(UNREAD) } else { Cell::default() };
+                };
+                let mut cell = Cell::text(view.cell(line, col).chars().take(400).collect::<String>());
                 if col == 0 {
                     cell.leads.push(Lead::Sign(line.mark.sign(), CELL));
                 }
@@ -98,7 +92,8 @@ impl Pane {
 
         let (rows, button) = (shown.clone(), details.clone());
         let (current, urls, seen) = (shown.clone(), shown.clone(), shown.clone());
-        let [pick, open, look] = [(); 3].map(|_| tell.clone());
+        let [pick, open] = [(); 2].map(|_| tell.clone());
+        let list = Rc::downgrade(&lines);
         lines.hook(move |hooks| {
             hooks.pick = Box::new(move |row| {
                 let mark = row.and_then(|i| Some(rows.borrow().lines.get(i)?.mark));
@@ -115,14 +110,13 @@ impl Pane {
                 line.map(|line| super::kit::copy(&line.name)).is_some()
             });
             hooks.seen = Box::new(move |range| {
-                let lacks = seen.borrow().lines.lacks(&range);
-                if lacks {
-                    look(Some(Told::Seen(range)));
+                let changed = seen.borrow_mut().lines.reach(&range);
+                if let Some(list) = list.upgrade().filter(|_| changed) {
+                    list.refresh();
                 }
             });
         });
-        let pane =
-            Self { versions, lines, summary, copy, details, view: shown, told, quiet, asked: RefCell::default() };
+        let pane = Self { versions, lines, summary, copy, details, view: shown, told, quiet };
         pane.set(view);
         focus(&pane.versions.view);
         pane
@@ -163,12 +157,5 @@ impl Pane {
         self.quiet.set(false);
         // Another line may be in the selected place.
         self.details.setEnabled(has_details(picked.and_then(|i| Some(view.lines.get(i)?.mark))));
-        // Lines that came into view while this was quiet.
-        let seen = self.lines.in_view();
-        let asked = self.asked.replace(Some(seen.clone())).filter(|_| same);
-        // They can take a while, and are asked for once.
-        if view.lines.lacks(&seen) && asked.as_ref() != Some(&seen) {
-            self.lines.report(seen);
-        }
     }
 }

@@ -168,8 +168,9 @@ define_class!(
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
             for url in urls {
-                let link = url.absoluteString().map(|url| url.to_string()).unwrap_or_default();
-                if link.starts_with("nova:") && link.len() <= crate::system::LONGEST {
+                let text = if url.isFileURL() { url.path() } else { url.absoluteString() };
+                let link = text.and_then(|text| crate::system::opened(&text.to_string()));
+                if let Some(link) = link.filter(|link| !crate::system::is_declined(link)) {
                     post(Note::Show);
                     post(Note::Event(Event::Open(link)));
                 }
@@ -428,6 +429,7 @@ pub fn stay_awake() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
 pub struct Dialog {
     pub window: Retained<NSWindow>,
     pub content: Retained<NSStackView>,
+    buttons: Retained<NSStackView>,
     _closer: Retained<Closer>,
     placed: Cell<bool>,
 }
@@ -437,6 +439,7 @@ pub const OK: isize = 1;
 pub const PRESSED: isize = 2;
 pub const MOVED: isize = 3;
 pub const NEWS: isize = 4;
+pub const ASIDE: isize = 5;
 
 impl Dialog {
     /// A window with a column of controls above its buttons. Enter presses `ok`, and Escape the other one.
@@ -478,7 +481,12 @@ impl Dialog {
         add_wide(&all, &buttons);
         window.setContentView(Some(&back));
         let closer = Closer::new(&window, || finish(CANCEL));
-        Self { window, content, _closer: closer, placed: Cell::new(false) }
+        Self { window, content, buttons, _closer: closer, placed: Cell::new(false) }
+    }
+
+    /// Add a button on the left, apart from the others.
+    pub fn add_aside(&self, title: &str) {
+        self.buttons.insertArrangedSubview_atIndex(&Push::new(title, false, || finish(ASIDE)), 0);
     }
 
     /// Wait for an answer. The window stays open until this is dropped.

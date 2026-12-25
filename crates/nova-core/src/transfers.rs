@@ -1,18 +1,26 @@
 use crate::{
     access::Reader,
     entry::Source,
-    extensions, index,
+    extensions,
+    files::Hash,
+    index,
     lanes::{Event, Lanes},
-    parse_hash, torrent, BlockMap, DownloadLocation, FetchOutcome, FileEntry, Hit, Nova, BITTORRENT, SEED,
+    parse_hash,
+    queue::{Patience, Queued},
+    torrent, BlockMap, DownloadLocation, FetchOutcome, FileEntry, Hit, Nova, BITTORRENT, SEED,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 pub use tokio_util::sync::CancellationToken as DownloadCancel;
 
 pub const DOWNLOAD_CANCELLED: &str = "Download cancelled";
+const DAMAGED: &str = "The stored file failed verification.";
+/// The source of a download that goes on after a restart, while nobody has its next file.
+pub const WAITING: &str = "Waiting for peers";
 
 pub(crate) fn check_cancel(cancel: &DownloadCancel) -> Result<(), String> {
     if cancel.is_cancelled() {
@@ -94,6 +102,24 @@ pub struct FolderProgress {
     pub file: String,
     pub done: u64,
     pub total: u64,
+    /// Files that arrive at the same time as this one: their path, how much is there, and their size.
+    pub beside: Vec<(String, u64, u64)>,
+}
+
+/// What a download does next.
+pub struct Turn {
+    /// One of the pending files.
+    pub file: usize,
+    /// A child of the download's token. Cancelling it yields the file back to the scheduler.
+    pub cancel: DownloadCancel,
+    /// The files that may be downloaded at the same time, or none for all that are pending.
+    pub beside: Option<Arc<HashSet<usize>>>,
+}
+
+impl Turn {
+    pub fn new(file: usize, cancel: DownloadCancel) -> Self {
+        Self { file, cancel, beside: None }
+    }
 }
 
 #[derive(Clone)]
@@ -211,14 +237,14 @@ impl Nova {
         }
     }
 
-    fn history_db(&self) -> Result<Connection, String> {
-        let mut db = Connection::open(self.profile.join("transfers.sqlite")).map_err(|e| e.to_string())?;
+    pub(crate) fn history_db(&self) -> Result<Connection, String> {
+        let mut db = crate::database::open(&self.profile.join("transfers.sqlite"))?;
         // A foreground read can race the desktop's page preloader on first open.
         // Take the write lock before reading the schema for any DDL.
         let initialized = db
             .query_row(
-                "SELECT count(*) = 5 FROM sqlite_master WHERE name IN
-                 ('history','download_blocks','saved_files','forget_blocks','folders')",
+                "SELECT count(*) = 6 FROM sqlite_master WHERE name IN
+                 ('history','download_blocks','saved_files','forget_blocks','folders','queue')",
                 [],
                 |r| r.get::<_, bool>(0),
             )
@@ -240,6 +266,9 @@ impl Nova {
                 END;
                 CREATE TABLE IF NOT EXISTS folders (
                     id INTEGER PRIMARY KEY, name TEXT, path TEXT, size INTEGER, kept INTEGER, last INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS queue (
+                    id INTEGER NOT NULL UNIQUE, entry TEXT NOT NULL, paths TEXT NOT NULL, folder TEXT, state TEXT NOT NULL
                 );
                 COMMIT;",
             )
@@ -507,13 +536,13 @@ impl Nova {
         Ok(())
     }
 
-    /// Forget finished transfers, except the files of these folders, which are still downloading.
+    /// Forget finished transfers, except the files of these folders and those in the queue, which are still downloading.
     pub fn clear_history(&self, running: &[i64]) -> Result<(), String> {
-        let ids = running.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let ids = running.iter().map(i64::to_string).chain(["-1".into()]).collect::<Vec<_>>().join("),(");
         self.history_db()?
             .execute_batch(&format!(
-                "DELETE FROM history WHERE folder IS NULL OR folder NOT IN ({ids});
-                DELETE FROM folders WHERE id NOT IN ({ids});"
+                "DELETE FROM history WHERE folder IS NULL OR folder NOT IN (SELECT id FROM queue UNION VALUES ({ids}));
+                DELETE FROM folders WHERE id NOT IN (SELECT id FROM queue UNION VALUES ({ids}));"
             ))
             .map_err(|e| e.to_string())
     }
@@ -583,15 +612,13 @@ impl Nova {
             only,
             destination,
             cancel,
-            |_, pending| Ok((*pending.first().unwrap(), cancel.clone())),
+            |_, pending| Ok(Turn::new(*pending.first().unwrap(), cancel.clone())),
             progress,
             saved,
         )
     }
 
-    /// Choose the next pending file and an interrupt token before each attempt.
-    /// Return a child of `cancel` to interrupt one attempt and yield the file
-    /// back to the scheduler. Cancelling the parent ends the entire download.
+    /// Choose the next pending file before each attempt. Cancelling the parent token ends the entire download.
     #[allow(clippy::too_many_arguments)]
     pub fn download_scheduled(
         &self,
@@ -599,10 +626,23 @@ impl Nova {
         only: &[String],
         destination: Option<&Path>,
         cancel: &DownloadCancel,
-        mut choose: impl FnMut(&[FileEntry], &BTreeSet<usize>) -> Result<(usize, DownloadCancel), String>,
+        choose: impl FnMut(&[FileEntry], &BTreeSet<usize>) -> Result<Turn, String>,
+        progress: impl FnMut(Progress) + Send,
+        saved: impl FnMut(&FileEntry, &Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        self.download_queued(&Queued::new(hit, only, destination), cancel, choose, progress, saved)
+    }
+
+    /// Start or go on with a download as [`Nova::download_scheduled`] does.
+    pub fn download_queued(
+        &self,
+        item: &Queued,
+        cancel: &DownloadCancel,
+        mut choose: impl FnMut(&[FileEntry], &BTreeSet<usize>) -> Result<Turn, String>,
         mut progress: impl FnMut(Progress) + Send,
         mut saved: impl FnMut(&FileEntry, &Path),
     ) -> Result<Vec<PathBuf>, String> {
+        let Queued { hit, only, folder: destination, .. } = item;
         check_cancel(cancel)?;
         let node = self.of(&hit.index_id);
         let dir = match destination {
@@ -611,6 +651,7 @@ impl Nova {
         };
         let mut root = PathBuf::new();
         let mut kept = vec![];
+        let mut patience = item.resumed.then(Patience::default);
         let rows = if hit.file.is_folder() {
             let mut files = self.folder_files(hit)?;
             if !only.is_empty() {
@@ -620,8 +661,15 @@ impl Nova {
             let rows: Vec<_> = files.iter().map(|f| hit.file.member(f)).collect();
             let hits: Vec<_> = rows.iter().map(|file| Hit { file: file.clone(), ..hit.clone() }).collect();
             kept = self.download_paths(&hits)?;
+            if item.resumed {
+                self.forget_failures(item.id)?;
+            }
             rows
         } else if only.is_empty() {
+            if item.resumed {
+                // It was saved just before Nova ended.
+                kept = self.download_paths(std::slice::from_ref(hit))?;
+            }
             vec![hit.file.clone()]
         } else {
             return Err(format!("{} is not a folder", hit.file.name));
@@ -638,7 +686,7 @@ impl Nova {
             sizes.fold(0u64, u64::saturating_add)
         };
         let group = hit.file.is_folder().then(|| FolderTransfer {
-            id: rand::random::<i64>() & i64::MAX,
+            id: item.id,
             name: hit.file.name.clone(),
             path: dir.join(&root),
             size: sum(true),
@@ -650,12 +698,21 @@ impl Nova {
         let mut failures = Vec::new();
         let mut batch = None;
         let mut pending: BTreeSet<_> = (0..rows.len()).collect();
-        let mut partial = std::collections::HashMap::new();
+        let mut ids = HashMap::new();
+        let shoal = Shoal::default();
         let mut small = SmallFiles::new(&node, hit);
+        // Each file is noted down on its own, which is slow without these.
+        let _open = (rows.len() > 1).then(|| {
+            let torrent = hit.file.source.is_some();
+            let bridge = torrent.then(|| [torrent::ledger::open(&self.profile), crate::pins::open(&node.dir)]);
+            (self.history_db(), bridge)
+        });
         while !pending.is_empty() {
             check_cancel(cancel)?;
-            let (i, attempt) = choose(&rows, &pending)?;
+            let Turn { file: i, cancel: attempt, beside } = choose(&rows, &pending)?;
             check_cancel(cancel)?;
+            // Files that arrived in the meantime go first, as that takes no time.
+            let i = shoal.next(&pending).unwrap_or(i);
             if !pending.remove(&i) {
                 return Err("The selected file is not pending.".into());
             }
@@ -670,11 +727,15 @@ impl Nova {
                 .as_ref()
                 .map(|g| FolderTransfer { file: file.path.clone().unwrap_or_else(|| file.name.clone()), ..g.clone() });
             let mut via = if file.root.is_some() { "Nova" } else { "BitTorrent" };
-            let (id, previous) = partial.remove(&i).unwrap_or_else(|| (rand::random::<i64>() & i64::MAX, 0));
-            finished = finished.saturating_sub(previous);
+            let id = *ids.entry(i).or_insert_with(|| rand::random::<i64>() & i64::MAX);
             let mut last: Option<BlockMap> = None;
-            let mut report = |source: &'static str, done, mut blocks: Option<BlockMap>| {
+            let mut reached = 0;
+            let mut report = |source: &'static str, mut done, mut blocks: Option<BlockMap>| {
                 via = source;
+                if source == WAITING {
+                    (done, blocks) = (reached, last.clone());
+                }
+                reached = done;
                 if let Some(b) = &mut blocks {
                     b.id = id;
                     if !b.torrent && last.as_ref().is_some_and(|prev| prev.saved != b.saved) {
@@ -683,6 +744,7 @@ impl Nova {
                     }
                 }
                 last = blocks.clone();
+                let (others, beside) = shoal.beside(i, &rows);
                 progress(Progress {
                     name: file.name.clone(),
                     via,
@@ -694,28 +756,49 @@ impl Nova {
                         id: g.id,
                         name: g.name.clone(),
                         file: g.file.clone(),
-                        done: finished + done.min(file.size),
+                        done: finished + others + done.min(file.size),
                         total: g.size,
+                        beside,
                     }),
                     blocks,
                 });
             };
             small.fetch(i, &rows, &kept, &pending, &attempt);
-            let stored =
-                node.retrieve(file, hit.version.as_deref().and_then(parse_hash), &mut batch, &attempt, &mut report);
+            let version = hit.version.as_deref().and_then(parse_hash);
+            let party = Party { shoal: &shoal, row: i, rows: &rows, kept: &kept, pending: &pending, beside };
+            let stored = match node.retrieve(file, version, &mut batch, &party, &attempt, &mut report) {
+                Ok(None) => {
+                    pending.insert(i);
+                    continue;
+                }
+                Ok(Some(stored)) => Ok(stored),
+                Err(_) if patience.is_some() && !attempt.is_cancelled() => {
+                    report(WAITING, 0, None);
+                    if !patience.as_mut().unwrap().wait(|| !node.addresses().is_empty(), &attempt) {
+                        patience = None;
+                    }
+                    pending.insert(i);
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
             let result = stored
                 .and_then(|stored| place_download(&dir, &folder, file, &reader, &stored, &attempt))
                 .map_err(|e| if cancel.is_cancelled() { DOWNLOAD_CANCELLED.into() } else { e });
             if result.is_err() && attempt.is_cancelled() && !cancel.is_cancelled() {
-                // Only committed ranges survive interruption. A cached torrent
-                // client also holds the interrupted token and must be reopened.
-                let bytes = last.as_ref().map_or(previous, |b| b.saved.saturating_mul(b.unit).min(file.size));
-                partial.insert(i, (id, bytes));
-                finished = finished.saturating_add(bytes);
+                // Only committed ranges survive interruption.
+                if let Some(b) = &last {
+                    shoal.set(i, b.saved.saturating_mul(b.unit).min(file.size));
+                }
                 pending.insert(i);
-                batch = None;
+                if let Some(batch) = &mut batch {
+                    batch.interrupt();
+                    shoal.unselected();
+                }
                 continue;
             }
+            ids.remove(&i);
+            shoal.set(i, 0);
             if result.is_err() {
                 last = last.filter(|b| via != "BitTorrent" && b.saved < b.total);
             }
@@ -787,7 +870,7 @@ impl Nova {
                     .as_bytes()
                     != root
             {
-                return Err("The stored file failed verification.".into());
+                return Err(DAMAGED.into());
             }
             progress(size, BlockMap::native(size, size));
             return Ok(stored);
@@ -834,21 +917,34 @@ impl Nova {
         self.files.finish_download(&tmp, root, cancel)
     }
 
+    /// Get a file into the store. Returns none if others of this download are ready before it.
     fn retrieve(
         &self,
         file: &FileEntry,
         version: Option<crate::files::Hash>,
         batch: &mut Option<torrent::pieces::Download>,
+        party: &Party,
         cancel: &DownloadCancel,
         progress: &mut (dyn FnMut(&'static str, u64, Option<BlockMap>) + Send),
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Option<PathBuf>, String> {
         let mut native_error = None;
-        if let Some(root) = &file.root {
-            let hash = parse_hash(root).ok_or("Invalid file root")?;
-            match self.retrieve_ranges(version, &hash, file.size, cancel, |n, map| progress("Nova", n, Some(map))) {
-                Ok(path) => return Ok(path),
-                Err(e) if self.files.has(&hash) => return Err(e),
-                Err(e) => native_error = Some(e),
+        // The client may have most of it already.
+        let begun = file.source.is_some() && batch.as_ref().is_some_and(|b| b.has_begun(file));
+        let copy = self.torrent_copy(file);
+        if let Some(hash) = file.root.as_ref().map(|r| parse_hash(r).ok_or("Invalid file root")).transpose()?.or(copy) {
+            if !begun || self.files.has(&hash) {
+                match self.retrieve_ranges(version, &hash, file.size, cancel, |n, map| progress("Nova", n, Some(map))) {
+                    Ok(path) => {
+                        self.keep_torrent_file(file, &hash, batch);
+                        return Ok(Some(path));
+                    }
+                    // The torrent can replace a copy that was damaged.
+                    Err(e) if copy.is_some() && e == DAMAGED => {
+                        self.files.remove(&hash);
+                    }
+                    Err(e) if self.files.has(&hash) => return Err(e),
+                    Err(e) => native_error = Some(e),
+                }
             }
         }
         check_cancel(cancel)?;
@@ -860,8 +956,12 @@ impl Nova {
         };
         let source = Source::from_json(source)?;
         if let Some(t) = source.torrent() {
-            match self.retrieve_torrent(t, file, batch, cancel, progress) {
-                Ok(path) => return Ok(path),
+            match self.retrieve_torrent(t, file, batch, party, cancel, progress) {
+                Ok(None) => return Ok(None),
+                Ok(Some(root)) => {
+                    self.keep_torrent_file(file, &root, batch);
+                    return Ok(Some(self.files.path(&root)));
+                }
                 Err(e) => native_error = Some(e),
             }
         }
@@ -869,7 +969,7 @@ impl Nova {
         if let Source::Usenet(m) | Source::Mirrors(m) = &source {
             if !m.links.is_empty() {
                 match self.restore_links(file, m, cancel, |label, n| progress(label, n, None)) {
-                    Ok(path) => return Ok(path),
+                    Ok(path) => return Ok(Some(path)),
                     Err(e) => native_error = Some(e),
                 }
                 check_cancel(cancel)?;
@@ -879,7 +979,7 @@ impl Nova {
             }
             if extensions::is_enabled(self.directory(), source.extension()) {
                 progress("Usenet", 0, None);
-                return self.retrieve_usenet(file, m, version, cancel, |n| progress("Usenet", n, None));
+                return self.retrieve_usenet(file, m, version, cancel, |n| progress("Usenet", n, None)).map(Some);
             }
             return Err(format!(
                 "{}. Enable the Usenet bridge to try the verified mirror.",
@@ -889,50 +989,216 @@ impl Nova {
         Err(native_error.unwrap_or_else(|| "Unsupported source".into()))
     }
 
+    /// Returns the hash that the file is stored by.
     fn retrieve_torrent(
         &self,
         t: &crate::entry::TorrentSource,
         file: &FileEntry,
         batch: &mut Option<torrent::pieces::Download>,
+        party: &Party,
         cancel: &DownloadCancel,
         progress: &mut (dyn FnMut(&'static str, u64, Option<BlockMap>) + Send),
-    ) -> Result<PathBuf, String> {
-        progress("Nova pieces", 0, None);
+    ) -> Result<Option<Hash>, String> {
+        let number = t.file()?;
         check_cancel(cancel)?;
+        if !batch.as_ref().is_some_and(|b| b.has_begun(file)) {
+            progress("Nova pieces", 0, None);
+        }
         let download = torrent::pieces::Download::get(batch, self, t, cancel)?;
-        if let Some(path) = torrent::pieces::restore(self, download, t, file, cancel, progress)? {
-            return Ok(path);
+        if !download.has_begun(file) {
+            let next = || party.members(self, t).unwrap_or_default();
+            if let Some(root) = torrent::pieces::restore(self, download, t, file, &next, cancel, progress)? {
+                return Ok(Some(root));
+            }
         }
         if !extensions::is_enabled(&self.dir, BITTORRENT) {
             return Err("Enable the BitTorrent bridge to contact the swarm.".into());
         }
-        progress("BitTorrent", 0, None);
         check_cancel(cancel)?;
+        let runtime = self.runtime()?;
+        let managed = match download.managed.take() {
+            Some(managed) => {
+                if !party.shoal.is_selected(&party.beside) {
+                    managed.select(party.members(self, t)?)?;
+                    party.shoal.selected(party.beside.clone());
+                }
+                managed
+            }
+            None => {
+                progress("BitTorrent", 0, None);
+                let files = party.members(self, t)?;
+                let managed = runtime.block_on(self.bridge.join(&download.info, &download.full, files))?;
+                party.shoal.selected(party.beside.clone());
+                managed
+            }
+        };
+        let managed = &*download.managed.insert(managed);
+        let received = runtime.block_on(managed.receive(number, file.size, cancel, &mut |n, map, all| {
+            party.shoal.update(&managed.selected(), all);
+            progress("BitTorrent", n, map)
+        }));
+        let fetched = match received {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                party.shoal.arrived(managed.ready());
+                return Ok(None);
+            }
+            Err(e) => {
+                if !cancel.is_cancelled() {
+                    // The next file can try again.
+                    download.managed = None;
+                }
+                return Err(e);
+            }
+        };
+        let expected = file.root.as_deref().and_then(parse_hash);
+        let root = match self.files.take(&fetched, expected.as_ref(), file.size, cancel) {
+            Ok(root) => root,
+            // Another download of the same torrent was faster.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let copy = || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    self.torrent_copy(file)
+                };
+                std::iter::repeat_with(copy).take(50).flatten().next().ok_or_else(|| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if !download.layout.private {
+            download.layout.remember(&self.dir, [(root, download.layout.interval(number, file.size)?)]);
+        }
+        let _ = fs::remove_file(torrent::pieces::staged(self, t, number));
+        Ok(Some(root))
+    }
+
+    /// Note which stored file belongs to a torrent, so that it can be seeded and is not downloaded again.
+    fn keep_torrent_file(&self, file: &FileEntry, root: &Hash, batch: &Option<torrent::pieces::Download>) {
+        let source = file.source.as_ref().and_then(|s| Source::from_json(s).ok());
+        let Some((t, number)) = source.as_ref().and_then(Source::torrent).and_then(|t| Some((t, t.file?))) else {
+            return;
+        };
+        if let Some(managed) = batch.as_ref().and_then(|b| b.managed.as_ref()) {
+            managed.took(number);
+        }
+        let on = extensions::is_enabled(&self.profile, BITTORRENT);
+        if self.dir != self.profile || !on {
+            return;
+        }
         let seed = extensions::option(&self.profile, BITTORRENT, SEED);
-        if self.runtime.get().is_none() {
-            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            let _ = self.runtime.set(rt);
+        if let Err(e) = torrent::ledger::hold(&self.profile, t, number, root, file.size, seed) {
+            eprintln!("Seeding {}: {e}", file.name);
         }
-        let fetched = self.runtime.get().unwrap().block_on(self.bridge.download(
-            &download.info,
-            t,
-            file.size,
-            seed,
-            cancel,
-            &mut |n, map| progress("BitTorrent", n, map),
-        ))?;
-        let (root, size) = self
-            .files
-            .import_download(&fetched, file.root.as_deref().and_then(parse_hash).as_ref(), file.size, cancel)
-            .map_err(|e| e.to_string())?;
-        if !seed {
-            let _ = fs::remove_file(&fetched);
+    }
+}
+
+/// How far the files of a folder are that arrive at the same time.
+#[derive(Default)]
+struct Shoal(Mutex<Fish>);
+
+#[derive(Default)]
+struct Fish {
+    /// By row, for files that are not finished.
+    bytes: HashMap<usize, u64>,
+    ready: Vec<usize>,
+    /// What the client was last told to download.
+    selected: Option<Option<Arc<HashSet<usize>>>>,
+}
+
+impl Shoal {
+    fn set(&self, row: usize, bytes: u64) {
+        let mut fish = self.0.lock().unwrap();
+        if bytes == 0 {
+            fish.bytes.remove(&row);
+        } else {
+            fish.bytes.insert(row, bytes);
         }
-        if size != file.size || file.root.as_ref().is_some_and(|r| parse_hash(r) != Some(root)) {
-            return Err("Torrent contents do not match the signed file.".into());
+    }
+
+    fn update(&self, files: &[torrent::Member], progress: &[u64]) {
+        let mut fish = self.0.lock().unwrap();
+        for m in files {
+            if let Some(&n) = progress.get(m.file).filter(|n| **n > 0) {
+                fish.bytes.insert(m.row, n.min(m.size));
+            }
         }
-        download.layout.remember(&self.dir, [(root, download.layout.interval(t.file()?, file.size)?)]);
-        Ok(self.files.path(&root))
+    }
+
+    fn arrived(&self, files: Vec<torrent::Member>) {
+        // The first is taken from the end.
+        self.0.lock().unwrap().ready = files.into_iter().rev().map(|m| m.row).collect();
+    }
+
+    fn next(&self, pending: &BTreeSet<usize>) -> Option<usize> {
+        let mut fish = self.0.lock().unwrap();
+        while let Some(row) = fish.ready.pop() {
+            if pending.contains(&row) {
+                return Some(row);
+            }
+        }
+        None
+    }
+
+    fn selected(&self, files: Option<Arc<HashSet<usize>>>) {
+        self.0.lock().unwrap().selected = Some(files);
+    }
+
+    /// Nothing is downloaded until files are selected again.
+    fn unselected(&self) {
+        self.0.lock().unwrap().selected = None;
+    }
+
+    fn is_selected(&self, files: &Option<Arc<HashSet<usize>>>) -> bool {
+        match (&self.0.lock().unwrap().selected, files) {
+            (Some(Some(a)), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(None), None) => true,
+            _ => false,
+        }
+    }
+
+    /// The bytes of all files but this one, and the files that are under way.
+    fn beside(&self, row: usize, rows: &[FileEntry]) -> (u64, Vec<(String, u64, u64)>) {
+        let fish = self.0.lock().unwrap();
+        let others = fish.bytes.iter().filter(|(i, _)| **i != row);
+        let sum = others.clone().map(|(_, n)| n).sum();
+        let mut files: Vec<_> = others.map(|(i, n)| (*i, *n)).collect();
+        files.sort_unstable();
+        files.truncate(BESIDE);
+        let entry = |(i, n): (usize, u64)| (rows[i].path.clone().unwrap_or_default(), n, rows[i].size);
+        (sum, files.into_iter().map(entry).collect())
+    }
+}
+
+/// Files under way that progress names. The sizes count all of them.
+const BESIDE: usize = 500;
+
+/// One file among those of its download.
+struct Party<'a> {
+    shoal: &'a Shoal,
+    row: usize,
+    rows: &'a [FileEntry],
+    kept: &'a [Option<PathBuf>],
+    pending: &'a BTreeSet<usize>,
+    beside: Option<Arc<HashSet<usize>>>,
+}
+
+impl Party<'_> {
+    /// The files of a torrent that can be downloaded together with this one, which is the first.
+    fn members(&self, node: &Nova, t: &crate::entry::TorrentSource) -> Result<Vec<torrent::Member>, String> {
+        let held = torrent::ledger::held(&node.profile, &t.infohash, None);
+        let has = |hash: &Hash, size: u64| node.files.size(hash).is_ok_and(|n| n == Some(size));
+        let member = |&row: &usize| {
+            let file = &self.rows[row];
+            let source = file.source.as_ref()?;
+            // All files of one entry have the same torrent.
+            let number = source["file"].as_u64().or_else(|| source["mirrors"]["torrent"]["file"].as_u64())?;
+            let stored = held.get(&number).is_some_and(|(root, size)| *size == file.size && has(root, *size))
+                || file.root.as_deref().and_then(parse_hash).is_some_and(|root| has(&root, file.size));
+            (!stored).then_some(torrent::Member { row, file: number as usize, size: file.size })
+        };
+        let first = torrent::Member { row: self.row, file: t.file()? as usize, size: self.rows[self.row].size };
+        let chosen = |i: &&usize| self.beside.as_ref().is_none_or(|b| b.contains(i)) && self.kept[**i].is_none();
+        let others = self.pending.iter().filter(chosen).filter_map(member).filter(|m| m.file != first.file);
+        Ok([first].into_iter().chain(others).collect())
     }
 }
 
@@ -949,7 +1215,7 @@ impl<'a> SmallFiles<'a> {
         Self { node, source: version.into_iter().fold(source, |source, version| source.routed(version)) }
     }
 
-    /// Store a file if it is small and peers have it. Any failure is left to the download itself.
+    /// Store a file if it is small and preserved here or at a peer. Any failure is left to the download itself.
     fn fetch(
         &mut self,
         i: usize,
@@ -963,6 +1229,10 @@ impl<'a> SmallFiles<'a> {
             Some((parse_hash(file.root.as_deref()?)?, file.size))
         };
         let Some((root, _)) = small(i).filter(|(root, _)| rows.len() > 1 && !self.node.files.has(root)) else { return };
+        if let Ok(Some(bytes)) = self.node.files.whole(&root) {
+            let _ = self.node.files.import_bytes(&bytes);
+            return;
+        }
         if !self.source.expects(&root) {
             self.source.set_sources(self.node.addresses());
             let next = pending.range(i..).chain(pending.range(..i)).filter_map(|i| small(*i));

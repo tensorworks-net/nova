@@ -1,4 +1,5 @@
 mod bar;
+mod create;
 mod history;
 mod long;
 mod pane;
@@ -6,10 +7,9 @@ mod preview;
 mod rows;
 mod shell;
 mod shields;
-use crate::controller::{
-    page_form, read_height, same_keys, with_values, Bus, Controller, Event, Field, Opened, Pages, Ui,
-};
+use crate::controller::{page_form, read_height, with_values, Bus, Controller, Event, Field, Opened, Pages, Ui};
 use crate::detail::Shared;
+use crate::paging::UNREAD;
 use crate::rows::Rows;
 use crate::shield::Shields;
 use crate::view::*;
@@ -502,6 +502,20 @@ fn form_table(
         col.set_fixed_width(if width == 0 { 116 } else { width });
         col.set_expand(width == 0);
         col.set_resizable(true);
+        if i == 0 && !grid.colors.is_empty() {
+            let swatch = gtk::CellRendererText::new();
+            let colors = grid.colors.clone();
+            TreeViewColumnExt::pack_start(&col, &swatch, false);
+            TreeViewColumnExt::set_cell_data_func(
+                &col,
+                &swatch,
+                Some(Box::new(move |_, cell, model, iter| {
+                    let Some(path) = model.path(iter) else { return };
+                    let Some(&(r, g, b)) = colors.get(path.indices()[0] as usize) else { return };
+                    cell.set_property("markup", format!("<span foreground='#{r:02x}{g:02x}{b:02x}'>■</span>"));
+                })),
+            );
+        }
         if i == 0 && checks.is_some() {
             let check = gtk::CellRendererToggle::new();
             TreeViewColumnExt::pack_start(&col, &check, false);
@@ -569,17 +583,15 @@ fn form_table(
 fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl Fn() + 'static) -> Values {
     let pressed = Rc::new(pressed);
     let mut read = Vec::<Box<dyn Fn() -> String>>::new();
-    let mut area = area.clone();
-    let mut last_check = None::<gtk::CheckButton>;
     for field in fields {
         match field {
             Field::List(name, grid, selected, height) => {
                 area.add(&label(name, "field"));
-                read.push(form_table(&area, grid, *height, Some(*selected), None));
+                read.push(form_table(area, grid, *height, Some(*selected), None));
             }
             Field::Checks(name, grid, checks) => {
                 area.add(&label(name, "field"));
-                read.push(form_table(&area, grid, 200, None, Some(checks)));
+                read.push(form_table(area, grid, grid.check_height.unwrap_or(200), None, Some(checks)));
             }
             Field::History(_) => unreachable!("only in a window with a side menu"),
             Field::Buttons(names) => {
@@ -599,45 +611,57 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 area.add(&buttons);
                 read.push(Box::new(move || clicked.borrow().clone()));
             }
-            Field::Table(table, rows, picks) => read.push(rows::add_table(&area, *table, rows, picks.clone())),
+            Field::Table(table, rows, picks) => read.push(rows::add_table(area, *table, rows, picks.clone())),
             Field::Check(name, active) => {
                 let check = gtk::CheckButton::with_label(name);
                 press_button(&check);
                 check.set_active(*active);
                 area.add(&check);
-                last_check = Some(check.clone());
                 read.push(Box::new(move || check.is_active().to_string()));
             }
-            Field::Key(name, keys, selected) => {
-                let panel = Panel::new(Vertical, area.spacing());
-                panel.add(&label(name, "field"));
-                let (labels, i) = crate::controller::key_choices(keys, selected);
-                let combo = gtk::ComboBoxText::new();
-                for label in labels {
-                    combo.append_text(&label);
+            Field::Meter(name, value, parts) => {
+                let line = Panel::new(Horizontal, 12);
+                line.pack_start(&label(name, "meter-name"), false, false, 0);
+                line.pack_end(&label(value, "meter-value"), false, false, 0);
+                area.add(&line);
+                if let Some(&meter) = *parts {
+                    let bar = gtk::DrawingArea::new();
+                    bar.set_height_request(crate::graph::METER_HEIGHT);
+                    bar.connect_draw(move |area, dc| {
+                        for (left, right, (r, g, b)) in meter.segments(area.allocated_width()) {
+                            dc.set_source_rgb(f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.);
+                            dc.rectangle(left.into(), 0., (right - left).into(), area.allocated_height().into());
+                            let _ = dc.fill();
+                        }
+                        glib::Propagation::Proceed
+                    });
+                    area.add(&bar);
+                    let legend = Panel::new(Horizontal, 18);
+                    for (name, (r, g, b), count) in meter.0 {
+                        let key = label("", "meter-value");
+                        key.set_markup(&format!("<span foreground='#{r:02x}{g:02x}{b:02x}'>■</span>  {name}"));
+                        key.set_tooltip_text(Some(&format!("{name}: {count}")));
+                        legend.pack_start(&key, false, false, 0);
+                    }
+                    area.add(&legend);
                 }
-                combo.set_active(Some(i as u32));
-                panel.add(&combo);
-                if let Some(check) = &last_check {
-                    check.bind_property("active", &panel, "sensitive").sync_create().build();
-                }
-                area.add(&panel);
-                let ids: Vec<_> = keys.iter().map(|(id, _)| id.clone()).collect();
-                read.push(Box::new(move || {
-                    ids.get(combo.active().map_or(i, |n| n as usize)).cloned().unwrap_or_default()
-                }));
+                read.push(Box::new(String::new));
             }
-            Field::More(name, active) => {
-                let check = gtk::CheckButton::with_label(name);
-                press_button(&check);
-                area.add(&check);
-                let rest = Panel::new(Vertical, area.spacing());
-                check.set_active(*active);
-                rest.set_sensitive(*active);
-                area.add(&rest);
-                area = rest.clone();
-                check.connect_toggled(move |check| rest.set_sensitive(check.is_active()));
-                read.push(Box::new(move || check.is_active().to_string()));
+            Field::Facts(rows) => {
+                let facts = Panel::new(Vertical, 0);
+                facts.set_margin_top(4);
+                facts.set_margin_bottom(4);
+                for [name, value] in *rows {
+                    let line = Panel::new(Horizontal, 0);
+                    line.style_context().add_class("fact");
+                    let name = label(name, "fact-name");
+                    name.set_size_request(190, -1);
+                    line.pack_start(&name, false, false, 0);
+                    line.pack_start(&label(value, "fact-value"), true, true, 0);
+                    facts.add(&line);
+                }
+                area.add(&facts);
+                read.push(Box::new(String::new));
             }
             Field::Read(text) => {
                 let view = gtk::TextView::new();
@@ -660,7 +684,7 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 area.add(&combo);
                 read.push(Box::new(move || combo.active_text().unwrap_or_default().into()));
             }
-            Field::Path(name, value) => {
+            Field::Path(name, value) | Field::Copyable(name, value, _) => {
                 area.add(&label(name, "field"));
                 let entry = gtk::Entry::new();
                 entry.set_editable(false);
@@ -668,8 +692,33 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 entry.style_context().add_class("fixed");
                 entry.set_tooltip_text(Some(value));
                 entry.set_activates_default(true);
-                area.add(&entry);
-                read.push(Box::new(String::new));
+                if let Field::Copyable(_, _, copied) = field {
+                    let row = Panel::new(Horizontal, 6);
+                    row.pack_start(&entry, true, true, 0);
+                    let button = gtk::Button::with_label(if *copied { "✓" } else { Field::COPY });
+                    if !copied {
+                        button.set_image(Some(&gtk::Image::from_icon_name(
+                            Some("edit-copy-symbolic"),
+                            gtk::IconSize::Button,
+                        )));
+                        button.set_always_show_image(true);
+                    }
+                    button.set_size_request(96, -1);
+                    button.set_tooltip_text(Some("Copy index ID"));
+                    press_button(&button);
+                    let clicked = Rc::new(Cell::new(false));
+                    let (flag, pressed) = (clicked.clone(), pressed.clone());
+                    button.connect_clicked(move |_| {
+                        flag.set(true);
+                        pressed();
+                    });
+                    row.pack_start(&button, false, false, 0);
+                    area.add(&row);
+                    read.push(Box::new(move || if clicked.get() { Field::COPY.to_owned() } else { String::new() }));
+                } else {
+                    area.add(&entry);
+                    read.push(Box::new(String::new));
+                }
             }
             Field::Folder { label: name, value: current, reset, default } => {
                 area.add(&label(name, "field"));
@@ -755,6 +804,39 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 row.pack_start(&slider, true, true, 0);
                 row.pack_start(&entry, false, false, 0);
                 area.add(&row);
+                if let Some(data) = &limit.allocation {
+                    let summary = label("", "field");
+                    let bar = gtk::DrawingArea::new();
+                    bar.set_height_request(crate::graph::METER_HEIGHT);
+                    area.add(&summary);
+                    area.add(&bar);
+                    let (scale, data) = ((*limit).clone(), data.clone());
+                    let cap = Rc::new(Cell::new(None));
+                    let update = {
+                        let (bar, cap, data) = (bar.clone(), cap.clone(), data.clone());
+                        move |edit: &gtk::Entry| {
+                            let current = scale.parse(&edit.text()).ok();
+                            cap.set(current);
+                            summary.set_text(
+                                &current
+                                    .map_or_else(|| "Enter a storage limit or Max".to_string(), |n| data.summary(n)),
+                            );
+                            bar.queue_draw();
+                        }
+                    };
+                    update(&entry);
+                    entry.connect_changed(update);
+                    bar.connect_draw(move |area, dc| {
+                        if let Some(limit) = cap.get() {
+                            for (left, right, (r, g, b)) in data.segments(limit, area.allocated_width()) {
+                                dc.set_source_rgb(f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.);
+                                dc.rectangle(left.into(), 0., (right - left).into(), area.allocated_height().into());
+                                let _ = dc.fill();
+                            }
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
                 if read.is_empty() {
                     entry.grab_focus();
                 }
@@ -765,6 +847,10 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 let entry = gtk::Entry::new();
                 if let Field::Text(_, initial) = field {
                     entry.set_text(initial);
+                    if Field::is_search(fields) {
+                        entry.set_placeholder_text(Some(crate::filters::KEYWORDS_HINT));
+                        entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("edit-find-symbolic"));
+                    }
                 } else {
                     EntryExt::set_visibility(&entry, false);
                 }
@@ -778,6 +864,52 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
         }
     }
     read
+}
+
+/// Tabs that choose the rows of a menu, and follow it.
+fn tab_strip(menu: &gtk::ListBox, names: &[&str]) -> Panel {
+    let strip = Panel::new(Horizontal, 0);
+    strip.set_widget_name("tabs");
+    strip.set_homogeneous(true);
+    let mut group = None::<gtk::RadioButton>;
+    for (i, name) in names.iter().enumerate() {
+        let tab = gtk::RadioButton::with_label(name);
+        tab.join_group(group.as_ref());
+        tab.set_mode(false);
+        let list = menu.downgrade();
+        tab.connect_toggled(move |tab| {
+            if let Some(list) = list.upgrade().filter(|list| tab.is_active() && section_of(list) != i) {
+                list.select_row(list.row_at_index(i as i32).as_ref());
+            }
+        });
+        let own = tab.downgrade();
+        menu.connect_row_selected(move |_, row| {
+            if let Some(tab) = own.upgrade().filter(|_| row.is_some_and(|row| row.index() == i as i32)) {
+                tab.set_active(true);
+            }
+        });
+        strip.pack_start(&tab, true, true, 0);
+        group = Some(tab);
+    }
+    // The arrow keys go on to the next tab, as in the side menu.
+    let list = menu.downgrade();
+    let count = names.len();
+    strip.connect_key_press_event(move |strip, event| {
+        use gdk::keys::constants as key;
+        let Some(list) = list.upgrade() else { return glib::Propagation::Proceed };
+        let at = section_of(&list);
+        let next = match event.keyval() {
+            key::Left | key::KP_Left => at.saturating_sub(1),
+            key::Right | key::KP_Right => (at + 1).min(count - 1),
+            _ => return glib::Propagation::Proceed,
+        };
+        if let Some(tab) = strip.children().get(next) {
+            tab.grab_focus();
+        }
+        list.select_row(list.row_at_index(next as i32).as_ref());
+        glib::Propagation::Stop
+    });
+    strip
 }
 
 fn section_of(menu: &gtk::ListBox) -> usize {
@@ -813,26 +945,42 @@ impl Shown {
     }
 }
 
+/// Stands for a row that takes long to read.
+fn unread() -> Arc<Row> {
+    let mut row = Row::default();
+    row.cells[0] = UNREAD.into();
+    row.into()
+}
+
 /// The form of the page on the screen.
 struct PageForm {
     page: Page,
     panel: Panel,
     submit: gtk::Button,
-    fields: Vec<Field<'static>>,
+    keys: Option<Rc<create::Keys>>,
     read: Rc<Values>,
 }
 
 impl PageForm {
     /// The values are those of the form it replaces.
     fn new(bus: &Bus, window: &gtk::Window, page: &Page, catalog: &Catalog, values: &[String]) -> Option<Self> {
-        let (fields, ok) = page_form(page, catalog)?;
+        let (fields, ok) = page_form(page)?;
         let shown = with_values(&fields, values);
         let panel = Panel::new(Vertical, 9);
         panel.set_size_request(544, -1);
         panel.set_halign(gtk::Align::Start);
         panel.set_valign(gtk::Align::Start);
         panel.set_margin_top(8);
-        let read = Rc::new(add_fields(&panel, window, &shown, || ()));
+        let mut read = add_fields(&panel, window, &shown, || ());
+        let keys = (*page == Page::Create).then(|| {
+            panel.set_size_request(656, -1);
+            panel.set_halign(gtk::Align::Fill);
+            let keys = create::Keys::new(&panel, bus, catalog, values);
+            let table = keys.clone();
+            read.push(Box::new(move || table.value()));
+            keys
+        });
+        let read = Rc::new(read);
         let submit = gtk::Button::with_label(ok);
         press_button(&submit);
         submit.style_context().add_class("primary");
@@ -846,7 +994,7 @@ impl PageForm {
         });
         panel.add(&submit);
         panel.show_all();
-        Some(Self { page: page.clone(), panel, submit, fields, read })
+        Some(Self { page: page.clone(), panel, submit, keys, read })
     }
 }
 
@@ -1090,7 +1238,8 @@ impl Linux {
                              cell: &gtk::CellRenderer,
                              model: &gtk::TreeModel,
                              iter: &gtk::TreeIter| {
-                let row = shown.row(list.upgrade().and_then(|l| l.place(model, iter))).unwrap_or_default();
+                let row = shown.row(list.upgrade().and_then(|l| l.place(model, iter)));
+                let row = row.unwrap_or_else(unread);
                 cell.set_cell_background(tint.color(row.tone(), model, iter).as_deref());
                 set(cell, &row);
             };
@@ -1145,8 +1294,8 @@ impl Linux {
                 TreeViewColumnExt::pack_start(&col, &kind, false);
                 let set = |cell: &gtk::CellRenderer, row: &Row| {
                     let icon = match row.kind {
-                        // It is still being read.
-                        _ if row.cells[0].is_empty() => None,
+                        // It is still being read, or was removed since.
+                        _ if row.cells[0].is_empty() || (row.cells[0] == UNREAD && row.actions.is_empty()) => None,
                         Kind::Index => Some("view-list-symbolic"),
                         Kind::Peer => Some("avatar-default-symbolic"),
                         kind => Some(pane::icon(kind == Kind::Folder)),
@@ -1384,7 +1533,7 @@ impl Linux {
     fn show_form(&self, page: &Page, catalog: &Catalog) {
         let mut values = zeroize::Zeroizing::new(vec![]);
         if let Some(form) = self.form.borrow().as_ref().filter(|form| form.page == *page) {
-            if page_form(page, catalog).is_some_and(|(fields, _)| same_keys(&form.fields, &fields)) {
+            if form.keys.as_ref().is_none_or(|keys| keys.options == crate::controller::create::options(catalog)) {
                 return;
             }
             *values = form.read.iter().map(|value| value()).collect();
@@ -1598,6 +1747,11 @@ impl Ui for Linux {
         self.empty_icon.set_from_icon_name(Some(icon), gtk::IconSize::Dialog);
         self.range.set_text(&s.range());
     }
+    fn add_signer(&self, key: crate::controller::create::Key) {
+        if let Some(keys) = self.form.borrow().as_ref().and_then(|form| form.keys.as_ref()) {
+            keys.add_signer(key);
+        }
+    }
     fn focus_form(&self) {
         if let Some(form) = &*self.form.borrow() {
             gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
@@ -1677,7 +1831,15 @@ impl Ui for Linux {
         dialog.set_widget_name("form");
         let area = dialog.content_area();
         area.set_spacing(9);
-        area.set_size_request(570, -1);
+        if Field::is_search(fields) {
+            dialog.style_context().add_class("advanced-search");
+            if let Some(search) = dialog.widget_for_response(ResponseType::Ok) {
+                search.style_context().add_class("primary");
+            }
+            area.set_size_request(660, -1);
+        } else {
+            area.set_size_request(570, -1);
+        }
         area.set_border_width(12);
         let description = gtk::Label::new(None);
         // Keys are compared here. A hyphen at a line end would look like part of one.
@@ -1706,6 +1868,7 @@ impl Ui for Linux {
         const NEWS: ResponseType = ResponseType::Other(3);
         const PRESSED: ResponseType = ResponseType::Other(1);
         const MOVED: ResponseType = ResponseType::Other(2);
+        const ASIDE: ResponseType = ResponseType::Other(4);
         if !WidgetExt::is_visible(&self.window) {
             self.window.present();
         }
@@ -1713,12 +1876,11 @@ impl Ui for Linux {
             Some(pages.title()),
             Some(&self.window),
             gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
-            if pages.saves() {
-                &[("Cancel", ResponseType::Cancel), ("Save", ResponseType::Ok)]
-            } else {
-                &[("Close", ResponseType::Cancel)]
-            },
+            &[(if pages.saves() { "Cancel" } else { "Close" }, ResponseType::Cancel)],
         );
+        if pages.saves() {
+            dialog.add_button(pages.ok(), ResponseType::Ok).style_context().add_class("primary");
+        }
         dialog.set_default_response(ResponseType::Ok);
         press_response(&dialog, ResponseType::Ok);
         press_response(&dialog, ResponseType::Cancel);
@@ -1726,7 +1888,14 @@ impl Ui for Linux {
         enter_accepts(&dialog);
         dialog.set_widget_name("settings");
         self.dialog.replace(Some(dialog.clone().upcast()));
-        let body = Panel::new(Horizontal, 0);
+        if let Some(name) = pages.aside() {
+            let button = dialog.add_button(name, ASIDE);
+            press_response(&dialog, ASIDE);
+            if let Some(foot) = button.parent().and_then(|p| p.downcast::<gtk::ButtonBox>().ok()) {
+                foot.set_child_secondary(&button, true);
+            }
+        }
+        let body = Panel::new(if pages.tabs() { Vertical } else { Horizontal }, 0);
         let (width, height) = pages.size();
         body.set_size_request(width - 20, height - 52);
         let menu = gtk::ListBox::new();
@@ -1738,10 +1907,30 @@ impl Ui for Linux {
         let side = Panel::new(Vertical, 0);
         side.set_widget_name("sidebar");
         side.set_size_request(170, -1);
-        side.pack_start(&menu, true, true, 0);
-        body.pack_start(&side, false, false, 0);
+        // Tabs only pass on what is chosen, so the menu works the same without being seen.
+        let tabs = pages.tabs().then(|| tab_strip(&menu, pages.names()));
+        if let Some(tabs) = &tabs {
+            body.pack_start(tabs, false, false, 0);
+        } else {
+            side.pack_start(&menu, true, true, 0);
+            body.pack_start(&side, false, false, 0);
+        }
+        let is_choosing =
+            || menu.focus_child().is_some() || tabs.as_ref().is_some_and(|tabs| tabs.focus_child().is_some());
+        let choose_on = || match &tabs {
+            Some(tabs) => {
+                if let Some(tab) = tabs.children().get(section_of(&menu)) {
+                    tab.grab_focus();
+                }
+            }
+            None => {
+                if let Some(row) = menu.selected_row() {
+                    row.grab_focus();
+                }
+            }
+        };
         let area = Panel::new(Vertical, 9);
-        area.set_border_width(16);
+        area.set_border_width(pages.margin() as u32);
         body.pack_start(&area, true, true, 0);
         dialog.content_area().pack_start(&body, true, true, 0);
         on_press(&menu, |list, event| {
@@ -1781,7 +1970,7 @@ impl Ui for Linux {
             }
         };
         let saved = loop {
-            let choosing = menu.focus_child().is_some();
+            let choosing = is_choosing();
             if let [Field::History(view)] = &pages.fields(section)[..] {
                 if let Some(pane) = &pane {
                     pane.set(view);
@@ -1836,20 +2025,21 @@ impl Ui for Linux {
                 area.pack_end(&text, false, false, 0);
             }
             dialog.show_all();
-            if let Some(row) = menu.selected_row().filter(|_| choosing) {
-                row.grab_focus();
+            if choosing {
+                choose_on();
             }
             let response = run(pages, None);
-            if !matches!(response, ResponseType::Ok | PRESSED | MOVED) {
+            if !matches!(response, ResponseType::Ok | PRESSED | MOVED | ASIDE) {
                 break false;
             }
             let values: Vec<_> = read.iter().map(|r| r()).collect();
             let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| {
-                (matches!(field, Field::Buttons(_)) && !value.is_empty()).then(|| value.clone())
+                (matches!(field, Field::Buttons(_) | Field::Copyable(..)) && !value.is_empty()).then(|| value.clone())
             });
+            let pressed = pressed.or_else(|| pages.aside().filter(|_| response == ASIDE).map(str::to_owned));
             pages.keep(section, values);
             match (response, pressed) {
-                (PRESSED, Some(button)) => {
+                (PRESSED | ASIDE, Some(button)) => {
                     pages.press(self, section, &button);
                     if pages.done() {
                         break false;
@@ -1878,10 +2068,11 @@ impl Ui for Linux {
         }
         alert(Some(&self.owner()), title, message);
     }
-    fn copy(&self, value: &str) {
+    fn try_copy(&self, value: &str) -> bool {
         let cb = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
         cb.set_text(value);
         cb.store();
+        true
     }
     fn detail(&self, detail: Option<&Shared>) {
         self.pane.set(detail.cloned());
@@ -2128,19 +2319,28 @@ fn native_forms_and_transfer_menus_keep_their_values() {
     rows::check_filters();
     pane::check_files();
     let owner = gtk::Window::new(gtk::WindowType::Toplevel);
-    let form = Panel::new(Vertical, 0);
-    let keys = vec![(String::new(), "Generate new key".into()), ("peering:0123456789abcdef".into(), "Home".into())];
-    let fields = [Field::Check("Private", false), Field::Key("Peering key", keys.clone(), &keys[1].0)];
-    let read = add_fields(&form, &owner, &fields, || {});
-    let on = form.children()[0].clone().downcast::<gtk::CheckButton>().unwrap();
-    let panel = form.children()[1].clone().downcast::<Panel>().unwrap();
-    let combo = panel.children()[1].clone().downcast::<gtk::ComboBoxText>().unwrap();
-    assert!(!combo.is_sensitive());
-    on.set_active(true);
-    assert!(combo.is_sensitive());
-    assert_eq!(read[1](), keys[1].0);
-    combo.set_active(Some(0));
-    assert_eq!(read[1](), "");
+    create::check_keys();
+    let publishing = Panel::new(Vertical, 0);
+    let roster = crate::controller::Grid::new(
+        &[("Local name", 140), ("Public key", 0)],
+        [["Owner".to_string(), "aa".repeat(32)], ["Writer".to_string(), "bb".repeat(32)]],
+    );
+    let fields = [
+        Field::Checks("Allowed keys", &roster, &[true, false]),
+        Field::Text("Add a collaborator’s public key (optional)", ""),
+        Field::Text("Signatures required", "1"),
+    ];
+    let values = add_fields(&publishing, &owner, &fields, || {});
+    assert_eq!(values[0](), "10");
+    let table = publishing.children()[1].clone().downcast::<gtk::ScrolledWindow>().unwrap();
+    let tree = table.child().unwrap().downcast::<gtk::TreeView>().unwrap();
+    let first = tree.column(0).unwrap();
+    let toggle = gtk::prelude::CellLayoutExt::cells(&first)[0].clone();
+    toggle.emit_by_name::<()>("toggled", &[&"1"]);
+    assert_eq!(values[0](), "11");
+    assert_eq!(values[1](), "");
+    assert_eq!(values[2](), "1");
+
     let picked = Rc::new(Cell::new(None));
     let selected = picked.clone();
     let menu = row_menu(&[Action::Pause, Action::Priority(Priority::Normal)], &[], &[], move |action| {

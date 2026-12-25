@@ -1,5 +1,6 @@
 //! The table of names, types and values in a form.
 use super::*;
+use crate::filters;
 use crate::metadata::{decode, encode, Entry, Pick, Picks, Table, ANSWERS};
 
 const HEIGHT: i32 = 214;
@@ -22,16 +23,20 @@ struct Line {
 }
 
 type Lines = Rc<RefCell<Vec<Line>>>;
-/// Keep the headings as wide as the names and the types below them.
+/// The first two columns share their widths with the header. Value fills the remaining space.
 type Groups = [gtk::SizeGroup; 2];
 
 impl Line {
     fn new(table: Table, entry: &Entry, picks: &Picks) -> Self {
-        let row = Panel::new(Horizontal, 6);
+        let search = table == Table::Filters;
+        let row = Panel::new(Horizontal, if search { 0 } else { 6 });
+        if search {
+            row.style_context().add_class("filter-row");
+        }
         let picker = gtk::ComboBoxText::with_entry();
         let name = picker.child().unwrap().downcast::<gtk::Entry>().unwrap();
-        name.set_width_chars(NAME);
-        name.set_placeholder_text(Some(table.headings()[0]));
+        name.set_width_chars(if search { 19 } else { NAME });
+        name.set_placeholder_text(Some(table.name_hint()));
         for option in picks.options() {
             picker.append_text(&option.label);
         }
@@ -43,6 +48,11 @@ impl Line {
         let value = gtk::Entry::new();
         let pick = gtk::ComboBoxText::with_entry();
         pick.style_context().add_class("values");
+        if search {
+            typed(&pick).set_placeholder_text(Some(filters::VALUE_HINT));
+            picker.style_context().add_class("values");
+            kind.style_context().add_class("condition");
+        }
         // No wider than the box it takes the place of.
         typed(&pick).set_width_chars(8);
         let answer = gtk::ComboBoxText::new();
@@ -117,12 +127,9 @@ impl Line {
         let i = match self.picker.active() {
             Some(i) => Some(i as usize),
             None if table != Table::Filters => return,
-            None => picks.options().iter().position(|p| p.label.eq_ignore_ascii_case(self.name.text().trim())),
+            None => filters::typed_field(picks, &self.name.text()),
         };
-        if i.is_none() && self.field.get().is_none() {
-            return;
-        }
-        if self.field.get() != i || self.picker.active().is_some() {
+        if self.field.get() != i || table != Table::Filters {
             self.offer(table, i.map_or(0, |i| picks.options()[i].kind));
             self.set_field(picks, i, None);
             self.show_value(table, picks);
@@ -158,7 +165,7 @@ fn typed(combo: &gtk::ComboBoxText) -> gtk::Entry {
 
 fn add_line(
     table: Table,
-    picks: &Picks,
+    picks: &Rc<Picks>,
     entry: &Entry,
     groups: &Groups,
     list: &Panel,
@@ -192,13 +199,16 @@ fn add_line(
         }
     });
     let remove = gtk::Button::with_label("×");
-    remove.set_tooltip_text(Some("Remove"));
+    remove.set_tooltip_text(Some(table.remove_label()));
+    remove.style_context().add_class("remove");
     press_button(&remove);
-    let (panel, next) = (list.clone(), add.downgrade());
+    let (panel, next) = (list.downgrade(), add.downgrade());
     remove.connect_clicked(move |_| {
         let Some((lines, at)) = find() else { return };
         let line = lines.borrow_mut().remove(at);
-        panel.remove(&line.row);
+        if let Some(panel) = panel.upgrade() {
+            panel.remove(&line.row);
+        }
         // Keep the keyboard in the table.
         let below = lines.borrow().get(at).map(|line| line.name.clone());
         if let Some(name) = below {
@@ -215,54 +225,86 @@ fn add_line(
 
 /// Add the table to a form. The result reads it.
 pub(super) fn add_table(area: &Panel, table: Table, text: &str, picks: Picks) -> Box<dyn Fn() -> String> {
+    let search = table == Table::Filters;
+    let picks = Rc::new(picks);
     let lines = Lines::default();
-    let groups: Groups = [(); 2].map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal));
-    let list = Panel::new(Vertical, 6);
+    let groups = [(); 2].map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal));
+    let gap = if search { 0 } else { 6 };
+    let list = Panel::new(Vertical, gap);
+    list.set_homogeneous(search);
     let add = gtk::Button::with_label(table.add_label());
     press_button(&add);
     add.set_halign(gtk::Align::Start);
     for entry in decode(text) {
         add_line(table, &picks, &entry, &groups, &list, &lines, &add);
     }
-    let body = Panel::new(Vertical, 6);
-    body.set_border_width(8);
+    let body = Panel::new(Vertical, gap);
     body.add(&list);
-    body.add(&add);
-    let head = Panel::new(Horizontal, 6);
-    head.set_margin_start(17);
-    head.set_margin_end(if table.has_values() { 0 } else { 56 });
+    let head = Panel::new(Horizontal, gap);
+    if search {
+        head.style_context().add_class("filter-header");
+    } else {
+        body.set_border_width(8);
+        body.add(&add);
+        head.set_margin_start(17);
+        head.set_margin_end(if table.has_values() { 0 } else { 56 });
+    }
     for (i, (title, group)) in table.headings().into_iter().zip(&groups).enumerate() {
         let title = label(title, "field");
         group.add_widget(&title);
         head.pack_start(&title, i == 0 && !table.has_values(), true, 0);
     }
     if table.has_values() {
-        head.add(&label(table.headings()[2], "field"));
+        head.pack_start(&label(table.headings()[2], "field"), true, true, 0);
     }
     let sc = scroll(&body);
-    sc.set_shadow_type(gtk::ShadowType::In);
-    sc.set_size_request(-1, HEIGHT);
+    let all = Panel::new(Vertical, if search { 0 } else { 4 });
+    all.add(&head);
+    all.add(&sc);
+    if search {
+        all.style_context().add_class("filter-table");
+        sc.set_max_content_height(5 * 36);
+        sc.set_propagate_natural_height(true);
+        // With no editors left, keep just the action to add one.
+        let (header, viewport) = (head.clone(), sc.downgrade());
+        list.connect_remove(move |list, _| {
+            if list.children().is_empty() {
+                header.hide();
+                if let Some(viewport) = viewport.upgrade() {
+                    viewport.hide();
+                }
+            }
+        });
+        let viewport = sc.clone();
+        add.connect_clicked(move |_| {
+            head.show();
+            viewport.show();
+        });
+        let foot = Panel::new(Horizontal, 12);
+        foot.style_context().add_class("filter-footer");
+        foot.add(&add);
+        foot.pack_end(&label(filters::NOTE, "muted"), false, false, 0);
+        all.add(&foot);
+    } else {
+        sc.set_shadow_type(gtk::ShadowType::In);
+        sc.set_size_request(-1, HEIGHT);
+    }
     // Moving through the table with Tab scrolls it.
     body.set_focus_vadjustment(&sc.vadjustment());
-    let (rows, panel) = (lines.clone(), list.clone());
+    let (rows, panel, scroll) = (lines.clone(), list.clone(), sc.vadjustment());
     let options = picks.clone();
     add.connect_clicked(move |add| {
         add_line(table, &options, &Entry::default(), &groups, &panel, &rows, add);
         let name = rows.borrow().last().unwrap().name.clone();
-        let sc = add.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>();
+        let scroll = scroll.clone();
         // The row gets its place first.
         glib::idle_add_local_once(move || {
             name.grab_focus();
-            if let Some(all) = sc.map(|sc| sc.vadjustment()) {
-                all.set_value(all.upper());
-            }
+            scroll.set_value(scroll.upper());
         });
     });
-    let all = Panel::new(Vertical, 4);
-    all.add(&head);
-    all.add(&sc);
     area.add(&all);
-    // The words come before the filters.
+    // Keywords come before the filters.
     if let Some(line) = lines.borrow().first().filter(|_| table != Table::Filters) {
         // A field with a name waits for its value.
         if line.name.text().is_empty() || !table.has_values() {
@@ -297,10 +339,10 @@ pub(super) fn check_picker() {
 /// Conditions and values go with the field of a filter.
 #[cfg(test)]
 pub(super) fn check_filters() {
-    let picks = crate::filters::sample();
+    let picks = Rc::new(filters::sample());
     let table = Table::Filters;
     let lines = Lines::default();
-    let groups: Groups = [(); 2].map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal));
+    let groups = [(); 2].map(|_| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal));
     let (list, add) = (Panel::new(Vertical, 6), gtk::Button::new());
     add_line(table, &picks, &Entry::default(), &groups, &list, &lines, &add);
     let conditions = || lines.borrow()[0].kinds.borrow().iter().map(|k| table.kinds(*k).len()).collect::<Vec<_>>();
@@ -311,11 +353,14 @@ pub(super) fn check_filters() {
     let name = lines.borrow()[0].name.clone();
     let read = || lines.borrow()[0].read(table, &picks);
     assert_eq!((conditions(), shown()), (vec![3; 3], [true, false, false]));
-    name.set_text("Creator");
+    name.set_text("dct:creator");
     assert_eq!((conditions(), shown()), (vec![1], [false, true, false]));
     let pick = typed(&lines.borrow()[0].pick);
     pick.set_text("The Oscillators");
     assert_eq!((read().name, read().value), ("dct:creator".into(), "nova:index:aa/entry/2".into()));
+    let creator = filters::typed_field(&picks, "Creator").unwrap();
+    lines.borrow()[0].picker.set_active(Some(creator as u32));
+    assert_eq!(read().value, "nova:index:aa/entry/2", "reselecting the field keeps the chosen value");
     name.set_text("rating");
     assert_eq!((conditions(), shown()), (vec![3; 3], [true, false, false]));
     assert_eq!(read().value, "", "a value from the list of another field goes");

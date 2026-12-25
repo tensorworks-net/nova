@@ -1,8 +1,6 @@
 use super::locations::{edit, edit_storage};
-use super::{
-    keys, reveal, size, Bus, Controller, DownloadLocation, Event, Field, Grid, Limit, Nova, Outcome, Told, Ui,
-};
-use crate::limit::amount;
+use super::{keys, reveal, Bus, Controller, DownloadLocation, Event, Field, Grid, Limit, Nova, Outcome, Told, Ui};
+use crate::limit::{amount, space};
 use crate::preview;
 use crate::system;
 use crate::view::Action;
@@ -41,9 +39,23 @@ pub trait Pages {
     fn size(&self) -> (i32, i32) {
         (760, 452)
     }
+    fn margin(&self) -> i32 {
+        16
+    }
     /// Without it the window only closes.
     fn saves(&self) -> bool {
         true
+    }
+    fn ok(&self) -> &str {
+        "Save"
+    }
+    /// Whether the sections are tabs, instead of a side menu.
+    fn tabs(&self) -> bool {
+        false
+    }
+    /// A button apart from the ones that end the window. It reports a press like those in a section.
+    fn aside(&self) -> Option<&str> {
+        None
     }
     /// Whether a button ended the window.
     fn done(&self) -> bool {
@@ -69,25 +81,35 @@ pub trait Pages {
 #[derive(Clone, PartialEq)]
 struct Values {
     launch: bool,
+    /// What the system opens with Nova, as in [`system::Kind::ALL`].
+    opens: [bool; 3],
     downloads: Vec<DownloadLocation>,
     storage: Vec<PreservationLocation>,
     limit: String,
     bandwidth: [String; 2],
-    estimate: bool,
-    private: bool,
-    /// Extension, option, label and state.
-    extensions: Vec<(&'static str, Option<&'static str>, &'static str, bool)>,
+    network: Vec<bool>,
+    port: String,
     new_id_on_start: bool,
 }
 
+enum NetworkSetting {
+    Private,
+    Estimate,
+    Bridge(&'static str),
+    Option(&'static str, &'static str),
+}
+
 pub struct Settings {
+    network: Grid,
+    network_settings: Vec<NetworkSetting>,
     node: Arc<Nova>,
     bus: Bus,
     system: PathBuf,
     config: PathBuf,
     config_text: String,
     usage: Vec<PreservationUsage>,
-    used: String,
+    allocation: crate::graph::Allocation,
+    by_index: Grid,
     peer_id: String,
     keys: Vec<StoredKey>,
     keys_hint: String,
@@ -112,43 +134,123 @@ fn speed(scale: &Limit, text: &str) -> Result<Option<u64>, String> {
     Ok(speed)
 }
 
+fn port(text: &str) -> Result<u16, String> {
+    text.parse()
+        .ok()
+        .filter(|port| nova_core::TORRENT_PORTS.contains(port))
+        .ok_or("Choose a port from 1024 to 65534.".into())
+}
+
+fn allocation(
+    mut report: nova_core::replication::Report,
+    names: std::collections::HashMap<String, String>,
+    estimated: bool,
+) -> (crate::graph::Allocation, Grid) {
+    use crate::graph::{index_color, Allocation, SHARED};
+    let mut parts = Vec::new();
+    let mut rows = Vec::new();
+    let mut unassigned = report.used;
+    let budgets = if report.datasets.is_empty() {
+        None
+    } else {
+        report.datasets.iter().try_fold(0u64, |sum, item| sum.checked_add(item.policy.budget?))
+    };
+    report.datasets.sort_by_key(|item| std::cmp::Reverse(item.used));
+    for (i, item) in report.datasets.into_iter().enumerate() {
+        let name = names.get(&item.index_id).cloned().unwrap_or_else(|| "Unfollowed index".into());
+        rows.push([name, crate::view::short(&item.index_id).into(), space(item.used)]);
+        unassigned = unassigned.saturating_sub(item.used);
+        parts.push((item.used, index_color(i)));
+    }
+    if unassigned > 0 {
+        rows.push(["Shared or other storage".into(), String::new(), space(unassigned)]);
+        parts.push((unassigned, SHARED));
+    }
+    let mut grid = Grid::new(&[("Index", 0), ("Index ID", 142), ("Used", 110)], rows);
+    grid.colors = parts.iter().map(|p| p.1).collect();
+    (Allocation { parts, locations: None, budgets, estimated }, grid)
+}
+
 impl Settings {
     pub(super) fn load(node: Arc<Nova>, bus: Bus) -> Result<Self, String> {
         let usage = node.preservation_usage()?;
         // A full count fails while a drive is offline, which is when this window is needed.
-        let report = node.replication_snapshot()?;
+        let (report, estimated) = match node.preservation_breakdown() {
+            Ok(report) => (report, false),
+            Err(_) => (node.replication_snapshot()?, true),
+        };
         // A key that cannot be read is replaced or imported here, so it must not keep the window closed.
         let identity = node.peer_identity();
         let bandwidth = node.bandwidth()?;
-        let mut extensions = vec![];
+        let mut rows = vec![];
+        let mut network_settings = vec![];
+        let mut checks = vec![];
+        let mut add = |setting, label: &str, description: &str, on| {
+            rows.push([label.to_owned(), description.to_owned()]);
+            network_settings.push(setting);
+            checks.push(on);
+        };
+        add(
+            NetworkSetting::Private,
+            "Private peers only",
+            "Restrict connections to peers with your peering keys.",
+            node.private_peers_only()?,
+        );
+        add(
+            NetworkSetting::Estimate,
+            "Estimate active peers",
+            "Exchange summaries to estimate the network size.",
+            node.peer_estimation_enabled()?,
+        );
         for e in node.extensions()? {
-            extensions.push((e.id, None, e.name, e.enabled));
-            extensions.extend(e.options.iter().map(|o| (e.id, Some(o.id), o.label, o.value)));
+            let description = match e.id {
+                nova_core::BITTORRENT => "Fetch missing pieces from BitTorrent peers.",
+                nova_core::USENET => "Fetch articles from your Usenet provider over TLS.",
+                "ed2k" => "Queue an exact file hash in aMule.",
+                "ipfs" => "Retrieve a file by its content ID through Kubo.",
+                "dc" => "Queue a file by its Tiger Tree Hash in AirDC++.",
+                "http" => "Download verified files from web mirrors.",
+                "soulseek" => "Queue a specific user’s file through slskd.",
+                "gnutella2" => "Fetch a file by SHA-1 from configured peers.",
+                _ => e.description,
+            };
+            add(NetworkSetting::Bridge(e.id), e.name, description, e.enabled);
+            for o in e.options {
+                let description = match (e.id, o.id) {
+                    (nova_core::BITTORRENT, nova_core::SEED) => "Seed downloaded torrents while Nova runs.",
+                    (nova_core::BITTORRENT, nova_core::FORWARD) => "Let more BitTorrent peers connect to this device.",
+                    _ => o.description,
+                };
+                add(NetworkSetting::Option(e.id, o.id), o.label, description, o.value);
+            }
         }
+        let mut network = Grid::new(&[("Setting", 204), ("Description", 0)], rows);
+        network.check_height = Some(356);
         let scales = [Limit::storage(None), Limit::speed()];
         let values = Values {
             launch: system::launches(),
+            opens: system::Kind::ALL.map(|kind| system::opens(kind, node.directory())),
             downloads: node.download_locations()?,
             storage: usage.iter().map(|item| item.location.clone()).collect(),
             limit: scales[0].show(report.limit),
             bandwidth: [bandwidth.download, bandwidth.upload].map(|n| scales[1].show(n)),
-            estimate: node.peer_estimate().is_some(),
-            private: node.private_peers_only()?,
-            extensions,
+            network: checks,
+            port: node.torrent_port()?.to_string(),
             new_id_on_start: identity.as_ref().is_ok_and(|i| i.new_id_on_start),
         };
         let config = std::path::absolute(node.directory()).map_err(|e| e.to_string())?;
-        let count = report.datasets.len();
+        let names =
+            node.followed()?.into_iter().map(|i| (i.index_id, i.name)).collect::<std::collections::HashMap<_, _>>();
+        let (allocation, by_index) = allocation(report, names, estimated);
         let mut settings = Self {
+            network,
+            network_settings,
             system: node.default_downloads_dir(),
             config_text: config.to_string_lossy().into_owned(),
             config,
             usage,
-            used: format!(
-                "{} used across {count} {}",
-                size(report.used),
-                if count == 1 { "dataset" } else { "datasets" }
-            ),
+            allocation,
+            by_index,
             peer_id: identity.map_or_else(|e| e, |i| i.peer_id),
             keys: node.all_keys()?,
             keys_hint: keys::hint(&node),
@@ -174,7 +276,7 @@ impl Settings {
         });
         let storage = self.now.storage.iter().map(|item| {
             let used = match self.usage.iter().find(|u| u.location.path == item.path) {
-                Some(PreservationUsage { used: Some(n), .. }) => size(*n),
+                Some(PreservationUsage { used: Some(n), .. }) => space(*n),
                 Some(_) => "Offline".into(),
                 None => "New".into(),
             };
@@ -184,6 +286,8 @@ impl Settings {
         self.scales[0] = Limit::storage(
             self.now.storage.iter().filter_map(|item| nova_core::drive_size(&item.path)).reduce(u64::saturating_add),
         );
+        self.allocation.locations = self.now.storage.iter().try_fold(0u64, |sum, loc| sum.checked_add(loc.limit?));
+        self.scales[0].allocation = Some(Arc::new(self.allocation.clone()));
         self.lists = [
             Grid::new(&[("Default", 76), ("Alias", 132), ("Path", 0)], downloads),
             Grid::new(&[("Used", 98), ("Limit", 106), ("Path", 0)], storage),
@@ -260,21 +364,34 @@ impl Settings {
                 upload: speed(&self.scales[1], &now.bandwidth[1])?,
             })?;
         }
+        if now.port != was.port {
+            node.set_torrent_port(port(&now.port)?)?;
+        }
         if now.new_id_on_start != was.new_id_on_start {
             node.set_new_peer_id_on_start(now.new_id_on_start)?;
         }
-        if now.private != was.private {
-            node.set_private_peers_only(now.private)?;
+        let mut private = false;
+        for ((setting, &on), &before) in self.network_settings.iter().zip(&now.network).zip(&was.network) {
+            if matches!(setting, NetworkSetting::Private) {
+                private = on;
+            }
+            if on == before {
+                continue;
+            }
+            match setting {
+                NetworkSetting::Private => node.set_private_peers_only(on)?,
+                NetworkSetting::Estimate => node.set_peer_estimation(on)?,
+                NetworkSetting::Bridge(id) if !private => node.set_extension(id, on)?,
+                NetworkSetting::Bridge(_) => (),
+                NetworkSetting::Option(id, option) => node.set_option(id, option, on)?,
+            }
         }
-        if now.estimate != was.estimate {
-            node.set_peer_estimation(now.estimate)?;
-        }
-        for (new, old) in now.extensions.iter().zip(&was.extensions).filter(|(new, old)| new != old) {
-            match *new {
-                (id, Some(option), _, on) => node.set_option(id, option, on)?,
-                // Private peers only already turned it off.
-                (id, None, _, on) if !now.private => node.set_extension(id, on)?,
-                _ => debug_assert!(!old.3 || now.private),
+        // Last, as the user may have to go to the settings of the system for these.
+        for (i, kind) in system::Kind::ALL.into_iter().enumerate() {
+            let on = self.now.opens[i];
+            if on != self.saved.opens[i] {
+                system::set_opens(kind, on, self.node.directory())?;
+                self.saved.opens[i] = on;
             }
         }
         Ok(())
@@ -282,19 +399,23 @@ impl Settings {
 }
 
 impl Pages for Settings {
+    fn size(&self) -> (i32, i32) {
+        (888, 568)
+    }
+    fn margin(&self) -> i32 {
+        10
+    }
     fn names(&self) -> &'static [&'static str] {
         SECTIONS
     }
 
     fn hint(&self, section: usize) -> &str {
         match section {
-            GENERAL if cfg!(target_os = "macos") => "Nova then starts in the menu bar and shares your files.",
-            GENERAL => "Nova then starts in the tray and shares your files.",
+            GENERAL if cfg!(target_os = "macos") => "At startup, Nova opens in the menu bar and shares your files.",
+            GENERAL => "At startup, Nova opens in the tray and shares your files.",
             PRESERVATION => "A lower limit can remove volunteer copies.",
             BANDWIDTH => "All transfers share these limits.",
-            NETWORK => {
-                "Bridges contact external sources or queue files in local clients. Private peers only disables all bridges and the peer estimate."
-            }
+            NETWORK => "Private peers only pauses bridges and peer estimates. Seeding requires the BitTorrent bridge.",
             IDENTITY => "A new ID takes effect immediately. Your indexes and signing keys stay.",
             KEYS => &self.keys_hint,
             PREVIEWS => "A preview runs without network access and sees only the file that it shows.",
@@ -307,7 +428,11 @@ impl Pages for Settings {
         let list =
             |label, i: usize| Field::List(label, &self.lists[i], self.selected[i], if i >= 2 { 220 } else { 116 });
         match section {
-            GENERAL => vec![Field::Check(system::LAUNCH, now.launch)],
+            GENERAL => {
+                let opens = system::Kind::ALL.iter().zip(now.opens);
+                let opens = opens.map(|(kind, on)| Field::Check(kind.label(), on));
+                [Field::Check(system::LAUNCH, now.launch)].into_iter().chain(opens).collect()
+            }
             DOWNLOADS => vec![
                 list("Download locations", 0),
                 Field::Buttons(if now.downloads.len() == 1 { &[ADD, EDIT] } else { &[ADD, EDIT, DEFAULT, REMOVE] }),
@@ -315,22 +440,19 @@ impl Pages for Settings {
                 Field::Buttons(&[OPEN]),
             ],
             PRESERVATION => vec![
-                list("Preservation locations", 1),
+                Field::List("Preservation locations", &self.lists[1], self.selected[1], 92),
                 Field::Buttons(if now.storage.len() == 1 { &[ADD, EDIT] } else { &[ADD, EDIT, REMOVE] }),
                 Field::Limit("Limit for all locations", &now.limit, &self.scales[0]),
-                Field::Path("Storage", &self.used),
+                Field::List("Storage by index", &self.by_index, usize::MAX, 112),
             ],
             BANDWIDTH => vec![
                 Field::Limit("Download speed", &now.bandwidth[0], &self.scales[1]),
                 Field::Limit("Upload speed", &now.bandwidth[1], &self.scales[1]),
             ],
-            NETWORK => {
-                let extensions = now.extensions.iter().map(|e| Field::Check(e.2, e.3));
-                [Field::Check("Private peers only", now.private), Field::Check("Estimate active peers", now.estimate)]
-                    .into_iter()
-                    .chain(extensions)
-                    .collect()
-            }
+            NETWORK => vec![
+                Field::Checks("Network options", &self.network, &now.network),
+                Field::Text("BitTorrent port", &now.port),
+            ],
             IDENTITY => vec![
                 Field::Path("Peer ID", &self.peer_id),
                 Field::Buttons(&[NEW_ID]),
@@ -361,7 +483,10 @@ impl Pages for Settings {
             }
         };
         match section {
-            GENERAL => now.launch = on(0),
+            GENERAL => {
+                now.launch = on(0);
+                now.opens = [on(1), on(2), on(3)];
+            }
             DOWNLOADS => choose(0),
             PRESERVATION => {
                 choose(1);
@@ -369,10 +494,12 @@ impl Pages for Settings {
             }
             BANDWIDTH => now.bandwidth = [values[0].trim().to_owned(), values[1].trim().to_owned()],
             NETWORK => {
-                (now.private, now.estimate) = (on(0), on(1));
-                for (i, item) in now.extensions.iter_mut().enumerate() {
-                    item.3 = on(i + 2);
+                if values[0].len() == now.network.len() {
+                    for (on, bit) in now.network.iter_mut().zip(values[0].bytes()) {
+                        *on = bit == b'1';
+                    }
                 }
+                now.port = values[1].trim().to_owned();
             }
             IDENTITY => now.new_id_on_start = on(2),
             PREVIEWS => choose(3),
@@ -449,6 +576,12 @@ impl Pages for Settings {
             if let Err(e) = speed(&self.scales[1], text) {
                 ui.alert("Bandwidth", &e);
                 return Err(BANDWIDTH);
+            }
+        }
+        if self.now.port != self.saved.port {
+            if let Err(e) = port(&self.now.port) {
+                ui.alert("BitTorrent port", &e);
+                return Err(NETWORK);
             }
         }
         let storage = &self.now.storage;

@@ -4,6 +4,17 @@ use nova_core::query::{bytes, is_date, tokens, FieldType, Query, Schema};
 use nova_core::semantic::{expand, is_iri, PREFIXES};
 use nova_core::SearchField;
 
+pub const KEYWORDS_HINT: &str = "Enter keywords or a query (optional)";
+pub const FIELD_HINT: &str = "Choose or type a field";
+pub const VALUE_HINT: &str = "Choose or type a value";
+pub const NOTE: &str = "All filters must match. Blank values are ignored.";
+
+/// Typing a field's query key offers the same choices as picking its display name.
+pub fn typed_field(picks: &Picks, text: &str) -> Option<usize> {
+    let name = text.trim();
+    picks.options().iter().position(|p| p.label.eq_ignore_ascii_case(name) || p.key == name)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Takes {
     Text,
@@ -54,7 +65,8 @@ pub fn example(kind: usize) -> &'static str {
         Takes::Size => "700 MB",
         Takes::Date => "2026-01-31",
         Takes::Reference => "https://… or nova:…",
-        Takes::Text | Takes::Answer => "",
+        Takes::Text => "Enter a value",
+        Takes::Answer => "",
     }
 }
 

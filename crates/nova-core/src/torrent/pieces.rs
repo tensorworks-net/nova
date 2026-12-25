@@ -22,10 +22,12 @@ pub(crate) struct Swarm {
 }
 
 pub(crate) struct Layout {
+    pub name: String,
     pub unit: u64,
-    hashes: PieceHashes,
-    offsets: Vec<(u64, u64, bool)>,
-    total: u64,
+    pub hashes: PieceHashes,
+    /// Where each file starts and ends, and whether it is padding.
+    pub offsets: Vec<(u64, u64, bool)>,
+    pub total: u64,
     pub private: bool,
     managed: bool,
 }
@@ -66,7 +68,15 @@ impl Layout {
             })
             .collect();
         let managed = !v2 && (!cfg!(windows) || parsed.files.iter().all(|f| windows_path(&f.path)));
-        Ok(Self { unit: parsed.piece_length, hashes: parsed.pieces, offsets, total, private: parsed.private, managed })
+        Ok(Self {
+            name: parsed.name,
+            unit: parsed.piece_length,
+            hashes: parsed.pieces,
+            offsets,
+            total,
+            private: parsed.private,
+            managed,
+        })
     }
     pub fn interval(&self, file: u64, size: u64) -> Result<Range<u64>, String> {
         let &(start, end, padding) =
@@ -206,6 +216,12 @@ pub(crate) fn publish(
         }
         let info = store.get(&root).map_err(err)?.ok_or("Missing torrent dictionary")?;
         let layout = Layout::parse(&info, t)?;
+        if layout.private {
+            return Err(format!(
+                "“{}” is a private torrent, which may only be shared through its own tracker. Remove it from this index to publish.",
+                layout.name
+            ));
+        }
         let hint = protocol::encode(&Hint::Torrent(layout.swarm(t)))?;
         let hint_size = hint.len() as u64;
         let hint = protocol::put(store, &hint)?;
@@ -228,9 +244,13 @@ pub(crate) fn publish(
 
 pub(crate) struct Download {
     source: TorrentSource,
+    /// The source with the trackers that only this device knows.
+    pub full: TorrentSource,
     pub layout: Layout,
     pub info: Vec<u8>,
     client: Option<Client>,
+    /// The torrent in the BitTorrent client, once a file has to come from there.
+    pub managed: Option<super::Managed>,
 }
 
 impl Download {
@@ -248,27 +268,49 @@ impl Download {
         }) {
             let (layout, info) = super::fetch_layout(&mut node.fetcher().cancellable(cancel), &node.files, t)?;
             let info = if matches!(layout.hashes, PieceHashes::Sha1(_)) { info } else { Vec::new() };
-            *batch = Some(Self { source: t.clone(), layout, info, client: None });
+            let full = super::ledger::with_trackers(node.directory(), t);
+            *batch = Some(Self { source: t.clone(), full, layout, info, client: None, managed: None });
         }
         Ok(batch.as_mut().unwrap())
     }
+
+    /// Whether the client has a part of this file.
+    pub fn has_begun(&self, file: &crate::FileEntry) -> bool {
+        let source = file.source.as_ref().and_then(|s| crate::entry::Source::from_json(s).ok());
+        let t = source.as_ref().and_then(crate::entry::Source::torrent);
+        t.filter(|t| t.infohash == self.source.infohash)
+            .and_then(|t| self.managed.as_ref()?.has_begun(t.file?).then_some(()))
+            .is_some()
+    }
+
+    /// Let go of what holds the token of an interrupted download.
+    pub fn interrupt(&mut self) {
+        self.client = None;
+        if let Some(managed) = &self.managed {
+            managed.release();
+        }
+    }
 }
+
+/// Pieces that are asked for ahead of the one that a file needs next.
+const PLAN: usize = 512;
 
 pub(crate) fn restore(
     node: &crate::Nova,
     download: &mut Download,
     t: &TorrentSource,
     file: &crate::FileEntry,
+    next: &dyn Fn() -> Vec<super::Member>,
     cancel: &crate::DownloadCancel,
     progress: &mut (dyn FnMut(&'static str, u64, Option<crate::BlockMap>) + Send),
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<Option<Hash>, String> {
     use crate::{bridges::Provider, net::Fetcher, BlockMap};
     use std::{
         fs,
         io::{Seek, SeekFrom, Write},
     };
-    let Download { layout, client: swarm, .. } = download;
-    let layout = &*layout;
+    let Download { layout, client: swarm, managed: joined, full, .. } = download;
+    let (layout, joined) = (&*layout, joined.is_some());
     let number = t.file()?;
     let span = layout.interval(number, file.size)?;
     let pieces = layout.indices(&span);
@@ -277,22 +319,22 @@ pub(crate) fn restore(
     map.unit = layout.unit;
     map.torrent = true;
     map.total = count;
-    let key = format!("{}-{}.pieces", hex::encode(&t.info_root), number);
-    let path = node.directory().join("files").join(key);
+    let path = staged(node, t, number);
     let mut output =
         fs::File::options().create(true).truncate(false).read(true).write(true).open(&path).map_err(err)?;
     output.try_lock().map_err(|_| "Another download of this file is running")?;
     let saved = output.metadata().map_err(err)?.len().min(file.size);
     let mut sum = blake3::Hasher::new();
     let mut done = 0;
-    let peers = node.addresses();
+    // Only the peers of its own trackers may know of a private torrent.
+    let peers = if layout.private { vec![] } else { node.addresses() };
     // A managed session may wait indefinitely for peers. With another
     // bridge available, sample the swarm with the bounded piece client.
     let mirror = file.mirror_bridges().iter().any(|&id| {
         crate::extensions::is_enabled(node.directory(), id)
             && (id != crate::USENET || std::env::var_os("NOVA_NNTP_HOST").is_some())
     });
-    let managed = layout.managed && !mirror;
+    let managed = layout.managed && (joined || !mirror);
     let lanes = count.min((MAX_BLOCK / layout.unit).clamp(1, 4));
     let mut via = "Nova pieces";
     let complete = std::thread::scope(|scope| -> Result<bool, String> {
@@ -324,8 +366,10 @@ pub(crate) fn restore(
                 }
             });
         }
-        let mut retry = node.fetcher().cancellable(cancel);
-        for (j, i) in pieces.enumerate() {
+        let retry = if layout.private { Fetcher::new(node.files.clone(), vec![]) } else { node.fetcher() };
+        let mut retry = retry.cancellable(cancel);
+        let mut planned = false;
+        for (j, i) in pieces.clone().enumerate() {
             let (reuse, mut data) = workers[j % workers.len()].recv().map_err(err)?;
             crate::transfers::check_cancel(cancel)?;
             let block = layout.block(i);
@@ -344,21 +388,25 @@ pub(crate) fn restore(
                         "Missing verified piece {i}. Enable the BitTorrent bridge or retry when Nova peers return."
                     ));
                 }
-                None if managed
-                    && done == 0
-                    && (crate::extensions::option(node.directory(), crate::BITTORRENT, crate::SEED)
-                        || (peers.is_empty() && !node.directory().join("replicas").is_dir())) =>
-                {
-                    return Ok(false)
-                }
+                // The client takes pieces of all files from many peers at once.
+                None if managed && (joined || done == 0) => return Ok(false),
                 None => {
                     via = "Nova + BitTorrent";
-                    if swarm.is_none() {
-                        *swarm = Some(Client::cancellable(node.directory(), layout.swarm(t), cancel.clone())?);
+                    if swarm.as_ref().is_none_or(|client| client.is_spent()) {
+                        *swarm = Some(Client::cancellable(node.directory(), layout.swarm(full), cancel.clone())?);
                     }
-                    match swarm.as_mut().unwrap().fetch(i, &block) {
+                    let client = swarm.as_mut().unwrap();
+                    if !managed && !planned && !client.expects(i, PLAN / 4) {
+                        // Also the files that follow, as small ones take longer to ask for than to get.
+                        let after = next().into_iter().filter(|m| m.file as u64 != number);
+                        let after = after.filter_map(|m| layout.interval(m.file as u64, m.size).ok());
+                        let after = after.flat_map(|span| layout.indices(&span));
+                        client.expect((i..pieces.end).chain(after).take(PLAN).map(|i| (i, layout.block(i))));
+                        planned = true;
+                    }
+                    match client.fetch(i, &block) {
                         Ok(data) => data,
-                        Err(_) if managed && done == 0 => return Ok(false),
+                        Err(_) if managed => return Ok(false),
                         Err(e) => return Err(e),
                     }
                 }
@@ -389,7 +437,14 @@ pub(crate) fn restore(
     output.set_len(done).map_err(err)?;
     output.sync_all().map_err(err)?;
     drop(output);
-    let stored = node.files.finish_download(&path, &root, cancel)?;
-    layout.remember(node.directory(), [(root, span)]);
-    Ok(Some(stored))
+    node.files.finish_download(&path, &root, cancel)?;
+    if !layout.private {
+        layout.remember(node.directory(), [(root, span)]);
+    }
+    Ok(Some(root))
+}
+
+/// Where the pieces of a file are put together that do not come from the client.
+pub(crate) fn staged(node: &crate::Nova, t: &TorrentSource, file: u64) -> std::path::PathBuf {
+    node.directory().join("files").join(format!("{}-{file}.pieces", hex::encode(&t.info_root)))
 }

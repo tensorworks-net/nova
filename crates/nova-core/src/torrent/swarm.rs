@@ -5,22 +5,44 @@ use crate::{
     throttle::Limits,
     BITTORRENT,
 };
-use futures::{stream, StreamExt};
+use futures::{
+    future::BoxFuture,
+    stream::{self, FuturesUnordered},
+    StreamExt,
+};
 use librqbit::dht::{DhtBuilder, Id20};
 use librqbit_tracker_comms::{TorrentStatsProvider, TrackerComms, TrackerCommsStats, UdpTrackerClient};
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     time::timeout,
 };
 
+pub(super) const HELLO: &[u8; 20] = b"\x13BitTorrent protocol";
 const REQUEST: usize = 16384;
+/// Requests that a peer has to work on at a time. Most clients take 250.
+const WINDOW: usize = 128;
+/// How long a peer may send nothing.
+const STALL: Duration = Duration::from_secs(15);
+/// What one peer is asked for together. It grows for peers that need less than `QUICK` for it.
+const BATCH: u64 = 1024 * 1024;
+const LARGE: u64 = 16 * 1024 * 1024;
+const QUICK: Duration = Duration::from_secs(3);
+const DAMAGED: &str = "Damaged piece";
+/// How often to look for peers again after all connections were lost.
+const RETRIES: u32 = 4;
+/// When another peer is asked for the piece that is needed next.
+const LATE: Duration = Duration::from_secs(4);
+/// Data that may be ahead of the piece that is needed next.
+const AHEAD: u64 = 64 * 1024 * 1024;
 const MAX_PEERS: usize = 8;
 /// Most addresses in a swarm do not answer, so many are tried at the same time.
 const CANDIDATES: usize = 96;
@@ -29,9 +51,11 @@ const INTERESTED: &[u8] = &[0, 0, 0, 1, 2];
 
 struct Peer {
     tcp: TcpStream,
+    id: [u8; 20],
     bits: Option<Vec<u8>>,
     unchoked: bool,
     limits: Arc<Limits>,
+    batch: u64,
 }
 impl Peer {
     fn has(&self, index: u32) -> bool {
@@ -43,7 +67,7 @@ impl Peer {
         let mut tcp = TcpStream::connect(addr).await.map_err(err)?;
         tcp.set_nodelay(true).map_err(err)?;
         let mut hello = [0u8; 68];
-        hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        hello[..20].copy_from_slice(HELLO);
         // BEP 52 truncates the routing hash only.
         hello[28..48].copy_from_slice(&swarm.infohash[..20]);
         hello[48..].copy_from_slice(id);
@@ -54,7 +78,8 @@ impl Peer {
             return Err("Wrong swarm".into());
         }
         tcp.write_all(INTERESTED).await.map_err(err)?;
-        let mut peer = Self { tcp, bits: None, unchoked: false, limits };
+        let mut peer =
+            Self { tcp, id: reply[48..].try_into().map_err(err)?, bits: None, unchoked: false, limits, batch: BATCH };
         for _ in 0..64 {
             let msg = peer.message().await?;
             if peer.control(&msg)? && peer.unchoked {
@@ -70,7 +95,7 @@ impl Peer {
         }
         let mut msg = vec![0; len];
         self.tcp.read_exact(&mut msg).await.map_err(err)?;
-        tokio::time::sleep(self.limits.down().spend(len)).await;
+        self.limits.down().pay(len).await;
         if msg.first() == Some(&21) {
             if msg.len() != 53 {
                 return Err("Invalid hash request".into());
@@ -98,23 +123,35 @@ impl Peer {
         }
         Ok(true)
     }
-    async fn piece(&mut self, index: u32, size: usize) -> Result<Vec<u8>, String> {
-        let mut bytes = vec![0; size];
-        let mut seen = vec![false; size.div_ceil(REQUEST)];
-        let (mut sent, mut done, mut controls) = (0usize, 0, 0);
-        while done < seen.len() {
-            while sent < seen.len() && sent < done + 16 {
-                let offset = sent * REQUEST;
-                let mut msg = [0u8; 17];
-                msg[3] = 13;
-                msg[4] = 6;
-                msg[5..9].copy_from_slice(&index.to_be_bytes());
-                msg[9..13].copy_from_slice(&(offset as u32).to_be_bytes());
-                msg[13..].copy_from_slice(&((size - offset).min(REQUEST) as u32).to_be_bytes());
-                self.tcp.write_all(&msg).await.map_err(err)?;
+    /// Get pieces without waiting for one before asking for the next. Each is passed on once it was checked.
+    async fn pieces(&mut self, wanted: &[(u64, Block)], done: &UnboundedSender<Piece>) -> Result<(), String> {
+        // How much is missing of each piece, and what arrived of it.
+        let mut pieces: Vec<_> = wanted.iter().map(|(_, b)| (b.size as usize, vec![])).collect();
+        let blocks: Vec<_> = wanted
+            .iter()
+            .enumerate()
+            .flat_map(|(n, (_, b))| (0..b.size as usize).step_by(REQUEST).map(move |offset| (n, offset)))
+            .collect();
+        let mut seen = vec![false; blocks.len()];
+        // All blocks before the first have arrived.
+        let (mut sent, mut count, mut first, mut controls) = (0usize, 0, 0, 0);
+        while count < blocks.len() {
+            let mut requests = vec![];
+            while sent < blocks.len() && sent < count + WINDOW {
+                let (n, offset) = blocks[sent];
+                let (index, size) = (wanted[n].0 as u32, wanted[n].1.size as usize);
+                requests.extend([0, 0, 0, 13, 6]);
+                for field in [index, offset as u32, (size - offset).min(REQUEST) as u32] {
+                    requests.extend(field.to_be_bytes());
+                }
                 sent += 1;
             }
-            let msg = self.message().await?;
+            let limited = self.limits.down().rate().map_or(0, |n| 4 * (WINDOW * REQUEST) as u64 / n);
+            let msg = timeout(STALL + Duration::from_secs(limited), async {
+                self.tcp.write_all(&requests).await.map_err(err)?;
+                self.message().await
+            });
+            let msg = msg.await.map_err(err)??;
             if self.control(&msg)? {
                 controls += 1;
                 if controls > 256 || !self.unchoked {
@@ -122,21 +159,44 @@ impl Peer {
                 }
                 continue;
             }
-            if msg.len() < 9 || msg[1..5] != index.to_be_bytes() {
+            if msg.len() < 9 {
                 return Err("Unexpected piece".into());
             }
-            let offset = u32::from_be_bytes(msg[5..9].try_into().unwrap()) as usize;
-            let n = offset / REQUEST;
-            if !offset.is_multiple_of(REQUEST) || n >= sent || seen[n] || msg.len() - 9 != (size - offset).min(REQUEST)
-            {
+            controls = 0;
+            let field = |i: usize| u32::from_be_bytes(msg[i..i + 4].try_into().unwrap());
+            let (index, offset) = (field(1), field(5) as usize);
+            let block = (first..sent).find(|&b| (wanted[blocks[b].0].0 as u32, blocks[b].1) == (index, offset));
+            let block = block.filter(|&b| !seen[b]).ok_or("Unexpected piece")?;
+            seen[block] = true;
+            while seen.get(first) == Some(&true) {
+                first += 1;
+            }
+            let n = blocks[block].0;
+            let (ordinal, expected) = &wanted[n];
+            let (left, data) = &mut pieces[n];
+            data.resize(expected.size as usize, 0);
+            let end = data.len().min(offset + REQUEST);
+            if msg.len() - 9 != end - offset {
                 return Err("Invalid piece fragment".into());
             }
-            bytes[offset..offset + msg.len() - 9].copy_from_slice(&msg[9..]);
-            seen[n] = true;
-            done += 1;
+            data[offset..end].copy_from_slice(&msg[9..]);
+            *left -= end - offset;
+            if *left == 0 {
+                if !expected.verifies(data) {
+                    return Err(DAMAGED.into());
+                }
+                let _ = done.send((*ordinal, std::mem::take(data)));
+            }
+            count += 1;
         }
-        Ok(bytes)
+        Ok(())
     }
+}
+
+/// How long to wait before a peer is called. One that has both kinds of addresses gets two calls. If their greetings
+/// cross, both sides can see a duplicate in either, and none is left.
+pub(super) fn turn(peer: SocketAddr) -> Duration {
+    Duration::from_secs(if peer.ip().to_canonical().is_ipv6() { 2 } else { 0 })
 }
 
 // Treat tracker addresses as untrusted even in signed hints.
@@ -161,15 +221,50 @@ pub(crate) fn public(addr: SocketAddr) -> bool {
     }
 }
 
-async fn tracker(text: &str) -> Option<(url::Url, SocketAddr)> {
+pub(super) async fn tracker(text: &str) -> Option<(url::Url, SocketAddr)> {
     let url = url::Url::parse(text).ok()?;
     if !matches!(url.scheme(), "http" | "https" | "udp") || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    let host = (url.host_str()?, url.port_or_known_default()?);
-    let addrs = timeout(Duration::from_millis(700), tokio::net::lookup_host(host)).await.ok()?.ok()?;
+    let port = url.port_or_known_default()?;
+    let addrs: Vec<_> = match url.host()? {
+        url::Host::Ipv4(ip) => vec![(ip, port).into()],
+        url::Host::Ipv6(ip) => vec![(ip, port).into()],
+        url::Host::Domain(name) => {
+            timeout(Duration::from_secs(3), tokio::net::lookup_host((name, port))).await.ok()?.ok()?.collect()
+        }
+    };
     let addr = addrs.into_iter().find(|a| public(*a))?;
     Some((url, addr))
+}
+
+/// Looks up only addresses on the internet, also when the name of a tracker gets another one later.
+struct Public;
+
+impl reqwest::dns::Resolve for Public {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 1)).await?;
+            let found: Vec<_> = found.filter(|a| public(*a)).map(|a| SocketAddr::new(a.ip(), 0)).collect();
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// A client for trackers that stays in use.
+pub(super) fn http() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let build = || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(Public))
+            .user_agent(concat!("Nova/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(err)
+    };
+    CLIENT.get_or_init(build).clone()
 }
 
 pub(super) async fn public_trackers(trackers: &[String]) -> Vec<String> {
@@ -188,11 +283,12 @@ async fn http_peers(
     mut url: url::Url,
     hash: [u8; 20],
     id: [u8; 20],
+    port: u16,
     left: u64,
 ) -> Option<Vec<SocketAddr>> {
     let escape = |b: [u8; 20]| b.iter().map(|v| format!("%{v:02X}")).collect::<String>();
     let original = url.query().map(|q| format!("&{q}")).unwrap_or_default();
-    url.set_query(Some(&format!("info_hash={}&peer_id={}&port=4240&uploaded=0&downloaded=0&left={left}&compact=1&numwant=40&event=started{original}",escape(hash),escape(id))));
+    url.set_query(Some(&format!("info_hash={}&peer_id={}&port={port}&uploaded=0&downloaded=0&left={left}&compact=1&numwant=40&event=started{original}",escape(hash),escape(id))));
     let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
     let mut bytes = vec![];
     while let Some(chunk) = response.chunk().await.ok()? {
@@ -225,7 +321,9 @@ impl TorrentStatsProvider for Incomplete {
 }
 #[cfg(test)]
 thread_local! { pub(crate) static TEST_PEER: std::cell::Cell<Option<SocketAddr>> = const {std::cell::Cell::new(None)}; }
-async fn discover(swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<Vec<Peer>, String> {
+async fn discover(base: &Path, swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<Vec<Peer>, String> {
+    // Where the seeder listens, which may have the torrent later.
+    let port = super::port(base)?;
     #[cfg(test)]
     if let Some(addr) = TEST_PEER.get() {
         return Ok(vec![timeout(Duration::from_secs(4), Peer::connect(addr, swarm, &id, limits.clone()))
@@ -252,7 +350,7 @@ async fn discover(swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<V
     }
     let client = client.timeout(Duration::from_secs(6)).build().map_err(err)?;
     for url in http {
-        let rx = stream::once(http_peers(client.clone(), url, hash.0, id, swarm.total))
+        let rx = stream::once(http_peers(client.clone(), url, hash.0, id, port, swarm.total))
             .flat_map(|v| stream::iter(v.unwrap_or_default()))
             .boxed();
         sources.push(rx);
@@ -267,7 +365,7 @@ async fn discover(swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<V
                 trackers,
                 Box::new(Incomplete(swarm.total)),
                 None,
-                4240,
+                port,
                 client,
                 udp,
             ) {
@@ -287,7 +385,10 @@ async fn discover(swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<V
         .take(256)
         .filter_map(|addr| futures::future::ready((public(addr) && seen.insert(addr)).then_some(addr)))
         .take(CANDIDATES)
-        .map(|addr| timeout(Duration::from_secs(5), Peer::connect(addr, swarm, &id, limits.clone())))
+        .map(|addr| async move {
+            tokio::time::sleep(turn(addr)).await;
+            timeout(Duration::from_secs(5), Peer::connect(addr, swarm, &id, limits.clone())).await
+        })
         .buffer_unordered(DIALS);
     tokio::pin!(incoming);
     let mut peers = vec![];
@@ -297,7 +398,10 @@ async fn discover(swarm: &Swarm, id: [u8; 20], limits: &Arc<Limits>) -> Result<V
             if peers.is_empty() { until } else { until.min(tokio::time::Instant::now() + Duration::from_millis(250)) };
         let Ok(Some(result)) = tokio::time::timeout_at(wait, incoming.next()).await else { break };
         if let Ok(Ok(peer)) = result {
-            peers.push(peer);
+            // One that has several addresses would close the other connections.
+            if peers.iter().all(|p: &Peer| p.id != peer.id) {
+                peers.push(peer);
+            }
         }
     }
     Ok(peers)
@@ -319,14 +423,32 @@ async fn enabled<T>(
     Err("BitTorrent is disabled".into())
 }
 
+type Batch = Vec<(u64, Block)>;
+type Piece = (u64, Vec<u8>);
+
 pub(crate) struct Client {
     cancel: crate::DownloadCancel,
     base: PathBuf,
-    rt: tokio::runtime::Runtime,
+    /// Peers that have nothing to do.
     peers: Vec<Peer>,
+    /// Peers that get some pieces. One that fails does not come back.
+    busy: FuturesUnordered<BoxFuture<'static, (Result<Peer, String>, Batch)>>,
+    /// Pieces on their way, with their size and when they were asked for.
+    flying: HashMap<u64, (u64, Instant)>,
+    arrived: (UnboundedSender<Piece>, UnboundedReceiver<Piece>),
+    /// Pieces to get before they are asked for, in this order.
+    plan: VecDeque<(u64, Block)>,
+    ready: HashMap<u64, Vec<u8>>,
+    found: Instant,
+    swarm: Swarm,
+    /// Connections were lost, so peers may be there again.
+    lost: bool,
+    retries: u32,
     total: u64,
     unit: u64,
     v2: bool,
+    // The last field, as the others use it until they are dropped.
+    rt: Arc<tokio::runtime::Runtime>,
 }
 impl Client {
     pub fn new(base: &Path, swarm: Swarm) -> Result<Self, String> {
@@ -345,21 +467,53 @@ impl Client {
             return Err("Invalid swarm hint".into());
         }
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(err)?;
-        let peers = rt.block_on(enabled(base, &cancel, discover(&swarm, rand::random(), &Limits::of(base))))?;
-        Ok(Self { base: base.into(), rt, peers, total: swarm.total, unit: swarm.unit, v2, cancel })
+        let peers = rt.block_on(enabled(base, &cancel, discover(base, &swarm, super::peer_id(), &Limits::of(base))))?;
+        Ok(Self {
+            cancel,
+            base: base.into(),
+            peers,
+            busy: FuturesUnordered::new(),
+            flying: HashMap::new(),
+            arrived: unbounded_channel(),
+            plan: VecDeque::new(),
+            ready: HashMap::new(),
+            found: Instant::now(),
+            total: swarm.total,
+            unit: swarm.unit,
+            swarm,
+            lost: false,
+            retries: 0,
+            v2,
+            rt: Arc::new(rt),
+        })
     }
 }
-impl crate::bridges::Provider for Client {
-    fn observed(&self, ordinal: u64) -> Option<usize> {
-        let index = u32::try_from(ordinal).ok()?;
-        let mut reports = self.peers.iter().filter(|p| p.bits.is_some()).peekable();
-        reports.peek()?;
-        Some(reports.filter(|p| p.has(index)).count())
+impl Client {
+    /// Get these pieces next, as far ahead as memory allows. Others are forgotten.
+    pub fn expect(&mut self, pieces: impl Iterator<Item = (u64, Block)>) {
+        let mut all = HashSet::new();
+        self.plan = pieces
+            .filter(|(i, block)| {
+                let known = self.ready.contains_key(i) || self.flying.contains_key(i);
+                all.insert(*i) && !known && self.check(*i, block).is_ok()
+            })
+            .collect();
+        // What nobody wants any more would take up the memory.
+        self.ready.retain(|i, _| all.contains(i));
     }
-    fn exhausted(&self) -> bool {
-        self.peers.is_empty()
+
+    /// Whether a piece is on its way with enough others after it.
+    pub fn expects(&self, ordinal: u64, more: usize) -> bool {
+        self.plan.len() >= more && (self.ready.contains_key(&ordinal) || self.flying.contains_key(&ordinal))
     }
-    fn fetch(&mut self, ordinal: u64, block: &Block) -> Result<Vec<u8>, String> {
+
+    /// Whether to look for peers again. A swarm without any is not asked all the time.
+    pub fn is_spent(&self) -> bool {
+        use crate::bridges::Provider;
+        self.exhausted() && self.found.elapsed() > Duration::from_secs(60)
+    }
+
+    fn check(&self, ordinal: u64, block: &Block) -> Result<u32, String> {
         let index = u32::try_from(ordinal).map_err(err)?;
         if ordinal >= self.total.div_ceil(self.unit) {
             return Err("Invalid piece index".into());
@@ -376,25 +530,133 @@ impl crate::bridges::Provider for Client {
         if invalid {
             return Err("Invalid piece".into());
         }
-        let peers = &mut self.peers;
-        self.rt.block_on(enabled(&self.base, &self.cancel, async {
-            let mut i = 0;
-            while i < peers.len() {
-                if !peers[i].has(index) {
-                    i += 1;
-                    continue;
+        Ok(index)
+    }
+
+    /// Give a peer some pieces to get.
+    fn ask(&mut self, peer: usize, batch: Batch) {
+        let mut peer = self.peers.swap_remove(peer);
+        let begun = Instant::now();
+        self.flying.extend(batch.iter().map(|(i, block)| (*i, (block.size, begun))));
+        let done = self.arrived.0.clone();
+        self.busy.push(Box::pin(async move {
+            if let Err(e) = peer.pieces(&batch, &done).await {
+                return (Err(e), batch);
+            }
+            if begun.elapsed() < QUICK {
+                peer.batch = (peer.batch * 2).min(LARGE);
+            } else if begun.elapsed() > QUICK * 3 {
+                peer.batch = (peer.batch / 2).max(BATCH);
+            }
+            (Ok(peer), batch)
+        }));
+    }
+
+    /// Give all idle peers something from the plan. The piece that is needed now has room in any case.
+    fn assign(&mut self, needed: u64) {
+        let flying = self.flying.values().map(|(size, _)| *size);
+        let mut ahead = self.ready.values().map(|d| d.len() as u64).chain(flying).sum::<u64>();
+        for peer in (0..self.peers.len()).rev() {
+            let most = self.peers[peer].batch;
+            let (mut batch, mut size, mut skipped) = (vec![], 0, 0);
+            while let Some((i, block)) = self.plan.get(skipped) {
+                let full = ahead + block.size > AHEAD && *i != needed;
+                if size > 0 && size + block.size > most || full || skipped > 64 {
+                    break;
                 }
-                let limited = peers[i].limits.down().rate().map_or(0, |n| 4 * block.size / n);
-                let wait = Duration::from_secs(10 + block.size / 262144 + limited);
-                if let Ok(Ok(data)) = timeout(wait, peers[i].piece(index, block.size as usize)).await {
-                    if block.verifies(&data) {
-                        return Ok(data);
+                if self.peers[peer].has(*i as u32) {
+                    (size, ahead) = (size + block.size, ahead + block.size);
+                    batch.extend(self.plan.remove(skipped));
+                } else {
+                    skipped += 1;
+                }
+            }
+            if !batch.is_empty() {
+                self.ask(peer, batch);
+            }
+        }
+    }
+
+    fn keep(&mut self, (ordinal, data): Piece) {
+        // It can arrive twice.
+        self.retries = 0;
+        if self.flying.remove(&ordinal).is_some() {
+            self.ready.insert(ordinal, data);
+        }
+    }
+
+    async fn get(&mut self, ordinal: u64, block: &Block) -> Result<Vec<u8>, String> {
+        loop {
+            while let Ok(piece) = self.arrived.1.try_recv() {
+                self.keep(piece);
+            }
+            if let Some(data) = self.ready.remove(&ordinal) {
+                return Ok(data);
+            }
+            match self.flying.get(&ordinal) {
+                // It goes out together with those after it.
+                None if self.plan.front().is_none_or(|(i, _)| *i != ordinal) => {
+                    self.plan.retain(|(i, _)| *i != ordinal);
+                    self.plan.push_front((ordinal, block.clone()));
+                }
+                Some((_, begun)) if begun.elapsed() > LATE => {
+                    if let Some(peer) = self.peers.iter().position(|p| p.has(ordinal as u32)) {
+                        self.ask(peer, vec![(ordinal, block.clone())]);
                     }
                 }
-                peers.swap_remove(i);
+                _ => (),
             }
-            Err("No verified copy of this piece on Nova or sampled swarm peers".into())
-        }))
+            self.assign(ordinal);
+            if self.busy.is_empty() {
+                self.plan.retain(|(i, _)| *i != ordinal);
+                if self.lost && self.retries < RETRIES {
+                    tokio::time::sleep(Duration::from_secs(1 << self.retries)).await;
+                    self.retries += 1;
+                    let id = super::peer_id();
+                    self.peers =
+                        discover(&self.base, &self.swarm, id, &Limits::of(&self.base)).await.unwrap_or_default();
+                    self.found = Instant::now();
+                    continue;
+                }
+                return Err("No verified copy of this piece on Nova or sampled swarm peers".into());
+            }
+            tokio::select! {
+                Some(piece) = self.arrived.1.recv() => self.keep(piece),
+                Some((peer, batch)) = self.busy.next() => {
+                    while let Ok(piece) = self.arrived.1.try_recv() {
+                        self.keep(piece);
+                    }
+                    if let Err(e) = &peer {
+                        self.lost |= e != DAMAGED;
+                        // Others may have what it still owes.
+                        for piece in batch.into_iter().rev() {
+                            if self.flying.remove(&piece.0).is_some() && piece.0 != ordinal {
+                                self.plan.push_front(piece);
+                            }
+                        }
+                    }
+                    self.peers.extend(peer);
+                }
+                _ = tokio::time::sleep(LATE) => (),
+            }
+        }
+    }
+}
+impl crate::bridges::Provider for Client {
+    fn observed(&self, ordinal: u64) -> Option<usize> {
+        let index = u32::try_from(ordinal).ok()?;
+        let mut reports = self.peers.iter().filter(|p| p.bits.is_some()).peekable();
+        reports.peek()?;
+        Some(reports.filter(|p| p.has(index)).count())
+    }
+    fn exhausted(&self) -> bool {
+        self.peers.is_empty() && self.busy.is_empty()
+    }
+    fn fetch(&mut self, ordinal: u64, block: &Block) -> Result<Vec<u8>, String> {
+        self.check(ordinal, block)?;
+        let (base, cancel, rt) = (self.base.clone(), self.cancel.clone(), self.rt.clone());
+        // It has one thread, so peers only go on while someone waits for a piece.
+        rt.block_on(enabled(&base, &cancel, self.get(ordinal, block)))
     }
 }
 
@@ -425,8 +687,9 @@ async fn managed_client_only_gets_public_trackers() {
         "not a url",
     ];
     let mut list = hostile.map(String::from).to_vec();
-    list.push("udp://1.1.1.1:6969/announce".into());
-    assert_eq!(public_trackers(&list).await, ["udp://1.1.1.1:6969/announce"]);
+    let good = ["udp://1.1.1.1:6969/announce", "http://[2606:4700:4700::1111]:80/announce"];
+    list.extend(good.map(String::from));
+    assert_eq!(public_trackers(&list).await, [good[0], "http://[2606:4700:4700::1111]/announce"]);
 }
 
 #[tokio::test]
@@ -450,7 +713,7 @@ async fn compact_tracker_is_bounded_and_preserves_binary_ids() {
             tcp.write_all(&reply).await.unwrap();
         });
         let answer =
-            http_peers(reqwest::Client::builder().no_proxy().build().unwrap(), url, [255; 20], [1; 20], 123).await;
+            http_peers(reqwest::Client::builder().no_proxy().build().unwrap(), url, [255; 20], [1; 20], 1, 123).await;
         server.await.unwrap();
         if oversized {
             assert!(answer.is_none());

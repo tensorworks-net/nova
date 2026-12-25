@@ -286,7 +286,8 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        b.set_peer_estimation(true).unwrap();
+        assert!(a.peer_estimate().is_some());
+        a.set_peer_estimation(false).unwrap();
         b.connect_with(DiscoveryConfig { no_lan: true, bootstrap: vec![seed], ..Default::default() }, |_| {}).unwrap();
         let endpoint = Endpoint {
             internet: false,

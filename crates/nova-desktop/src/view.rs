@@ -53,7 +53,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Priority {
     Low,
     #[default]
@@ -114,6 +114,7 @@ pub enum Action {
     Priority(Priority),
     FilePriority(Priority),
     Cancel,
+    StopSeeding,
     Remove,
     Unfollow,
     Keygen,
@@ -179,6 +180,7 @@ impl Action {
             Priority(_) => "Download priority",
             FilePriority(_) => "File priority",
             Cancel => "Cancel download",
+            StopSeeding => "Stop seeding",
             Remove => "Remove",
             Keygen => "Generate key",
             Copy => "Copy",
@@ -396,7 +398,7 @@ pub fn percent(cell: &str) -> Option<u8> {
     cell.strip_suffix('%')?.parse().ok().filter(|n| *n <= 100)
 }
 
-fn share(done: u64, total: u64) -> String {
+pub fn share(done: u64, total: u64) -> String {
     let n = if total == 0 { 100 } else { u128::from(done.min(total)) * 100 / u128::from(total) };
     format!("{n}%")
 }
@@ -418,14 +420,14 @@ pub struct Row {
     pub entry: Option<Hit>,
     pub chart: Chart,
     /// How the last download went. Empty if there was none.
-    pub facts: String,
+    pub facts: Vec<[String; 2]>,
     pub job: Option<u64>,
     pub held: Option<&'static str>,
     pub saved: Option<PathBuf>,
     /// The page of the listed index in this row, once it is in the library.
     pub page: Option<Page>,
     /// New or changed since the last published version of your index.
-    pub unpublished: bool,
+    pub unpublished: Option<String>,
 }
 
 /// The background of what is selected, in the sidebar too.
@@ -549,7 +551,7 @@ impl Row {
 
     /// A finished transfer is the normal state in Transfers, so only file lists have tones.
     pub fn tone(&self) -> Tone {
-        if self.unpublished {
+        if self.unpublished.is_some() {
             Tone::Amber
         } else if self.file.is_some() && self.download_state().is_some() {
             Tone::Green
@@ -567,8 +569,16 @@ impl Row {
         }
     }
 
+    /// Offer to end seeding, after what is done with the file itself.
+    fn seed(&mut self) {
+        let own = |a: &Action| matches!(a, Action::Reveal | Action::Download | Action::Preview);
+        let at = self.actions.iter().take_while(|a| own(a)).count();
+        self.actions.insert(at, Action::StopSeeding);
+    }
+
     pub fn set_download(&mut self, job: Option<u64>, saved: Option<PathBuf>, progress: &str) {
         let Some(hit) = &self.file else { return };
+        let seeded = job.is_none() && self.actions.contains(&Action::StopSeeding);
         self.actions = file_actions(
             hit,
             self.actions.contains(&Action::Remove),
@@ -577,6 +587,9 @@ impl Row {
             self.actions.contains(&Action::CopyUrl),
             self.actions.contains(&Action::Preview),
         );
+        if seeded {
+            self.seed();
+        }
         self.cells[PROGRESS] = match (job, &saved) {
             (Some(_), _) if progress.is_empty() => "0%".into(),
             (Some(_), _) => progress.into(),
@@ -820,6 +833,13 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
             Default::default()
         })
     });
+    let mut seeded = node
+        .are_seeded(&known)
+        .unwrap_or_else(|error| {
+            eprintln!("Seeding: {error}");
+            vec![]
+        })
+        .into_iter();
     let mut past = node
         .last_transfers(&known)
         .unwrap_or_else(|error| {
@@ -838,14 +858,17 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
         } else if let Some((path, hit)) = row.saved.as_ref().zip(row.file.as_ref()) {
             // The history was cleared, or this device had the files already.
             let (id, size) = (hit.file.id as i64, hit.file.size);
-            row.facts = format!("Complete\n\n{}\n", path.display());
+            row.facts = facts(&[("Status", "Complete"), ("Destination", &path.display().to_string())]);
             row.chart = whole_chart(id, size, size);
+        }
+        if seeded.next() == Some(true) {
+            row.seed();
+            row.facts.push(["Seeding".into(), "Yes".into()]);
         }
         if scope.is_some() {
             row.cells[1] = date(added);
         }
         if let Some((own, kind)) = own.zip(open.as_ref().and_then(|open| open.get(&id))) {
-            row.unpublished = true;
             if *kind == ChangeKind::Added {
                 row.actions.retain(|a| {
                     !matches!(a, Action::CopyVersionUrl) && (*a != Action::CopyUrl || row.kind == Kind::Index)
@@ -855,12 +878,16 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
                 (Some(p), ChangeKind::Changed) => format!("\nChanged since version {}\n", p.seq),
                 _ => "\nNot published yet\n".into(),
             };
+            row.unpublished = Some(note.trim().to_owned());
             row.details = row.details.replacen('\n', &note, 1);
         }
         row
     };
     hits.into_iter().map(row).map(Arc::new).collect()
 }
+
+/// How many files of a running folder Transfers lists.
+const BESIDE: usize = 100;
 
 #[derive(Clone, Default)]
 pub struct Active {
@@ -903,7 +930,12 @@ impl Active {
             vec![]
         };
         let place = self.entry.as_ref().and_then(|(_, place)| place.get()?.as_ref().ok());
-        let facts = facts(&[&self.status, &self.speed, &self.via], place.map(|p| p.display().to_string()));
+        let facts = facts(&[
+            ("Status", &self.status),
+            ("Speed", &self.speed),
+            ("Via", &self.via),
+            ("Destination", &place.map(|p| p.display().to_string()).unwrap_or_default()),
+        ]);
         let mut metrics = vec![self.speed.clone()];
         if let Some((records, chunks)) = self.preservation {
             metrics.extend([records.to_string(), chunks.to_string()]);
@@ -923,19 +955,44 @@ impl Active {
         }
     }
 
-    /// The file that a folder download is at.
-    pub fn child(&self, job: u64, download: bool) -> Option<Row> {
-        let file = self.folder.as_ref()?.file.clone();
-        let alone = Self { name: file, folder: None, kind: Kind::File, ..self.clone() };
+    /// The files that a folder download is at, by name.
+    pub fn at(&self) -> Vec<&str> {
+        let Some(folder) = &self.folder else { return vec![] };
+        let beside = folder.beside.iter().take(BESIDE).map(|(path, ..)| path.as_str());
+        let mut files: Vec<_> = beside.chain([folder.file.as_str()]).filter(|path| !path.is_empty()).collect();
+        files.sort_unstable();
+        files
+    }
+
+    pub fn child(&self, file: &str, job: u64, download: bool) -> Option<Row> {
+        let folder = self.folder.as_ref()?;
+        let mut alone = Self {
+            name: file.into(),
+            status: self.status.clone(),
+            via: self.via.clone(),
+            entry: self.entry.clone(),
+            kind: Kind::File,
+            ..Default::default()
+        };
+        if file == folder.file {
+            (alone.speed, alone.chart) = (self.speed.clone(), self.chart.clone());
+            (alone.size, alone.percent) = (self.size.clone(), self.percent);
+        } else {
+            let (_, done, total) = folder.beside.iter().find(|(path, ..)| path == file)?;
+            (alone.size, alone.percent) = (size(*total), percent(&share(*done, *total)));
+        }
         Some(Row { child: true, ..alone.row(job, download) })
     }
 }
 
 /// Transfer status, destination and error text for Details.
-fn facts(parts: &[&str], more: Option<String>) -> String {
-    let parts: Vec<_> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
-    let more = more.map(|m| format!("\n{m}\n")).unwrap_or_default();
-    format!("{}\n{more}", parts.join("  ·  "))
+fn facts(parts: &[(&str, &str)]) -> Vec<[String; 2]> {
+    parts.iter().filter(|(_, v)| !v.is_empty()).map(|&(k, v)| [k.into(), v.into()]).collect()
+}
+
+fn transfer_details(name: &str, facts: &[[String; 2]]) -> String {
+    let lines = facts.iter().map(|[k, v]| format!("{k}  {v}")).collect::<Vec<_>>();
+    format!("{name}\n{}", lines.join("\n"))
 }
 
 fn whole_chart(id: i64, size: u64, done: u64) -> Chart {
@@ -962,11 +1019,11 @@ fn folder_row(past: PastFolder, open: bool) -> Row {
     };
     let path = folder.path.display().to_string();
     let (amount, via) = (size(folder.size), via.join(" + "));
-    let facts = facts(&[&status, &via, &date(finished)], Some(path.clone()));
+    let facts = facts(&[("Status", &status), ("Via", &via), ("Finished", &date(finished)), ("Destination", &path)]);
     Row {
         cells: [folder.name.clone(), status, amount, via, share(done, folder.size)],
         kind: Kind::Folder,
-        details: format!("{}\n{facts}", folder.name),
+        details: transfer_details(&folder.name, &facts),
         copy: path,
         facts,
         entry,
@@ -1000,14 +1057,21 @@ fn transfer_row(t: Transfer) -> Row {
     let progress = if t.error.is_none() { "100%".into() } else { share(done.unwrap_or(0), t.size.max(1)) };
     let name = t.folder.as_ref().map_or(&t.name, |f| &f.file).clone();
     let size = if t.blocks.is_none() && t.size > 0 { amount.as_str() } else { "" };
-    let more = t.path.as_ref().map(|p| p.display().to_string());
-    let more = more.or_else(|| t.error.clone().filter(|e| e != nova_core::DOWNLOAD_CANCELLED));
-    let facts = facts(&[status, &t.via, size, &date(t.finished)], more);
+    let path = t.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let error = t.error.as_deref().filter(|e| *e != nova_core::DOWNLOAD_CANCELLED).unwrap_or_default();
+    let facts = facts(&[
+        ("Status", status),
+        ("Via", &t.via),
+        ("Size", size),
+        ("Finished", &date(t.finished)),
+        ("Destination", &path),
+        ("Error", error),
+    ]);
     Row {
         cells: [name, status.into(), amount, t.via.clone(), progress],
         kind: if index { Kind::Index } else { Kind::File },
         child: t.folder.is_some(),
-        details: format!("{}\n{facts}", t.name),
+        details: transfer_details(&t.name, &facts),
         copy,
         facts,
         entry: t.entry,
@@ -1188,7 +1252,7 @@ impl Screen {
                             s.buttons.push(PeerSearch)
                         }
                         s.subtitle = format!(
-                            "{}  ·  {kind}Version {}  ·  Signed by {}",
+                            "{}  ·  {kind}Version {}  ·  Founding key {}",
                             if !access.readable {
                                 "Storage only"
                             } else if i.light {
@@ -1349,7 +1413,7 @@ impl Screen {
             }
             Page::Create => {
                 s.title = Create.label().into();
-                s.subtitle = "An index groups files you want to share.".into();
+                s.subtitle = "Only a name is required. Peering and encryption keys cannot be changed later.".into();
             }
             Page::Follow => {
                 s.title = Follow.label().into();

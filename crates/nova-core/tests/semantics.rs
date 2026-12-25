@@ -83,6 +83,19 @@ fn aliases_graphs_and_peer_queries() -> Result<(), String> {
     assert_eq!(graph[0]["@id"], format!("nova:version:{}", pa.id));
     assert!(graph.to_string().contains("http://www.w3.org/2001/XMLSchema#date"));
     assert!(graph.to_string().contains("https://example.org/License"));
+    let hit = n.file(&a, 1)?;
+    let relation: Value = serde_json::from_str(&n.entry_jsonld(&hit, Some("author"))?).unwrap();
+    let subject = tensorworks_nova::url(&pa.index_id, Some(1));
+    let creator = "http://purl.org/dc/terms/creator";
+    assert_eq!(relation[0]["@id"], subject);
+    assert_eq!(relation[0][creator][0]["@id"], iri);
+    assert_eq!(relation[0].as_object().unwrap().len(), 2);
+    let full: Value = serde_json::from_str(&n.entry_jsonld(&hit, None)?).unwrap();
+    assert_eq!(full[0]["@id"], subject);
+    assert_eq!(full[0][creator], relation[0][creator]);
+    assert!(full.to_string().contains("http://www.w3.org/2001/XMLSchema#date"));
+    assert!(full.to_string().contains("Blue"));
+    assert!(n.entry_jsonld(&hit, Some("absent")).is_err());
     let server = n.serve_direct()?;
     let mut reader = Nova::open(dir.path().join("reader"))?;
     reader.set_peers(vec![([127, 0, 0, 1], server.port).into()]);
@@ -341,5 +354,32 @@ fn fields_are_listed_with_names_and_searched_by_part_and_day() -> Result<(), Str
     let light = reader.search_fields(None)?;
     assert!(light.iter().any(|f| f.key == "dct:title" && f.values.is_empty()));
     assert!(light.iter().any(|f| f.key == "schema:genre" && f.values.len() == 2));
+    Ok(())
+}
+
+#[test]
+fn clipboard_jsonld_preserves_local_structured_values_and_empty_fields() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let n = Nova::open(dir.path().join("profile"))?;
+    let index = n.create_index("Draft")?.id;
+    let path = dir.path().join("entry.txt");
+    fs::write(&path, b"entry").unwrap();
+    n.add_files(&index, &[path], &Default::default())?;
+    let mut hit = n.file(&index, 1)?;
+    hit.file.fields =
+        json!({"a/b":{"@id":"literal"}, "empty":[], "none":null, "flag":false}).as_object().unwrap().clone();
+    let record: Value = serde_json::from_str(&n.entry_jsonld(&hit, None)?).unwrap();
+    let subject = tensorworks_nova::url(&index, Some(1));
+    assert_eq!(record[0]["@id"], subject);
+    for (field, encoded) in [("a/b", "a%2Fb"), ("empty", "empty"), ("none", "none")] {
+        let single: Value = serde_json::from_str(&n.entry_jsonld(&hit, Some(field))?).unwrap();
+        let predicate = format!("nova:index:{index}/property/{encoded}");
+        assert_eq!(single[0]["@id"], subject);
+        let literal = &single[0][&predicate][0];
+        assert_eq!(literal, &record[0][&predicate][0]);
+        assert_eq!(literal["@type"], tensorworks_nova::semantic::expand("rdf:JSON"));
+        assert_eq!(serde_json::from_str::<Value>(literal["@value"].as_str().unwrap()).unwrap(), hit.file.fields[field]);
+    }
+    assert!(record.to_string().contains("XMLSchema#boolean"));
     Ok(())
 }

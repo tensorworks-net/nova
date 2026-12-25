@@ -19,8 +19,12 @@ pub(crate) struct Part {
     pub start: u64,
     pub len: u64,
 }
+pub(crate) fn open(base: &Path) -> Result<Connection, String> {
+    crate::database::open(&base.join(MAP))
+}
+
 pub(crate) fn record(base: &Path, parts: impl Iterator<Item = Part>) -> Result<(), String> {
-    let mut db = Connection::open(base.join(MAP)).map_err(err)?;
+    let mut db = open(base)?;
     let tx = db.transaction().map_err(err)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS parts(

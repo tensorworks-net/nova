@@ -7,6 +7,7 @@ const STEPS: [u64; 10] = [10, 12, 15, 20, 25, 30, 40, 50, 60, 80];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
+    pub allocation: Option<std::sync::Arc<crate::graph::Allocation>>,
     stops: Vec<u64>,
     unit: &'static str,
 }
@@ -17,7 +18,7 @@ impl Limit {
         let round = decades.flat_map(|n| STEPS.iter().map_while(move |s| n.checked_mul(*s)));
         let mut stops = vec![low];
         stops.extend(round.filter(|n| (low + 1..=high).contains(n)));
-        Self { stops, unit }
+        Self { stops, unit, allocation: None }
     }
 
     pub fn speed() -> Self {
@@ -89,6 +90,18 @@ pub fn amount(n: u64) -> String {
         }
     }
     format!("{n} B")
+}
+
+/// A size in the units of the storage allocation.
+pub fn space(n: u64) -> String {
+    let mut value = n as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if value < 999.95 {
+            return if unit == "B" { format!("{n} B") } else { format!("{value:.1} {unit}") };
+        }
+        value /= 1000.;
+    }
+    format!("{value:.1} PB")
 }
 
 #[cfg(test)]

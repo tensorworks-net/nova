@@ -114,6 +114,28 @@ pub struct Passes<K: Ord = String> {
 /// By replica folder.
 static PASSES: Mutex<Passes<PathBuf>> = Mutex::new(Passes { running: BTreeMap::new(), ended: 0 });
 
+/// The error of a pass that ended because its contribution is being removed.
+pub const STOPPED: &str = "Preservation stopped";
+
+/// Replica folders that are being removed. A pass on one gives way.
+static STOPPING: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+struct Stopping(PathBuf);
+impl Stopping {
+    fn start(dir: &Path) -> Self {
+        STOPPING.lock().unwrap().push(dir.to_owned());
+        Self(dir.to_owned())
+    }
+}
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let mut all = STOPPING.lock().unwrap();
+        if let Some(at) = all.iter().position(|dir| *dir == self.0) {
+            all.swap_remove(at);
+        }
+    }
+}
+
 /// Lists a pass while it runs.
 struct Running(PathBuf);
 impl Running {
@@ -268,6 +290,13 @@ impl Status {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Count {
+    Snapshot,
+    PerIndex,
+    Exclusive,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub datasets: Vec<Status>,
@@ -290,11 +319,25 @@ fn load(dir: &Path) -> Result<Status, String> {
     Ok(status)
 }
 fn save<T: Serialize>(dst: &Path, value: &T) -> Result<(), String> {
-    let tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap()).map_err(err)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap()).map_err(err)?;
     serde_json::to_writer(tmp.as_file(), value).map_err(err)?;
     tmp.as_file().sync_all().map_err(err)?;
-    tmp.persist(dst).map_err(err)?;
-    Ok(())
+    let start = std::time::Instant::now();
+    loop {
+        match tmp.persist(dst) {
+            Ok(_) => return Ok(()),
+            // Windows does not replace a file while someone reads it, which is over in a moment.
+            Err(e)
+                if cfg!(windows)
+                    && e.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && start.elapsed().as_secs() < 2 =>
+            {
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(err(e)),
+        }
+    }
 }
 pub(crate) fn follows(base: &Path, id: &str) -> bool {
     path(base, id).ok().is_some_and(|p| !p.join("policy.json").is_file() || load(&p).is_ok_and(|s| s.policy.follow))
@@ -608,6 +651,13 @@ impl Pass<'_> {
         self.status.limited |= size.is_none();
         Ok(size.is_some())
     }
+    /// Fails once the contribution is being removed.
+    fn proceed(&self) -> Result<(), String> {
+        if STOPPING.lock().unwrap().contains(&self.pool.dir) {
+            return Err(STOPPED.into());
+        }
+        Ok(())
+    }
     fn interrupted(&mut self) -> bool {
         if self.group.is_none() || self.tended.elapsed() < PROBE {
             return false;
@@ -707,6 +757,7 @@ impl Pass<'_> {
         let mut queue = BTreeMap::from([(1, vec![(String::new(), root)])]);
         while let Some((copies, mut stack)) = queue.pop_first() {
             while let Some((p, link)) = stack.pop() {
+                self.proceed()?;
                 if link.count == 0 {
                     continue;
                 }
@@ -746,6 +797,7 @@ impl Pass<'_> {
                 let mut later = None;
                 self.expect_items(lacking.iter().map(|(_, item, ..)| item));
                 for (i, item, key, object) in lacking {
+                    self.proceed()?;
                     if self.interrupted() {
                         return Ok(true);
                     }
@@ -819,6 +871,7 @@ impl Pass<'_> {
             let mut paths = HashMap::new();
             while work.len() < 1024 && paths.len() < 32 && examined < cap {
                 let Some((p, link)) = stack.pop() else { break };
+                self.proceed()?;
                 let h = link.hash()?;
                 examined += 1;
                 self.expect_nodes(&h, &stack);
@@ -910,6 +963,7 @@ impl Pass<'_> {
             let mut reranked = HashSet::new();
             let mut any_fit = false;
             while let Some(x) = work.pop() {
+                self.proceed()?;
                 if self.interrupted() {
                     self.pool.reopen(self.files.base())?;
                 }
@@ -1299,12 +1353,17 @@ impl Nova {
         Passes { running: running.collect(), ended: passes.ended }
     }
     pub fn replication_snapshot(&self) -> Result<Report, String> {
-        self.report(false)
+        self.report(Count::Snapshot)
     }
     pub fn replication_status(&self) -> Result<Report, String> {
-        self.report(true)
+        self.report(Count::PerIndex)
     }
-    fn report(&self, recount: bool) -> Result<Report, String> {
+    /// Total physical usage and each index's exclusive share. The difference is
+    /// shared data or storage without a current policy. Count each object once per drive.
+    pub fn preservation_breakdown(&self) -> Result<Report, String> {
+        self.report(Count::Exclusive)
+    }
+    fn report(&self, count: Count) -> Result<Report, String> {
         let mut all = Report {
             datasets: vec![],
             used: 0,
@@ -1313,36 +1372,56 @@ impl Nova {
             session_received: RECEIVED.load(Ordering::Relaxed),
         };
         for node in self.scopes() {
-            let (datasets, used) = node.report_store(recount)?;
+            let (datasets, used) = node.report_store(count)?;
             all.datasets.extend(datasets);
             all.used += used;
         }
         all.datasets.sort_by(|a, b| a.index_id.cmp(&b.index_id));
         Ok(all)
     }
-    fn report_store(&self, recount: bool) -> Result<(Vec<Status>, u64), String> {
+    fn report_store(&self, count: Count) -> Result<(Vec<Status>, u64), String> {
         let mut datasets = vec![];
         let mut used = 0;
         let known = index::known_indexes(&self.dir)?;
         let known: HashMap<_, _> = known.iter().map(|k| (k.index_id.as_str(), k)).collect();
+        let recount = count != Count::Snapshot;
         let drives = if recount { storage::drives(&self.dir)? } else { vec![] };
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
+        let mut exclusive = Vec::<u64>::new();
         for dir in stores(&self.dir) {
             let id = dir.file_name().and_then(|s| s.to_str()).ok_or("Invalid pool")?;
+            let managed = dir.join("policy.json").is_file();
             let head = known.get(id).copied();
             let mut local = 0;
             if recount {
                 local = proof_cost(&dir, &self.dir, head)?;
                 used += local;
+                let current = exclusive.len();
+                if managed {
+                    exclusive.push(local);
+                }
                 storage::objects(&drives, id, |drive, key, _, size| {
+                    use std::collections::hash_map::Entry;
                     local += size;
-                    if seen.insert((drive, key)) {
-                        used += size;
+                    match seen.entry((drive, key)) {
+                        Entry::Vacant(slot) => {
+                            used += size;
+                            if managed {
+                                exclusive[current] += size;
+                            }
+                            slot.insert(managed.then_some((current, size)));
+                        }
+                        Entry::Occupied(mut slot) => {
+                            // The second owner moves the object to the shared segment.
+                            if let Some((first, charged)) = slot.get_mut().take() {
+                                exclusive[first] -= charged;
+                            }
+                        }
                     }
                     Ok(())
                 })?;
             }
-            if !dir.join("policy.json").is_file() {
+            if !managed {
                 continue;
             }
             let mut s = load(&dir)?;
@@ -1357,13 +1436,30 @@ impl Nova {
             }
             datasets.push(s)
         }
+        if count == Count::Exclusive {
+            for (dataset, bytes) in datasets.iter_mut().zip(exclusive) {
+                dataset.used = bytes;
+            }
+        }
         Ok((datasets, used))
     }
+    /// Stop preserving an index and release its storage. A pass of this process on it ends early.
     pub fn remove_replication(&self, id: &str) -> Result<(), String> {
         let node = self.scopes().into_iter().find(|n| path(&n.dir, id).is_ok_and(|p| p.is_dir()));
         let base = &node.as_ref().unwrap_or(self).dir;
-        let _lock = lock(&self.profile)?;
         let dir = path(base, id)?;
+        let _stopping = Stopping::start(&dir);
+        let own = || PASSES.lock().unwrap().running.contains_key(&dir);
+        // It gives way after the item it is fetching.
+        let patience = std::time::Instant::now();
+        let _lock = loop {
+            match lock(&self.profile) {
+                Err(_) if patience.elapsed().as_secs() < if own() { 60 } else { 5 } => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                lock => break lock?,
+            }
+        };
         if !dir.is_dir() || dir.is_symlink() {
             return Err("No contribution for this dataset".into());
         }
@@ -1473,4 +1569,28 @@ pub(crate) fn maintain(public: FileStore, discovery: std::sync::Weak<crate::disc
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_status_is_saved_while_others_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.json");
+        super::save(&file, &0).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::fs::read(&file);
+                    }
+                });
+            }
+            let saved: Result<Vec<_>, _> = (0..100).map(|n| super::save(&file, &n)).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            saved.unwrap();
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"99");
+    }
 }

@@ -15,7 +15,7 @@ pub struct Detail {
     pub id: u64,
     /// The entry in an index. Unknown for some transfers.
     pub hit: Option<Hit>,
-    pub text: String,
+    pub details: Vec<Shown>,
     pub files: Files,
     /// Its last download.
     pub download: Option<Transfer>,
@@ -24,7 +24,7 @@ pub struct Detail {
     /// Your indexes that this entry can be added to.
     pub add: Vec<(Action, String)>,
     pub metadata: Vec<Shown>,
-    pub related: String,
+    pub related: Vec<Shown>,
     /// Whether the metadata can be edited.
     pub own: bool,
 }
@@ -32,7 +32,7 @@ pub struct Detail {
 #[derive(Clone)]
 pub struct Transfer {
     pub chart: Chart,
-    pub facts: String,
+    pub facts: Vec<[String; 2]>,
 }
 
 impl Transfer {
@@ -94,7 +94,7 @@ pub enum Files {
 }
 
 impl Detail {
-    pub fn new(id: u64, hit: Option<Hit>, text: String, files: Files) -> Self {
+    pub fn new(id: u64, hit: Option<Hit>, details: Vec<Shown>, files: Files) -> Self {
         let metadata = hit.as_ref().map(|hit| shown(&hit.file)).unwrap_or_default();
         let files = match (&hit, files) {
             (Some(h), Files::None) if !h.file.is_folder() && h.file.index().is_none() => {
@@ -105,11 +105,11 @@ impl Detail {
         Self {
             id,
             hit,
-            text,
+            details,
             files,
             add: vec![],
             metadata,
-            related: "Looking up local links…".into(),
+            related: vec![Shown::field("Links", "Looking up local links…")],
             own: false,
             download: None,
             transfers: false,
@@ -146,14 +146,60 @@ impl Detail {
         }
     }
 
-    /// The text of the tab, if it has one.
-    pub fn text(&self, tab: Tab) -> String {
-        match (tab, &self.download) {
-            (Tab::Related, _) => self.related.clone(),
-            (Tab::Details, Some(download)) => format!("{}\n{}", download.facts, self.text),
-            (Tab::Details, None) => self.text.clone(),
-            _ => String::new(),
+    pub fn fields(&self, tab: Tab) -> Vec<Shown> {
+        match tab {
+            Tab::Files => vec![],
+            Tab::Metadata => self.metadata.clone(),
+            Tab::Related => self.related.clone(),
+            Tab::Details => {
+                let mut rows = Vec::new();
+                if let Some(download) = &self.download {
+                    rows.extend(download.facts.iter().map(|[name, value]| Shown::field(name, value)));
+                }
+                rows.extend_from_slice(&self.details);
+                rows
+            }
         }
+    }
+
+    pub fn editable(&self, chosen: Chosen) -> bool {
+        self.own && self.tab(chosen) == Tab::Metadata
+    }
+
+    /// Build entry properties once per selection, separately from live transfer values.
+    pub fn entry_fields(hit: &Hit, publication: Option<&str>, index_id: Option<&str>) -> Vec<Shown> {
+        let mut rows = Vec::new();
+        let file = &hit.file;
+        rows.push(Shown::field("Name", &file.name));
+        if let Some(note) = publication {
+            rows.push(Shown::field("Publication", note));
+        }
+        rows.push(Shown::field("Index", &hit.index_name));
+        if let Some(id) = index_id {
+            rows.push(Shown::field("Index ID", id));
+        }
+        if index_id != Some(hit.index_id.as_str()) {
+            rows.push(Shown::field("Local index ID", &hit.index_id));
+        }
+        if let Some(index) = file.index() {
+            rows.push(Shown::field("Entry ID", file.id.to_string()));
+            rows.push(Shown::field("Linked index ID", index.index_id));
+            rows.push(Shown::field("Version", index.version));
+            return rows;
+        }
+        rows.push(Shown::field("File ID", file.id.to_string()));
+        rows.push(Shown::field("Size", format!("{} bytes", file.size)));
+        if let Some(list) = &file.files {
+            rows.push(Shown::field("Files", list.count.to_string()));
+            rows.push(Shown::field("File list", &list.root));
+        }
+        if let Some(root) = &file.root {
+            rows.push(Shown::field("BLAKE3", root));
+        }
+        if let Some(source) = &file.source {
+            rows.push(Shown::field("Source", source.to_string()));
+        }
+        rows
     }
 
     pub fn follow(&mut self, row: &Row) -> bool {
@@ -333,6 +379,9 @@ impl Tree {
             })
             .collect();
         if !self.is_dir(0) {
+            // The Files pane can preview the entry even when its transfer row
+            // only exposes download controls.
+            self.root_actions.push(Action::Preview);
             self.nodes[0].active = row.job.is_some().into();
             self.nodes[0].saved = row.saved.is_some().into();
         }

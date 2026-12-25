@@ -24,6 +24,7 @@ impl DownloadLocation {
 pub const BITTORRENT: &str = "bittorrent";
 pub const USENET: &str = "usenet";
 pub const SEED: &str = "seed";
+pub const FORWARD: &str = "forward";
 
 pub struct OptionInfo {
     pub id: &'static str,
@@ -48,9 +49,13 @@ pub const EXTENSIONS: &[ExtensionInfo] = &[ExtensionInfo {
     options: &[OptionInfo {
         id: SEED,
         label: "Keep seeding",
-        description:
-            "Keep seeding managed v1 and hybrid downloads until Nova exits. V2-only downloads and volunteer copies stay on Nova.",
-        default: false,
+        description: "Seed downloaded torrents for as long as Nova runs, also after a restart. Volunteer copies stay on Nova.",
+        default: true,
+    }, OptionInfo {
+        id: FORWARD,
+        label: "Open ports on the router",
+        description: "Ask the router over UPnP to let BitTorrent peers connect to this device.",
+        default: true,
     }],
 }, ExtensionInfo {
     id: USENET,
@@ -84,7 +89,6 @@ pub struct ExtensionSettings {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    #[serde(default)]
     pub estimate_peers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_folder: Option<PathBuf>,
@@ -102,6 +106,9 @@ pub struct Settings {
     pub new_peer_id_on_start: bool,
     #[serde(default)]
     pub private_peers_only: bool,
+    /// Where BitTorrent peers connect. The next port is used too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent_port: Option<u16>,
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionSettings>,
 }
@@ -109,7 +116,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            estimate_peers: false,
+            estimate_peers: true,
             download_folder: None,
             download_alias: String::new(),
             other_download_locations: vec![],
@@ -118,6 +125,7 @@ impl Default for Settings {
             compression: true,
             new_peer_id_on_start: false,
             private_peers_only: false,
+            torrent_port: None,
             extensions: Default::default(),
         }
     }
@@ -237,6 +245,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         assert!(!is_enabled(&dir, BITTORRENT));
+        assert!(option(&dir, BITTORRENT, SEED));
+        assert!(load(&dir).unwrap().estimate_peers);
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.estimate_peers);
+        save(&dir, &Settings { estimate_peers: false, ..settings }).unwrap();
+        set_option(&dir, BITTORRENT, SEED, false).unwrap();
+        assert!(!load(&dir).unwrap().estimate_peers);
         assert!(!option(&dir, BITTORRENT, SEED));
         let list = states(&dir).unwrap();
         assert_eq!(list.len(), 8);

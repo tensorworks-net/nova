@@ -8,7 +8,10 @@ use crate::{
     lanes::Asking,
     net::{Endpoint, Fetcher},
     protocol::err,
-    torrent::pieces::{Client, Download},
+    torrent::{
+        ledger,
+        pieces::{Client, Download, Swarm},
+    },
     DownloadCancel, FileEntry, FolderFile, Hit, Nova, BITTORRENT, DOWNLOAD_CANCELLED,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -220,6 +223,7 @@ impl Nova {
             return Err(crate::access::NO_KEY.into());
         }
         let root = file.root.as_deref().map(|r| parse_hash(r).ok_or("Invalid file root")).transpose()?;
+        let root = root.or_else(|| node.torrent_copy(&file));
         let peers = node.seen.lock().unwrap().clone();
         let shared = Shared {
             version: hit.version.as_deref().and_then(parse_hash),
@@ -547,7 +551,9 @@ impl Shared {
             let ordinal = (span.start + start) / layout.unit;
             (span, layout.block(ordinal), ordinal * layout.unit, ordinal, layout.swarm(&source))
         };
-        let bytes = match lane.verified_block(&block) {
+        // Only the peers of its own trackers may know of a private torrent.
+        let nova = if swarm.private { Err(GONE.into()) } else { lane.verified_block(&block) };
+        let bytes = match nova {
             Ok(bytes) => bytes,
             Err(_) if !extensions::is_enabled(self.node.directory(), BITTORRENT) => {
                 return Err("No peer has this part. The BitTorrent bridge can look for it.".into());
@@ -555,6 +561,8 @@ impl Shared {
             Err(_) => {
                 let mut client = self.swarm.lock().unwrap();
                 if client.as_ref().is_none_or(|c| c.exhausted()) {
+                    let trackers = ledger::with_trackers(self.node.directory(), &source).trackers;
+                    let swarm = Swarm { trackers, ..swarm };
                     *client = Some(Client::cancellable(self.node.directory(), swarm, self.cancel.clone())?);
                 }
                 client.as_mut().unwrap().fetch(ordinal, &block)?

@@ -1,7 +1,7 @@
 //! The controls of a form, in a window or on a page.
 use super::kit::*;
 use super::table::{Cell, Hooks, Key, Lead, Look, Table, LIST};
-use crate::controller::{key_choices, read_height, Field, Grid};
+use crate::controller::{read_height, Field, Grid};
 use crate::detail::Check;
 use crate::limit::Limit;
 use crate::view::Action;
@@ -88,6 +88,16 @@ pub fn text_box(text: &str) -> Retained<NSTextField> {
 
 /// The look of every text box.
 pub fn dress(field: &NSTextField) {
+    style_box(field);
+    // Preserve the standard control height when enlarging editable text.
+    let original = field.intrinsicContentSize().height;
+    if original > 0. {
+        height(field, original);
+    }
+    field.setFont(Some(&font(14.)));
+}
+
+pub(super) fn style_box(field: &NSTextField) {
     field.setFont(Some(&font(TEXT)));
     field.setTextColor(Some(&color(INK)));
     if let Some(cell) = field.cell() {
@@ -101,7 +111,8 @@ pub fn dress(field: &NSTextField) {
 
 /// Text to select and copy.
 fn fixed_box(text: &str) -> Retained<NSTextField> {
-    let field = text_box(text);
+    let field = NSTextField::textFieldWithString(&ns(text), main());
+    style_box(&field);
     field.setEditable(false);
     field.setSelectable(true);
     field.setDrawsBackground(true);
@@ -142,31 +153,11 @@ fn is_on(check: &NSButton) -> bool {
     check.state() == NSControlStateValueOn
 }
 
-/// Controls that only work while all of these boxes are checked.
-#[derive(Default)]
-struct Gates(RefCell<Vec<Gate>>);
-
-type Gate = (Retained<NSControl>, Vec<Retained<NSButton>>);
-
-impl Gates {
-    fn sync(&self) {
-        for (control, boxes) in &*self.0.borrow() {
-            control.setEnabled(boxes.iter().all(|check| is_on(check)));
-        }
-    }
-}
-
-fn check_box(name: &str, on: bool, gates: &Rc<Gates>) -> Retained<NSButton> {
-    // SAFETY: the target is set below.
+pub(super) fn check_box(name: &str, on: bool) -> Retained<NSButton> {
+    // SAFETY: the checkbox starts without a target or action.
     let check = unsafe { NSButton::checkboxWithTitle_target_action(&ns(name), None, None, main()) };
     check.setFont(Some(&font(TEXT)));
     check.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-    let gates = Rc::downgrade(gates);
-    self::on(&check, move || {
-        if let Some(gates) = gates.upgrade() {
-            gates.sync();
-        }
-    });
     check
 }
 
@@ -193,9 +184,13 @@ fn grid_table(
     let on = checks.map(|checks| Rc::new(RefCell::new(checks.to_vec())));
     let (rows, ids, marks) = (Rc::new(grid.rows.clone()), grid.index_ids.clone(), on.clone());
     let shown = rows.clone();
+    let colors = grid.colors.clone();
     let hooks = Hooks {
         cell: Box::new(move |row, col| {
             let mut cell = Cell::text(shown.get(row).and_then(|r| r.get(col)).cloned().unwrap_or_default());
+            if let Some(&ink) = colors.get(row).filter(|_| col == 0) {
+                cell.leads.push(Lead::Sign("■", rgb(ink)));
+            }
             if let Some(marks) = marks.as_ref().filter(|_| col == 0) {
                 let on = marks.borrow().get(row).copied().unwrap_or_default();
                 cell.leads.push(Lead::Check(if on { Check::On } else { Check::Off }));
@@ -299,8 +294,47 @@ fn limit_field(area: &NSStackView, value: &str, limit: &Limit) -> Retained<NSTex
     row.addArrangedSubview(&field);
     add_wide(area, &row);
 
+    let usage = limit.allocation.as_ref().map(|_| {
+        let summary = label("", TEXT, INK);
+        let track = Area::new(None, None);
+        height(&track, crate::graph::METER_HEIGHT.into());
+        add_wide(area, &summary);
+        add_wide(area, &track);
+        (summary, track)
+    });
+    let scale = limit.clone();
+    let update = Rc::new(move |value: &str| {
+        let (Some((summary, track)), Some(data)) = (&usage, &scale.allocation) else { return };
+        for view in track.subviews().iter() {
+            view.removeFromSuperview();
+        }
+        let Ok(cap) = scale.parse(value) else {
+            set_text(summary, "Enter a storage limit or Max");
+            return;
+        };
+        set_text(summary, &data.summary(cap));
+        for (_, end, ink) in data.segments(cap, 640).into_iter().rev() {
+            if end == 0 {
+                continue;
+            }
+            let part = Area::new(Some(rgb(ink)), None);
+            part.setTranslatesAutoresizingMaskIntoConstraints(false);
+            track.addSubview(&part);
+            for constraint in [
+                part.topAnchor().constraintEqualToAnchor(&track.topAnchor()),
+                part.bottomAnchor().constraintEqualToAnchor(&track.bottomAnchor()),
+                part.leadingAnchor().constraintEqualToAnchor(&track.leadingAnchor()),
+                part.widthAnchor().constraintEqualToAnchor_multiplier(&track.widthAnchor(), f64::from(end) / 640.),
+            ] {
+                constraint.setActive(true);
+            }
+        }
+    });
+    update(value);
+    let refresh = update.clone();
     let (typed, knob, scale) = (field.clone(), slider.clone(), limit.clone());
     let watch = Typed::watch(&field, move || {
+        refresh(&typed.stringValue().to_string());
         if let Some(at) = scale.position(&typed.stringValue().to_string()) {
             knob.setDoubleValue(at as f64);
         }
@@ -313,6 +347,7 @@ fn limit_field(area: &NSStackView, value: &str, limit: &Limit) -> Retained<NSTex
         knob.setDoubleValue(at);
         if let Some(new) = scale.settle(&text.stringValue().to_string(), at as usize) {
             text.setStringValue(&ns(&new));
+            update(&new);
         }
     });
     field
@@ -323,7 +358,6 @@ pub struct Form {
     pub read: Values,
     /// Where typing starts.
     pub first: Option<Retained<NSView>>,
-    _gates: Rc<Gates>,
 }
 
 impl Form {
@@ -339,16 +373,8 @@ fn view_of(field: &NSTextField) -> Retained<NSView> {
 /// Add controls to a column. Buttons report a press after storing their name.
 pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'static) -> Form {
     let pressed = Rc::new(pressed);
-    let gates = Rc::<Gates>::default();
     let mut read = Values::new();
     let (mut first, mut list) = (None::<Retained<NSView>>, None);
-    // The boxes that the controls from here on depend on, and the last one.
-    let (mut open, mut last) = (vec![], None::<Retained<NSButton>>);
-    let gate = |control: &NSControl, boxes: &[Retained<NSButton>]| {
-        if !boxes.is_empty() {
-            gates.0.borrow_mut().push((control.retain(), boxes.to_vec()));
-        }
-    };
     let name_of = |name: &str| add_wide(area, &label(name, SMALL, MUTED));
     for field in fields {
         match field {
@@ -360,7 +386,8 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
             }
             Field::Checks(name, grid, checks) => {
                 name_of(name);
-                let (view, value) = grid_table(area, grid, 200., None, Some(checks));
+                let (view, value) =
+                    grid_table(area, grid, f64::from(grid.check_height.unwrap_or(200)), None, Some(checks));
                 list.get_or_insert(view);
                 read.push(value);
             }
@@ -386,27 +413,67 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                 read.push(value);
             }
             Field::Check(name, on) => {
-                let check = check_box(name, *on, &gates);
-                gate(&check, &open);
+                let check = check_box(name, *on);
                 area.addArrangedSubview(&check);
-                last = Some(check.clone());
                 read.push(Box::new(move || is_on(&check).to_string()));
             }
-            Field::Key(name, keys, selected) => {
-                name_of(name);
-                let (labels, at) = key_choices(keys, selected);
-                let popup = popup(labels, at);
-                let boxes: Vec<_> = open.iter().cloned().chain(last.clone()).collect();
-                gate(&popup, &boxes);
-                add_wide(area, &popup);
-                let ids: Vec<_> = keys.iter().map(|(id, _)| id.clone()).collect();
-                read.push(Box::new(move || ids.get(chosen(&popup)).cloned().unwrap_or_default()));
+            Field::Meter(name, value, parts) => {
+                let row = line(12.);
+                let title = label(name, 16., INK);
+                title.setFont(Some(&NSFont::boldSystemFontOfSize(16.)));
+                row.addArrangedSubview(&title);
+                row.addArrangedSubview(&spring());
+                row.addArrangedSubview(&label(value, TEXT, MUTED));
+                add_wide(area, &row);
+                if let Some(meter) = parts {
+                    // Overlap cumulative fills so no background shows through at fractional widths.
+                    let track = Area::new(None, None);
+                    height(&track, crate::graph::METER_HEIGHT.into());
+                    let segments = meter.segments(500);
+                    for ((_, end, ink), (name, _, count)) in segments.into_iter().zip(meter.0).rev() {
+                        if count == 0 {
+                            continue;
+                        }
+                        let bar = Area::new(Some(rgb(ink)), None);
+                        bar.setTranslatesAutoresizingMaskIntoConstraints(false);
+                        bar.setToolTip(Some(&ns(&format!("{name}: {count}"))));
+                        track.addSubview(&bar);
+                        for limit in [
+                            bar.topAnchor().constraintEqualToAnchor(&track.topAnchor()),
+                            bar.bottomAnchor().constraintEqualToAnchor(&track.bottomAnchor()),
+                            bar.leadingAnchor().constraintEqualToAnchor(&track.leadingAnchor()),
+                            bar.widthAnchor()
+                                .constraintEqualToAnchor_multiplier(&track.widthAnchor(), f64::from(end) / 500.),
+                        ] {
+                            limit.setActive(true);
+                        }
+                    }
+                    add_wide(area, &track);
+                    let legend = line(6.);
+                    for (name, ink, _) in meter.0 {
+                        legend.addArrangedSubview(&label("■", TEXT, rgb(ink)));
+                        legend.addArrangedSubview(&label(&format!("{name}   "), TEXT, MUTED));
+                    }
+                    area.addArrangedSubview(&legend);
+                }
+                read.push(Box::new(String::new));
             }
-            Field::More(name, on) => {
-                let check = check_box(name, *on, &gates);
-                area.addArrangedSubview(&check);
-                open.push(check.clone());
-                read.push(Box::new(move || is_on(&check).to_string()));
+            Field::Facts(rows) => {
+                let facts = column(5.);
+                for [name, value] in *rows {
+                    let row = line(0.);
+                    let name = label(name, TEXT, MUTED);
+                    width(&name, 190.);
+                    row.addArrangedSubview(&name);
+                    row.addArrangedSubview(&label(value, TEXT, INK));
+                    row.addArrangedSubview(&spring());
+                    add_wide(&facts, &row);
+                    let rule = Area::new(Some(LINE), None);
+                    height(&rule, 1.);
+                    add_wide(&facts, &rule);
+                }
+                add_wide(area, &facts);
+                read.push(Box::new(String::new));
             }
             Field::Read(text) => {
                 let (_, frame) = reader(text.trim_end(), true);
@@ -421,6 +488,21 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                 add_wide(area, &popup);
                 let options = options.clone();
                 read.push(Box::new(move || options.get(chosen(&popup)).cloned().unwrap_or_default()));
+            }
+            Field::Copyable(name, value, copied) => {
+                name_of(name);
+                let row = line(6.);
+                row.addArrangedSubview(&fixed_box(value));
+                let clicked = Rc::new(std::cell::Cell::new(false));
+                let (flag, pressed) = (clicked.clone(), pressed.clone());
+                let button = Push::new(Field::copy_caption(*copied), false, move || {
+                    flag.set(true);
+                    pressed();
+                });
+                width(&button, 96.);
+                row.addArrangedSubview(&button);
+                add_wide(area, &row);
+                read.push(Box::new(move || if clicked.get() { Field::COPY.to_owned() } else { String::new() }));
             }
             Field::Path(name, value) => {
                 name_of(name);
@@ -458,14 +540,17 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
             Field::Text(name, _) | Field::Secret(name) => {
                 name_of(name);
                 let field = if let Field::Text(_, initial) = field {
-                    text_box(initial)
+                    let field = text_box(initial);
+                    if Field::is_search(fields) {
+                        field.setPlaceholderString(Some(&ns(crate::filters::KEYWORDS_HINT)));
+                    }
+                    field
                 } else {
                     let secret = NSSecureTextField::new(main());
                     dress(&secret);
                     Retained::into_super(secret)
                 };
                 field.setAccessibilityLabel(Some(&ns(name)));
-                gate(&field, &open);
                 add_wide(area, &field);
                 if read.is_empty() {
                     first = Some(view_of(&field));
@@ -474,6 +559,5 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
             }
         }
     }
-    gates.sync();
-    Form { read, first: first.or(list), _gates: gates }
+    Form { read, first: first.or(list) }
 }

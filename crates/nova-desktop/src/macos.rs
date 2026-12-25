@@ -1,4 +1,5 @@
 //! The front end for macOS, made of AppKit's own controls.
+mod create;
 mod form;
 mod history;
 mod kit;
@@ -8,9 +9,10 @@ mod rows;
 mod shell;
 mod table;
 
-use crate::controller::{page_form, same_keys, with_values, Bus, Controller, Event, Field, Opened, Pages, Ui};
+use crate::controller::{page_form, with_values, Bus, Controller, Event, Field, Opened, Pages, Ui};
 use crate::detail::Shared;
-use crate::rows::Rows;
+use crate::paging::UNREAD;
+use crate::rows::{same_at, Rows};
 use crate::shield::{Motion, Shields};
 use crate::view::*;
 use form::{add_fields, dress, Form, Typed};
@@ -20,7 +22,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::MainThreadOnly;
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use shell::{post, Dialog, Menus, Note, CANCEL, MOVED, NEWS, OK, PRESSED};
+use shell::{post, Dialog, Menus, Note, ASIDE, CANCEL, MOVED, NEWS, OK, PRESSED};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -131,7 +133,10 @@ impl Shown {
     }
 
     fn cell(&self, i: usize, col: usize) -> Shows {
-        let Some(row) = self.row(Some(i)) else { return Shows::default() };
+        let Some(row) = self.row(Some(i)) else {
+            // It takes long to read.
+            return if col == 0 { Shows::text(UNREAD) } else { Shows::default() };
+        };
         if col == PROGRESS && self.progress.get() {
             return Shows { bar: row.progress_bar(), ..Default::default() };
         }
@@ -169,22 +174,29 @@ impl Shown {
 struct PageForm {
     page: Page,
     panel: Retained<NSStackView>,
-    fields: Vec<Field<'static>>,
+    keys: Option<Rc<create::Keys>>,
     form: Rc<Form>,
 }
 
 impl PageForm {
     /// The values are those of the form it replaces.
     fn new(bus: &Bus, page: &Page, catalog: &Catalog, values: &[String]) -> Option<Self> {
-        let (fields, ok) = page_form(page, catalog)?;
+        let (fields, ok) = page_form(page)?;
         let panel = column(9.);
-        width(&panel, 544.);
-        let form = Rc::new(add_fields(&panel, &with_values(&fields, values), || ()));
+        let shown = with_values(&fields, values);
+        let creating = *page == Page::Create;
+        width(&panel, if creating { 724. } else { 544. });
+        let mut data = add_fields(&panel, &shown, || ());
+        let keys = creating.then(|| create::Keys::new(&panel, bus, catalog, values));
+        if let Some(keys) = keys.clone() {
+            data.read.push(Box::new(move || keys.value()));
+        }
+        let form = Rc::new(data);
         let (bus, own, typed) = (bus.clone(), page.clone(), form.clone());
         let submit = Push::new(ok, true, move || bus.send(Event::Submit(own.clone(), typed.values().into())));
         submit.setKeyEquivalent(&ns("\r"));
         panel.addArrangedSubview(&submit);
-        Some(Self { page: page.clone(), panel, fields, form })
+        Some(Self { page: page.clone(), panel, keys, form })
     }
 }
 
@@ -699,7 +711,7 @@ impl Mac {
     fn show_form(&self, page: &Page, catalog: &Catalog) {
         let mut values = zeroize::Zeroizing::new(vec![]);
         if let Some(form) = self.form.borrow().as_ref().filter(|form| form.page == *page) {
-            if page_form(page, catalog).is_some_and(|(fields, _)| same_keys(&form.fields, &fields)) {
+            if form.keys.as_ref().is_none_or(|keys| keys.options == crate::controller::create::options(catalog)) {
                 return;
             }
             *values = form.form.values();
@@ -766,6 +778,12 @@ impl Mac {
 }
 
 impl Ui for Mac {
+    fn add_signer(&self, key: crate::controller::create::Key) {
+        if let Some(keys) = self.form.borrow().as_ref().and_then(|form| form.keys.clone()) {
+            keys.add_signer(key);
+        }
+    }
+
     fn quit(&self) {
         self.ended.set(true);
     }
@@ -862,8 +880,8 @@ impl Ui for Mac {
     }
 
     fn rows(&self, rows: &Rows) {
-        self.shown.rows.replace(rows.clone());
-        self.list.refresh();
+        let old = self.shown.rows.replace(rows.clone());
+        self.list.refresh_where(|row| !same_at(&old, rows, row));
         if self.list.picked().is_some() {
             self.offer();
         }
@@ -923,7 +941,7 @@ impl Ui for Mac {
             self.present();
         }
         let dialog = Dialog::new(title, "Cancel", Some(ok), 18.);
-        width(&dialog.content, 546.);
+        width(&dialog.content, if Field::is_search(fields) { 636. } else { 546. });
         if !hint.is_empty() {
             let text = paragraph(hint, 546., INK);
             text.setSelectable(true);
@@ -951,8 +969,8 @@ impl Ui for Mac {
         alert(title, message);
     }
 
-    fn copy(&self, value: &str) {
-        copy(value);
+    fn try_copy(&self, value: &str) -> bool {
+        kit::try_copy(value)
     }
 
     fn detail(&self, detail: Option<&Shared>) {
@@ -1004,8 +1022,11 @@ impl Ui for Mac {
 
 impl Mac {
     fn settings_loop(&self, pages: &mut dyn Pages, mut section: usize) -> bool {
-        let (cancel, ok) = if pages.saves() { ("Cancel", Some("Save")) } else { ("Close", None) };
+        let (cancel, ok) = if pages.saves() { ("Cancel", Some(pages.ok())) } else { ("Close", None) };
         let dialog = Dialog::new(pages.title(), cancel, ok, 0.);
+        if let Some(name) = pages.aside() {
+            dialog.add_aside(name);
+        }
         let names = pages.names();
         let hooks = Hooks {
             cell: Box::new(move |row, _| Shows { leads: vec![Lead::Gap(8.)], ..Shows::text(names[row]) }),
@@ -1023,26 +1044,68 @@ impl Mac {
                 accepts
             });
         });
+        // Tabs only pass on what is chosen, so the menu works the same without being seen.
+        let tabs = pages.tabs().then(|| {
+            let tabs = NSSegmentedControl::new(main());
+            tabs.setFont(Some(&font(TEXT)));
+            tabs.setSegmentCount(names.len() as NSInteger);
+            for (i, name) in names.iter().enumerate() {
+                tabs.setLabel_forSegment(&ns(name), i as NSInteger);
+                tabs.setWidth_forSegment(104., i as NSInteger);
+            }
+            tabs.setSelectedSegment(section as NSInteger);
+            tabs
+        });
         let side = Area::new(Some(LIGHT), None);
-        inside(&side, &menu.frame, [8., 6., 6., 6.]);
-        width(&side, 170.);
+        if let Some(tabs) = &tabs {
+            tabs.setTranslatesAutoresizingMaskIntoConstraints(false);
+            side.addSubview(tabs);
+            tabs.centerXAnchor().constraintEqualToAnchor(&side.centerXAnchor()).setActive(true);
+            tabs.centerYAnchor().constraintEqualToAnchor(&side.centerYAnchor()).setActive(true);
+            height(&side, 44.);
+        } else {
+            inside(&side, &menu.frame, [8., 6., 6., 6.]);
+            width(&side, 170.);
+        }
         let (area, right) = (column(9.), Area::new(None, None));
-        inside(&right, &area, [16.; 4]);
+        inside(&right, &area, [f64::from(pages.margin()); 4]);
         let (w, h) = pages.size();
-        let body = line(0.);
+        let body = if tabs.is_some() { column(0.) } else { line(0.) };
         width(&body, w.into());
         height(&body, f64::from(h) - 52.);
         for view in [&side, &right] {
             view.setTranslatesAutoresizingMaskIntoConstraints(false);
             body.addArrangedSubview(view);
-            view.heightAnchor().constraintEqualToAnchor(&body.heightAnchor()).setActive(true);
+            if tabs.is_some() {
+                view.widthAnchor().constraintEqualToAnchor(&body.widthAnchor()).setActive(true);
+            } else {
+                view.heightAnchor().constraintEqualToAnchor(&body.heightAnchor()).setActive(true);
+            }
         }
         dialog.content.addArrangedSubview(&body);
         menu.show(names.len(), Some(section), None);
-        focus(&menu.view);
+        let menu = Rc::new(menu);
+        if let Some(tabs) = &tabs {
+            let (own, list) = (Weak::from_retained(tabs), menu.clone());
+            on(tabs, move || {
+                if let Some(at) = own.load().and_then(|tabs| usize::try_from(tabs.selectedSegment()).ok()) {
+                    list.show(names.len(), Some(at), Some(0));
+                }
+            });
+        }
+        let front: Retained<NSView> = match &tabs {
+            Some(tabs) => Retained::into_super(Retained::into_super(tabs.clone())),
+            None => Retained::into_super(Retained::into_super(Retained::into_super(menu.view.clone()))),
+        };
+        focus(&front);
         let section_of = || menu.picked().unwrap_or_default();
         // Selecting a section ends the dialog's wait, also when this does it.
-        let choose = |section| menu.show(names.len(), Some(section), Some(0));
+        let choose = |section| {
+            menu.show(names.len(), Some(section), Some(0));
+            if let Some(tabs) = &tabs {
+                tabs.setSelectedSegment(section as NSInteger);
+            }
+        };
 
         let news = pages.news();
         let timer = Timer::default();
@@ -1071,14 +1134,14 @@ impl Mac {
         };
         let mut pane: Option<history::Pane> = None;
         loop {
-            let choosing = has_focus(&menu.view);
+            let choosing = has_focus(&front);
             let shows_history = if let [Field::History(view)] = &pages.fields(section)[..] {
                 if let Some(pane) = &pane {
                     pane.set(view);
                 } else {
                     clear(&area);
                     let new = history::Pane::new(&area, view, || shell::finish(PRESSED));
-                    focus(if choosing { &menu.view } else { new.first() });
+                    focus(if choosing { &front } else { new.first() });
                     pane = Some(new);
                 }
                 true
@@ -1109,20 +1172,21 @@ impl Mac {
             area.addArrangedSubview(&gap());
             let hint = pages.hint(section);
             if !hint.is_empty() {
-                add_wide(&area, &paragraph(hint, f64::from(w) - 170. - 32., MUTED));
+                add_wide(&area, &paragraph(hint, f64::from(w) - if tabs.is_some() { 0. } else { 170. } - 32., MUTED));
             }
-            focus(form.first.as_deref().filter(|_| !choosing).unwrap_or(&menu.view));
+            focus(form.first.as_deref().filter(|_| !choosing).unwrap_or(&front));
             let response = run(pages, None);
-            if response == CANCEL || !matches!(response, OK | PRESSED | MOVED) {
+            if response == CANCEL || !matches!(response, OK | PRESSED | MOVED | ASIDE) {
                 return false;
             }
             let values = form.values();
             let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| {
-                (matches!(field, Field::Buttons(_)) && !value.is_empty()).then(|| value.clone())
+                (matches!(field, Field::Buttons(_) | Field::Copyable(..)) && !value.is_empty()).then(|| value.clone())
             });
+            let pressed = pressed.or_else(|| pages.aside().filter(|_| response == ASIDE).map(str::to_owned));
             pages.keep(section, values);
             match (response, pressed) {
-                (PRESSED, Some(button)) => {
+                (PRESSED | ASIDE, Some(button)) => {
                     pages.press(self, section, &button);
                     if pages.done() {
                         return false;

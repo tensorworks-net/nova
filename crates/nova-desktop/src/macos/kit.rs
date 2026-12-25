@@ -476,10 +476,14 @@ pub fn accept(view: &NSView) {
 }
 
 pub fn copy(text: &str) {
+    try_copy(text);
+}
+
+pub fn try_copy(text: &str) -> bool {
     let board = NSPasteboard::generalPasteboard();
     board.clearContents();
     // SAFETY: the type is a constant of AppKit.
-    board.setString_forType(&ns(text), unsafe { NSPasteboardTypeString });
+    board.setString_forType(&ns(text), unsafe { NSPasteboardTypeString })
 }
 
 /// Something to do later, or again and again. Setting it again replaces what waits.

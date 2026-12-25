@@ -11,6 +11,139 @@ const ACTIVE: Color = (43, 103, 231);
 pub const TRACK: Color = (222, 230, 241);
 pub const BAR_HEIGHT: i32 = 16;
 
+pub const METER_HEIGHT: i32 = 20;
+
+/// Preservation segments are counts of items, not bytes or rounded percentages.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Meter(pub [(&'static str, Color, u128); 3]);
+
+impl Meter {
+    pub fn coverage(chunks: u64, records: u64, total: u128) -> Self {
+        let held = u128::from(chunks) + u128::from(records);
+        Self([
+            ("Chunks held", COMPLETE, chunks.into()),
+            ("Records held", ACTIVE, records.into()),
+            ("Not held locally", (174, 189, 210), total.saturating_sub(held)),
+        ])
+    }
+
+    pub fn health(observed: u64, below: u64, unreported: u64) -> Self {
+        // A missing peer claim is already counted among the items below target.
+        let below = below.min(observed);
+        let none = unreported.min(below);
+        Self([
+            ("At target", COMPLETE, (observed - below).into()),
+            ("Below target", (229, 158, 43), (below - none).into()),
+            ("No other copy reported", (212, 74, 71), none.into()),
+        ])
+    }
+
+    pub fn total(&self) -> u128 {
+        self.0.iter().map(|part| part.2).sum()
+    }
+
+    /// Shared, cumulative boundaries avoid seams from independently rounded widths.
+    pub fn segments(&self, width: i32) -> [(i32, i32, Color); 3] {
+        let total = self.total().max(1);
+        let width = width.max(0);
+        let mut remaining = self.0.iter().filter(|p| p.2 > 0).count() as i32;
+        // As in a download, a rare state should still be visible on a large dataset.
+        let minimum = (width / remaining.max(1)).min(2);
+        let (mut left, mut sum) = (0, 0);
+        self.0.map(|(_, color, count)| {
+            if count == 0 {
+                return (left, left, color);
+            }
+            remaining -= 1;
+            sum += count;
+            let ideal = ((sum * width as u128 + total / 2) / total) as i32;
+            let right = ideal.clamp(left + minimum, width - minimum * remaining);
+            let segment = (left, right, color);
+            left = right;
+            segment
+        })
+    }
+}
+
+/// A snapshot of stored bytes. Only the available budget changes while editing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Allocation {
+    pub parts: Vec<(u64, Color)>,
+    pub locations: Option<u64>,
+    pub budgets: Option<u64>,
+    pub estimated: bool,
+}
+
+pub const SHARED: Color = (102, 115, 137);
+
+pub fn index_color(i: usize) -> Color {
+    const PALETTE: &[Color] = &[
+        ACTIVE,
+        COMPLETE,
+        (147, 87, 205),
+        (230, 150, 36),
+        (211, 79, 115),
+        (30, 160, 192),
+        (100, 153, 51),
+        (197, 96, 45),
+        (87, 77, 180),
+        (27, 111, 113),
+    ];
+    PALETTE[i % PALETTE.len()]
+}
+
+impl Allocation {
+    fn used(&self) -> u64 {
+        self.parts.iter().fold(0u64, |sum, (n, _)| sum.saturating_add(*n))
+    }
+
+    fn capacity(&self, limit: Option<u64>) -> Option<u64> {
+        limit.into_iter().chain(self.locations).min().or(self.budgets)
+    }
+
+    pub fn summary(&self, limit: Option<u64>) -> String {
+        let used = self.used();
+        let label = if self.estimated { "Estimated usage" } else { "Used" };
+        let usage = format!("{label} {}", crate::limit::space(used));
+        let Some(cap) = self.capacity(limit) else {
+            return format!("{usage}   ·   No allocation limit");
+        };
+        let source = if limit.is_none() && self.locations.is_none() { "Index budgets" } else { "Allocated" };
+        let balance = if used > cap {
+            format!("{} over limit", crate::limit::space(used - cap))
+        } else {
+            format!("{} remaining", crate::limit::space(cap - used))
+        };
+        format!("{source} {}   ·   {usage}   ·   {balance}", crate::limit::space(cap))
+    }
+
+    pub fn segments(&self, limit: Option<u64>, width: i32) -> Vec<(i32, i32, Color)> {
+        let used = self.used();
+        let total = self.capacity(limit).unwrap_or(used).max(used);
+        let free = total - used;
+        let mut parts = self.parts.clone();
+        if free > 0 || total == 0 {
+            parts.push((free.max(1), TRACK));
+        }
+        let mut left = 0;
+        let mut sum = 0u128;
+        let mut remaining = parts.iter().filter(|p| p.0 > 0).count() as i32;
+        let minimum = (width.max(0) / remaining.max(1)).min(2);
+        parts
+            .into_iter()
+            .filter(|p| p.0 > 0)
+            .map(|(n, color)| {
+                remaining -= 1;
+                sum += u128::from(n);
+                let ideal = (sum * width.max(0) as u128 / u128::from(total.max(1))) as i32;
+                let right = ideal.clamp(left + minimum, width.max(0) - minimum * remaining);
+                let start = std::mem::replace(&mut left, right);
+                (start, right, color)
+            })
+            .collect()
+    }
+}
+
 /// The filled width and color of a progress bar.
 pub fn bar(percent: u8, state: Option<DownloadState>, width: i32) -> (i32, Color) {
     let color = match state {
@@ -94,8 +227,7 @@ pub fn selection(old: &Rows, selected: Option<usize>, new: &Rows) -> Option<usiz
     let map = |row: &Row| row.chart.as_ref().map(|c| c.id());
     if let Some(i) = selected {
         if let Some(id) = old.get(i).and_then(map) {
-            let same =
-                (0..new.len()).skip(new.first()).take(new.iter().len()).find(|n| new.get(*n).and_then(map) == Some(id));
+            let same = new.places().find(|(_, row)| map(row) == Some(id)).map(|(n, _)| n);
             if let Some(n) = same.or_else(|| new.position(&old.get(i)?.key())) {
                 return Some(n);
             }
@@ -103,12 +235,56 @@ pub fn selection(old: &Rows, selected: Option<usize>, new: &Rows) -> Option<usiz
             return Some(i);
         }
     }
-    new.iter().position(|row| row.chart.is_some()).map(|i| new.first() + i)
+    new.places().find(|(_, row)| row.chart.is_some()).map(|(n, _)| n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_uses_the_tightest_storage_limit_and_counts_shared_bytes_once() {
+        let mut a = Allocation {
+            parts: vec![(20, ACTIVE), (30, COMPLETE), (10, SHARED)],
+            locations: Some(100),
+            budgets: Some(80),
+            estimated: false,
+        };
+        assert_eq!(
+            a.segments(Some(200), 100),
+            [(0, 20, ACTIVE), (20, 50, COMPLETE), (50, 60, SHARED), (60, 100, TRACK)]
+        );
+        assert!(a.summary(Some(200)).contains("40 B remaining"));
+        assert!(a.summary(Some(50)).contains("10 B over limit"));
+        assert_eq!(a.segments(Some(50), 99).last(), Some(&(82, 99, SHARED)));
+        a.locations = None;
+        assert!(a.summary(None).contains("20 B remaining"));
+        a.budgets = None;
+        assert!(a.summary(None).contains("No allocation limit"));
+        a.parts.clear();
+        assert_eq!(a.segments(None, 77), [(0, 77, TRACK)]);
+    }
+
+    #[test]
+    fn preservation_segments_have_shared_edges_and_keep_rare_states_visible() {
+        let meter = Meter::health(100, 30, 10);
+        assert_eq!(meter.0.map(|p| p.2), [70, 20, 10]);
+        assert_eq!(meter.segments(200).map(|(a, b, _)| (a, b)), [(0, 140), (140, 180), (180, 200)]);
+        for meter in [meter, Meter::health(u64::MAX, 2, 1), Meter::coverage(1, 0, 80), Meter::health(10, 10, 10)] {
+            for width in 0..=600 {
+                let mut edge = 0;
+                for ((start, end, _), (_, _, n)) in meter.segments(width).into_iter().zip(meter.0) {
+                    assert_eq!(edge, start);
+                    assert!(end >= start);
+                    if width >= 6 {
+                        assert_eq!(end > start, n > 0);
+                    }
+                    edge = end;
+                }
+                assert_eq!(edge, width);
+            }
+        }
+    }
 
     #[test]
     fn block_runs_fill_the_available_width() {

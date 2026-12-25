@@ -1,19 +1,19 @@
 //! The rows of a list. A long list only holds those around the place it is scrolled to.
 use crate::controller::{Bus, Event};
+use crate::paging::{self, Held};
 use crate::view::{file_rows, past_row, Catalog, Row, RowKey};
 use nova_core::{Listing, Nova, Past};
 use std::collections::HashSet;
 use std::ops::{Index, IndexMut, Range};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 /// Lists up to this length are held whole.
 pub const WHOLE: usize = 1000;
-/// The rows that a longer list holds, and how close to their end it asks for others.
-const SPAN: usize = 600;
-const MARGIN: usize = 150;
-/// How long painting waits for rows that just came into view. Later ones are blank until they arrive.
-pub const PATIENCE: Duration = Duration::from_millis(12);
+pub type Source = paging::Source<Feed>;
+
+/// Milliseconds that a read takes longer, as from a slow disk.
+#[cfg(all(test, windows))]
+pub static PACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads rows by their place in the whole list.
 pub enum Feed {
@@ -32,7 +32,9 @@ pub enum Slot {
     Member(i64),
 }
 
-impl Feed {
+impl paging::Feed for Feed {
+    type Item = Arc<Row>;
+
     fn len(&self) -> usize {
         match self {
             Feed::Files { list, .. } => list.len(),
@@ -41,6 +43,8 @@ impl Feed {
     }
 
     fn load(&self, range: Range<usize>) -> Result<Vec<Arc<Row>>, String> {
+        #[cfg(all(test, windows))]
+        std::thread::sleep(std::time::Duration::from_millis(PACE.load(std::sync::atomic::Ordering::Relaxed)));
         match self {
             Feed::Files { node, catalog, scope, list } => {
                 Ok(file_rows(node, catalog, scope.as_deref(), list.read(range)?))
@@ -66,7 +70,9 @@ impl Feed {
             }
         }
     }
+}
 
+impl Feed {
     fn position(&self, key: &RowKey) -> Option<usize> {
         match (self, key) {
             (Feed::Files { list, .. }, RowKey::Entry(index, id)) => list.position(index, *id as u64),
@@ -82,7 +88,7 @@ impl Feed {
 }
 
 /// A folder stays grouped when none of its remaining files can run.
-pub type Running = (Row, Option<(i64, Option<Row>)>);
+pub type Running = (Row, Option<(i64, Vec<Row>)>);
 
 /// Put running work on top and the files of open folders below them.
 pub fn transfer_slots(
@@ -97,8 +103,8 @@ pub fn transfer_slots(
         running.push(Arc::new(row));
     };
     let mut taken = HashSet::new();
-    for (mut row, child) in active {
-        let Some((id, child)) = child else {
+    for (mut row, folder) in active {
+        let Some((id, files)) = folder else {
             hold(&mut slots, row);
             continue;
         };
@@ -108,9 +114,7 @@ pub fn transfer_slots(
         hold(&mut slots, row);
         if open.contains(&id) {
             slots.extend(node.history_members(id)?.into_iter().map(Slot::Member));
-            if let Some(child) = child {
-                hold(&mut slots, child);
-            }
+            files.into_iter().for_each(|file| hold(&mut slots, file));
         }
     }
     for entry in past {
@@ -128,102 +132,12 @@ pub fn transfer_slots(
     Ok((slots, running))
 }
 
-struct Span {
-    start: usize,
-    rows: Vec<Arc<Row>>,
-}
-
-#[derive(Default)]
-struct State {
-    running: bool,
-    /// Rows in view, which come first.
-    urgent: Option<Range<usize>>,
-    wide: Option<Range<usize>>,
-    /// The last range that was asked for.
-    asked: Range<usize>,
-    done: Option<Arc<Span>>,
-}
-
-/// Reads the rows of one long list in the background.
-pub struct Source {
-    feed: Feed,
-    state: Mutex<State>,
-    ready: Condvar,
-}
-
-fn covers(outer: &Range<usize>, inner: &Range<usize>) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
-}
-
-/// Rows to hold around those in view.
-fn around(seen: &Range<usize>, total: usize) -> Range<usize> {
-    let size = SPAN.max(seen.len() * 3).min(total);
-    let start = seen.start.saturating_sub((size - seen.len().min(size)) / 2).min(total - size);
-    start..start + size
-}
-
-impl Source {
-    fn ask(self: &Arc<Self>, seen: &Range<usize>, wait: Duration, bus: &Bus) {
-        let deadline = Instant::now() + wait;
-        let mut state = self.state.lock().unwrap();
-        let total = self.feed.len();
-        let near = seen.start.saturating_sub(MARGIN)..(seen.end + MARGIN).min(total);
-        if !covers(&state.asked, &near) {
-            state.asked = around(seen, total);
-            state.wide = Some(state.asked.clone());
-        }
-        let arrived = |state: &State| {
-            state.done.as_ref().is_some_and(|span| covers(&(span.start..span.start + span.rows.len()), seen))
-        };
-        if !wait.is_zero() && !arrived(&state) {
-            state.urgent = Some(seen.clone());
-        }
-        if !state.running {
-            state.running = true;
-            let (source, bus) = (self.clone(), bus.clone());
-            std::thread::spawn(move || source.read(&bus));
-        }
-        while !arrived(&state) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            state = self.ready.wait_timeout(state, left).unwrap().0;
-        }
-    }
-
-    fn read(self: Arc<Self>, bus: &Bus) {
-        loop {
-            let range = {
-                let mut state = self.state.lock().unwrap();
-                let next = state.urgent.take().or_else(|| state.wide.take());
-                state.running = next.is_some();
-                let Some(range) = next else { return };
-                range
-            };
-            let rows = self.feed.load(range.clone()).unwrap_or_else(|error| {
-                eprintln!("Rows {range:?}: {error}");
-                vec![Arc::default(); range.len()]
-            });
-            let mut state = self.state.lock().unwrap();
-            state.done = Some(Arc::new(Span { start: range.start, rows }));
-            // The wider read can have brought them.
-            state.urgent.take_if(|seen| covers(&range, seen));
-            drop(state);
-            self.ready.notify_all();
-            bus.send(Event::Rows(self.clone()));
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct Rows {
-    start: usize,
     total: usize,
-    loaded: Vec<Arc<Row>>,
+    held: Held<Feed>,
     /// The selected row, which stays when it is scrolled away.
     pinned: Option<(usize, Arc<Row>)>,
-    source: Option<Arc<Source>>,
     /// Whether scrolling to the end looks for others.
     pub open: bool,
 }
@@ -235,23 +149,19 @@ impl From<Vec<Row>> for Rows {
 }
 
 impl From<Vec<Arc<Row>>> for Rows {
-    fn from(loaded: Vec<Arc<Row>>) -> Self {
-        Self { total: loaded.len(), loaded, ..Default::default() }
+    fn from(rows: Vec<Arc<Row>>) -> Self {
+        Self { total: rows.len(), held: Held::whole(rows), ..Default::default() }
     }
 }
 
 impl Rows {
     /// Read the whole list, or the part around a place in a long one.
     pub fn of(feed: Feed, at: usize) -> Result<Self, String> {
-        let total = feed.len();
+        let total = paging::Feed::len(&feed);
         if total <= WHOLE {
-            return Ok(feed.load(0..total)?.into());
+            return Ok(paging::Feed::load(&feed, 0..total)?.into());
         }
-        let range = around(&(at.min(total - 1)..(at + 1).min(total)), total);
-        let loaded = feed.load(range.clone())?;
-        let state = State { asked: range.clone(), ..Default::default() };
-        let source = Some(Arc::new(Source { feed, state: Mutex::new(state), ready: Condvar::new() }));
-        Ok(Self { start: range.start, total, loaded, source, ..Default::default() })
+        Ok(Self { total, held: Held::around(feed, at)?, ..Default::default() })
     }
 
     pub fn len(&self) -> usize {
@@ -263,26 +173,16 @@ impl Rows {
     }
 
     pub fn is_long(&self) -> bool {
-        self.source.is_some()
+        self.held.source().is_some()
     }
 
-    /// The place of the first row that is held.
-    pub fn first(&self) -> usize {
-        self.start
-    }
-
-    /// The middle of the rows that are held.
+    /// The middle of the rows in view, or of a short list.
     pub fn middle(&self) -> usize {
-        self.start + self.loaded.len() / 2
-    }
-
-    fn held(&self) -> Range<usize> {
-        self.start..self.start + self.loaded.len()
+        self.held.middle().unwrap_or(self.total / 2)
     }
 
     pub fn arc(&self, i: usize) -> Option<&Arc<Row>> {
-        let pinned = || self.pinned.as_ref().filter(|(at, _)| *at == i).map(|(_, row)| row);
-        i.checked_sub(self.start).and_then(|i| self.loaded.get(i)).or_else(pinned)
+        self.held.get(i).or_else(|| self.pinned.as_ref().filter(|(at, _)| *at == i).map(|(_, row)| row))
     }
 
     /// None for a row that has not been read yet.
@@ -291,29 +191,35 @@ impl Rows {
     }
 
     pub fn get_mut(&mut self, i: usize) -> Option<&mut Row> {
-        self.arcs_mut().find(|(at, _)| *at == i).map(|(_, row)| Arc::make_mut(row))
+        let pinned = self.pinned.as_mut().filter(|(at, _)| *at == i).map(|(_, row)| row);
+        self.held.get_mut(i).or(pinned).map(Arc::make_mut)
     }
 
     /// The rows that are held.
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Row> + ExactSizeIterator {
-        self.loaded.iter().map(|row| &**row)
+    #[cfg(test)]
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Row> {
+        self.held.items().map(|row| &**row)
     }
 
     /// The rows that are held, with their places.
+    pub fn places(&self) -> impl Iterator<Item = (usize, &Row)> {
+        self.held.iter().map(|(i, row)| (i, &**row))
+    }
+
+    /// The rows that are held and the selected one, with their places.
     pub fn arcs_mut(&mut self) -> impl Iterator<Item = (usize, &mut Arc<Row>)> {
-        let held = self.held();
-        let pinned = self.pinned.iter_mut().filter(move |(at, _)| !held.contains(at)).map(|(at, row)| (*at, row));
-        let start = self.start;
-        self.loaded.iter_mut().enumerate().map(move |(i, row)| (start + i, row)).chain(pinned)
+        let pinned = self.pinned.as_mut().filter(|(at, _)| self.held.get(*at).is_none());
+        let pinned = pinned.map(|(at, row)| (*at, row));
+        self.held.iter_mut().chain(pinned)
     }
 
     pub fn position(&self, key: &RowKey) -> Option<usize> {
-        let held = self.iter().position(|row| row.key() == *key).map(|i| self.start + i);
-        held.or_else(|| self.source.as_ref()?.feed.position(key))
+        let held = self.places().find(|(_, row)| row.key() == *key).map(|(i, _)| i);
+        held.or_else(|| self.held.source()?.feed.position(key))
     }
 
     pub fn is_from(&self, source: &Arc<Source>) -> bool {
-        self.source.as_ref().is_some_and(|s| Arc::ptr_eq(s, source))
+        self.held.source().is_some_and(|s| Arc::ptr_eq(s, source))
     }
 
     /// Keep the selected row while others are scrolled away.
@@ -321,13 +227,10 @@ impl Rows {
         self.pinned = selected.and_then(|i| Some((i, self.arc(i)?.clone())));
     }
 
-    /// Take the rows that were read last. False if there are no new ones.
+    /// Take the rows that were read since. False if there are no new ones.
     pub fn adopt(&mut self, selected: Option<usize>) -> bool {
-        let Some(span) = self.source.as_ref().and_then(|s| s.state.lock().unwrap().done.clone()) else { return false };
         self.pin(selected);
-        self.start = span.start;
-        self.loaded.clone_from(&span.rows);
-        true
+        self.held.adopt()
     }
 
     /// Have the rows in view, waiting a moment for those that are missing, and read ahead.
@@ -338,17 +241,11 @@ impl Rows {
             self.open = false;
             bus.send(Event::More);
         }
-        let Some(source) = self.source.clone().filter(|_| !seen.is_empty()) else { return false };
-        let held = self.held();
-        if !covers(&held, &seen) {
-            source.ask(&seen, PATIENCE, bus);
-            return self.adopt(selected);
+        if !self.held.has(&seen) {
+            self.pin(selected);
         }
-        let near = seen.start.saturating_sub(MARGIN)..(seen.end + MARGIN).min(self.total);
-        if !covers(&held, &near) {
-            source.ask(&seen, Duration::ZERO, bus);
-        }
-        false
+        let bus = bus.clone();
+        self.held.reach(&seen, move |source| bus.send(Event::Rows(source.clone())))
     }
 
     /// Whether both show the same, as far as is known.
@@ -356,12 +253,12 @@ impl Rows {
         !self.is_long()
             && !other.is_long()
             && self.total == other.total
-            && self.loaded.iter().zip(&other.loaded).all(|(a, b)| Arc::ptr_eq(a, b) || a.same(b))
+            && self.held.items().zip(other.held.items()).all(|(a, b)| Arc::ptr_eq(a, b) || a.same(b))
     }
 
     #[cfg(test)]
     pub fn push(&mut self, row: Row) {
-        self.loaded.push(Arc::new(row));
+        self.held.push(Arc::new(row));
         self.total += 1;
     }
 }
@@ -379,8 +276,8 @@ impl IndexMut<usize> for Rows {
     }
 }
 
-#[cfg(windows)]
 /// Whether a place shows the same row in both lists.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn same_at(a: &Rows, b: &Rows, i: usize) -> bool {
     match (a.arc(i), b.arc(i)) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same(b),

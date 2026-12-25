@@ -44,8 +44,6 @@ pub struct Pane {
     watch: RefCell<Option<Retained<Typed>>>,
     files: Table,
     fields: Table,
-    text: Retained<NSTextView>,
-    text_frame: Retained<NSScrollView>,
     message: Retained<NSStackView>,
     note: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
@@ -89,8 +87,7 @@ impl Pane {
         files.title_columns(columns.map(|(name, _)| name));
         let columns = [(FIELD_COLUMNS[0], 190.), (FIELD_COLUMNS[1], 350.)];
         let fields = Table::new(&columns, Look { grow: 1, ..LIST }, Hooks::default());
-        let (text, text_frame) = reader("", false);
-        for frame in [&files.frame, &fields.frame, &text_frame] {
+        for frame in [&files.frame, &fields.frame] {
             inside(&body, frame, [1.; 4]);
         }
         let message = line(8.);
@@ -113,8 +110,6 @@ impl Pane {
             watch: RefCell::default(),
             files,
             fields,
-            text,
-            text_frame,
             message,
             note,
             spinner,
@@ -279,9 +274,11 @@ impl Pane {
             });
             let weak = own();
             hooks.menu = Box::new(move |row| {
-                let (shown, own) = weak.upgrade()?.field(row)?;
+                let pane = weak.upgrade()?;
+                let (shown, own) = pane.field(row)?;
+                let id = pane.detail.borrow().as_ref()?.borrow().id;
                 let menu = menu("");
-                for act in shown.acts(own) {
+                for act in shown.acts(own, id) {
                     let (weak, shown) = (weak.clone(), shown.clone());
                     menu.addItem(&item(act.label(), move || {
                         if let Some(pane) = weak.upgrade() {
@@ -298,17 +295,19 @@ impl Pane {
         match act {
             Field::Open => self.links.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
             Field::Copy => copy(&shown.value),
+            Field::Relationship(id) => self.links.bus.send(Event::CopyMetadata(id, shown.key.clone())),
+            Field::FullMetadata(id) => self.links.bus.send(Event::CopyMetadata(id, None)),
             Field::CopyUrl => copy(&shown.urls.join("\n")),
             Field::Search => (self.links.search)(shown.query.as_deref().unwrap_or_default()),
             Field::Edit => self.links.bus.send(Event::Run(Action::Fields, (self.links.selected)())),
         }
     }
 
-    /// A row of metadata, and whether it can be edited.
+    /// A row of the active tab, and whether it can be edited.
     fn field(&self, row: usize) -> Option<(Shown, bool)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?.borrow();
-        Some((detail.metadata.get(row)?.clone(), detail.own))
+        Some((self.listed.borrow().get(row)?.clone(), detail.editable(self.chosen.get())))
     }
 
     fn with_tree<T>(&self, run: impl FnOnce(&mut Tree) -> T) -> Option<T> {
@@ -347,34 +346,30 @@ impl Pane {
         self.layout();
     }
 
-    /// Whether the text was replaced.
-    fn set_details(&self, text: &str) -> bool {
-        let differs = self.text.string().to_string() != text;
-        if differs {
-            self.text.setString(&ns(text));
+    fn update_fields(&self) {
+        let rows = self.detail.borrow().as_ref().map_or(vec![], |d| {
+            let d = d.borrow();
+            d.fields(d.tab(self.chosen.get()))
+        });
+        if *self.listed.borrow() != rows {
+            let count = rows.len();
+            let same_keys = self.listed.borrow().iter().map(|r| &r.name).eq(rows.iter().map(|r| &r.name));
+            self.listed.replace(rows);
+            if same_keys {
+                self.fields.refresh();
+            } else {
+                self.fields.show(count, None, None);
+            }
         }
-        differs
     }
 
     pub fn changed(&self) {
+        self.update_fields();
         let moved = {
             let shared = self.detail.borrow();
             let detail = shared.as_ref().map(|d| d.borrow());
-            let text = detail.as_ref().map_or_else(String::new, |d| d.text(d.tab(self.chosen.get())));
-            if self.set_details(&text) {
-                self.text.scrollRangeToVisible(NSRange::new(0, 0));
-            }
-            // Rows that stay keep the selection and the scroll position.
-            let rows = detail.as_ref().map_or(vec![], |d| d.metadata.clone());
             set_text(&self.note, detail.as_ref().map_or("Nothing selected", |d| d.note(self.chosen.get())));
             let tabs = detail.as_ref().map(|d| d.tabs().map(|(tab, _)| tab).collect::<Vec<_>>());
-            drop(detail);
-            drop(shared);
-            if *self.listed.borrow() != rows {
-                let count = rows.len();
-                self.listed.replace(rows);
-                self.fields.show(count, None, None);
-            }
             tabs.is_some_and(|tabs| tabs != *self.shown.borrow())
         };
         // The files can have arrived.
@@ -389,18 +384,15 @@ impl Pane {
 
     pub fn download(&self) {
         self.files.refresh();
-        let text = self.detail.borrow().as_ref().and_then(|detail| {
-            let d = detail.borrow();
-            (d.tab(self.chosen.get()) == Tab::Details).then(|| d.text(Tab::Details))
-        });
-        if let Some(text) = text {
-            self.set_details(&text);
+        if self.detail.borrow().as_ref().is_some_and(|d| d.borrow().tab(self.chosen.get()) == Tab::Details) {
+            self.update_fields();
         }
     }
 
     fn layout(&self) {
+        self.update_fields();
         // Showing a tab can move the focus and with it the selection, which reads the detail again.
-        let (tab, tabs, fields, tree, loading, folder, text) = {
+        let (tab, tabs, fields, tree, loading, folder) = {
             let detail = self.detail.borrow();
             let detail = detail.as_ref().map(|d| d.borrow());
             let is = |test: fn(&Detail) -> bool| detail.as_ref().is_some_and(|d| test(d));
@@ -414,12 +406,8 @@ impl Pane {
                 is(|d| d.tree().is_some()),
                 is(|d| d.loading()),
                 is(|d| d.is_folder()),
-                detail.as_ref().map(|d| d.text(d.tab(self.chosen.get()))),
             )
         };
-        if let Some(text) = text {
-            self.set_details(&text);
-        }
         let files = tab == Some(Tab::Files);
         let (tree, loading) = (files && tree, files && loading);
         // SAFETY: the animation has no sender.
@@ -444,12 +432,10 @@ impl Pane {
         }
         self.tabs.setHidden(tab.is_none());
         self.filter.setHidden(!(tree && folder));
-        let text = matches!(tab, Some(Tab::Details | Tab::Related));
-        let fields = tab == Some(Tab::Metadata) && fields;
+        let fields = matches!(tab, Some(Tab::Details | Tab::Related)) || (tab == Some(Tab::Metadata) && fields);
         self.files.frame.setHidden(!tree);
         self.fields.frame.setHidden(!fields);
-        self.text_frame.setHidden(!text);
-        self.message.setHidden(tree || fields || text);
+        self.message.setHidden(tree || fields);
         if tree {
             self.files.refresh();
         }

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use nova_core::{
     query::bytes, replication::Policy, FetchOutcome, IndexKeys as KeySet, KeyBackup, KeyLock, Nova, Protection,
-    SearchMode, Secret, BITTORRENT, SEED,
+    SearchMode, Secret, BITTORRENT, FORWARD, SEED,
 };
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal};
@@ -355,12 +355,24 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         number: usize,
     },
-    /// Enable or disable the BitTorrent bridge.
+    /// Enable or disable the BitTorrent bridge, or show its settings.
     Bittorrent {
-        state: Switch,
-        /// Seed managed v1 and hybrid downloads only.
+        #[arg(required_if_eq_any([("seed", "true"), ("forward", "true")]))]
+        state: Option<Switch>,
+        /// Seed downloads for as long as Nova runs.
         #[arg(long)]
         seed: bool,
+        /// Ask the router to open the ports.
+        #[arg(long, conflicts_with = "seed")]
+        forward: bool,
+        /// Where peers connect. Nova uses the next port too.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// List the torrents to seed, or stop one and delete Nova's copy of it.
+    Seeding {
+        #[arg(long, value_name = "INFOHASH")]
+        stop: Option<String>,
     },
 }
 
@@ -614,6 +626,7 @@ fn run(mut args: Args) -> Result<Value, String> {
         Serve => {
             println!("{}", json!({"peer_id":node.peer_id(),"data_dir":node.directory()}));
             node.rebuild_search_dbs()?;
+            node.keep_seeding();
             loop {
                 std::thread::park();
             }
@@ -913,15 +926,25 @@ fn run(mut args: Args) -> Result<Value, String> {
             node.attach_nzb(&index, file, path.as_deref(), &nzb, number)?;
             return Ok(json!({"attached":true}));
         }
-        Bittorrent { state, seed } => {
-            let on = matches!(state, Switch::On);
-            if seed {
-                node.set_option(BITTORRENT, SEED, on)?;
-            } else {
-                node.set_extension(BITTORRENT, on)?;
+        Bittorrent { state, seed, forward, port } => {
+            if let Some(state) = state {
+                let on = matches!(state, Switch::On);
+                match (seed, forward) {
+                    (true, _) => node.set_option(BITTORRENT, SEED, on)?,
+                    (_, true) => node.set_option(BITTORRENT, FORWARD, on)?,
+                    _ => node.set_extension(BITTORRENT, on)?,
+                }
             }
-            return Ok(json!(node.extensions()?));
+            if let Some(port) = port {
+                node.set_torrent_port(port)?;
+            }
+            return Ok(json!({"extensions":node.extensions()?,"port":node.torrent_port()?}));
         }
+        Seeding { stop: Some(infohash) } => {
+            let freed = node.stop_seeding_torrent(&infohash, None)?;
+            return Ok(json!({"freed":freed}));
+        }
+        Seeding { stop: None } => return Ok(json!(node.seeded()?)),
         History { clear: true } => node.clear_history(&[])?,
         History { clear: false } => return Ok(json!(node.history()?)),
     }

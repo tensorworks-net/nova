@@ -2,9 +2,12 @@
 
 Select a download in **Transfers** or **All files** to see its **Files** tab.
 Each file has a progress bar. Green blocks are downloaded, blue blocks are
-downloading and gray blocks are still waiting. **Details** shows the transfer
-status, date and location when available. Files that you never downloaded have
-no bar.
+downloading and gray blocks are still waiting. Files that you never downloaded
+have no bar.
+
+**Details** lists the transfer status, date, destination and file properties
+in separate rows when available. Right-click a row and choose **Copy value**
+to copy just that value, such as a file hash or destination path.
 
 Right-click **Transfers** in the left sidebar and choose **Pause all transfers**,
 or use the same button in the Transfers toolbar.
@@ -12,10 +15,15 @@ or use the same button in the Transfers toolbar.
 resume just one download, right-click it in either list. You can also pause a
 single file in **Files** while the rest of the folder continues.
 
+Downloads continue when you start Nova again, with the same files, priorities
+and pauses. If nobody has a file at that moment, the download shows **Waiting
+for peers** until somebody does.
+
 Right-click a running download and choose **Download priority**. High runs
 before Normal, then Low. Downloads at the same priority can run together.
 Within a folder, **File priority** sets the order of its files. You can change
-it before starting a download or while it runs.
+it before starting a download or while it runs. Files of a torrent with the same
+priority download together.
 
 **Peers** shows the current download and upload speed of each peer.
 
@@ -43,8 +51,9 @@ stays readable either way.
 
 ## Previews
 
-Right-click a file and choose **Preview**, or use the button above **Files**. It
-opens on the right before the download finishes.
+Right-click a file in the main list or the **Files** pane and choose **Preview**.
+You can preview an individual file inside a folder this way. The preview
+opens on the right without starting a download.
 Nova fetches the parts that the preview asks for, checks them, and drops them
 when you close it. Text, images, audio, video and SQLite databases have a
 preview. A song or video starts with its first few MB and gets more while it

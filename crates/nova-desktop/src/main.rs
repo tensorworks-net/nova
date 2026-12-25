@@ -13,6 +13,7 @@ mod linux;
 mod macos;
 mod menu;
 mod metadata;
+mod paging;
 mod preview;
 mod rows;
 mod shield;

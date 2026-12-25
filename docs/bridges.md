@@ -28,6 +28,57 @@ The enabled bridge may contact trackers, the DHT and BitTorrent peers
 during downloads and preservation. Use `nova-cli bridge bittorrent off`
 to stop contact with BitTorrent peers.
 
+### Seeding
+
+Nova seeds every torrent that you download for as long as it runs, and starts
+again when you open it the next time. This includes v2 torrents. It seeds from
+the copy that it keeps for other Nova peers, so seeding takes no space of its
+own. The files in your downloads folder are a separate copy that you can move,
+change or delete.
+
+Select a torrent and choose **Stop seeding** to end it and delete Nova's copy.
+`nova-cli seeding` lists what is seeded, and `nova-cli seeding --stop INFOHASH`
+ends one. Clear **Keep seeding** in **Settings > Network** to seed nothing.
+Volunteer copies are never seeded to BitTorrent.
+
+### Connections
+
+Peers connect over TCP and uTP, with IPv4 and IPv6. Nova chooses a port the
+first time and keeps it. Downloads use the port after it. **Open ports on the
+router** asks your router over UPnP to let peers in at both. The router closes
+them again up to 30 minutes after Nova quits. If your router does not support
+UPnP, forward both ports to this computer yourself. You can change the port in
+**Settings > Network** or with `nova-cli bittorrent --port 28000`.
+
+### Private trackers
+
+The links of many trackers contain a personal key. Nova keeps the trackers of
+private torrents, and links that look personal, in a file on this computer and
+out of the index. An index with a private torrent cannot be published. Peers of
+a private torrent only come from its own tracker.
+
+If you published such a torrent with an older version of Nova, others can have
+its tracker links. Ask the tracker for a new key.
+
+### Open torrents with Nova
+
+Turn on **Open magnet links** or **Open .torrent files** in **Settings >
+General** to make Nova the default program for them. Both are off at first.
+If you turn one off again, the program that you used before gets it back.
+When Windows already has a default for them, only you can change it. Nova
+then opens the settings of Windows, where you choose Nova.
+
+When you open a torrent, Nova shows what it is and asks which of your public
+indexes to add it to. The first choice is an index named **Torrents**, which
+Nova creates if you have none. **Download now** also starts the download. The
+index stays on your computer until you publish it. A torrent that the index
+already has is not added twice.
+
+A magnet link only holds a hash, so Nova asks BitTorrent peers for the list of
+files, for up to three minutes. Links for v2 torrents do not work this way. Use
+the .torrent file for those. If the BitTorrent bridge is off, Nova asks before
+it turns it on. Nothing contacts a peer before you agree.
+
 ## Verified file bridges
 
 Use the CLI to add an exact source. For example, with a local Kubo node on

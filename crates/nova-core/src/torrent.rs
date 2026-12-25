@@ -1,13 +1,21 @@
+pub(crate) mod ledger;
+pub(crate) mod magnet;
 pub(crate) mod pieces;
+mod router;
+pub(crate) mod seeder;
+pub(crate) mod seeding;
 pub(crate) mod swarm;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent,
+    Session, SessionOptions,
 };
 use serde_bytes::ByteBuf;
 use serde_json::{Map, Value};
@@ -33,6 +41,38 @@ nova:fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 nova:ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 ";
 const POLL: Duration = Duration::from_millis(400);
+/// How long the client stays ready for another download.
+const LINGER: Duration = Duration::from_secs(60);
+
+/// Where BitTorrent peers reach this device. The seeder has this port and the client for downloads the next one. It
+/// is chosen once, so that a router can be set up for it.
+pub(crate) fn port(profile: &Path) -> Result<u16, String> {
+    if let Some(port) = crate::extensions::load(profile)?.torrent_port {
+        return Ok(port);
+    }
+    let _lock = crate::write_lock(profile)?;
+    let mut settings = crate::extensions::load(profile)?;
+    if let Some(port) = settings.torrent_port {
+        return Ok(port);
+    }
+    // Below the ports that systems hand out to outgoing connections.
+    let free = |port: u16| std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_ok();
+    let random = || rand::random::<u16>() % 12_000 + 20_000;
+    let port = (0..50).map(|_| random()).find(|&port| free(port) && free(port + 1)).unwrap_or_else(random);
+    settings.torrent_port = Some(port);
+    crate::extensions::save(profile, &settings)?;
+    Ok(port)
+}
+
+/// How Nova names itself to trackers and peers, with its version and a random part.
+fn peer_id() -> [u8; 20] {
+    let mut id = *b"-NV0000-000000000000";
+    for (digit, n) in id[3..7].iter_mut().zip(env!("CARGO_PKG_VERSION").bytes().filter(u8::is_ascii_digit)) {
+        *digit = n;
+    }
+    id[8..].fill_with(|| b'a' + rand::random::<u8>() % 26);
+    id
+}
 
 /// Read a torrent as one entry. Files are listed when it holds a folder.
 pub fn import(
@@ -73,6 +113,7 @@ pub fn import(
         Some(0)
     };
     let (info_root, info_size) = store.import_bytes(&torrent.info).map_err(|e| e.to_string())?;
+    let trackers = ledger::separate(store.base(), &torrent.infohash, torrent.trackers, torrent.private)?;
     let mut all = Map::new();
     all.insert("infohash".into(), hex::encode(&torrent.infohash).into());
     all.insert("piece_length".into(), torrent.piece_length.into());
@@ -80,7 +121,7 @@ pub fn import(
     let source = TorrentSource {
         file,
         infohash: ByteBuf::from(torrent.infohash),
-        trackers: torrent.trackers,
+        trackers,
         info_root: ByteBuf::from(info_root.to_vec()),
         info_size,
     };
@@ -100,11 +141,42 @@ pub fn fetch_layout(
     Ok((pieces::Layout::parse(&info, t)?, info))
 }
 
+/// Counts something for as long as it lasts.
+struct Count<'a>(&'a AtomicUsize);
+
+impl<'a> Count<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Count<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// The files of one torrent that downloads wait for.
+#[derive(Default)]
+struct Wanted {
+    /// By download.
+    files: HashMap<u64, HashSet<usize>>,
+    /// Finished files that are in the store now.
+    taken: HashSet<usize>,
+}
+
 pub struct Bridge {
     dir: PathBuf,
     session: Arc<tokio::sync::Mutex<Option<Arc<Session>>>>,
     opts: BridgeOptions,
     settings: Option<PathBuf>,
+    /// By infohash. A torrent is in the client for as long as it is in here.
+    wanted: Arc<Mutex<HashMap<Vec<u8>, Wanted>>>,
+    /// Held while a torrent enters or leaves the client.
+    gate: tokio::sync::Mutex<()>,
+    searches: Arc<AtomicUsize>,
+    pub(crate) seeder: Mutex<Option<seeding::Active>>,
 }
 
 #[derive(Default, Clone)]
@@ -112,6 +184,8 @@ pub struct BridgeOptions {
     pub initial_peers: Vec<std::net::SocketAddr>,
     pub listen: bool,
     pub disable_dht: bool,
+    /// Seed without trackers, the DHT or a router.
+    pub offline: bool,
 }
 
 impl Bridge {
@@ -123,7 +197,45 @@ impl Bridge {
     }
 
     pub fn with_options(data_dir: &Path, opts: BridgeOptions) -> Self {
-        Self { dir: data_dir.join(TORRENTS_DIR), session: Default::default(), opts, settings: None }
+        Self {
+            dir: data_dir.join(TORRENTS_DIR),
+            session: Default::default(),
+            opts,
+            settings: None,
+            wanted: Default::default(),
+            gate: Default::default(),
+            searches: Default::default(),
+            seeder: Default::default(),
+        }
+    }
+
+    /// The infohashes of all torrents that are being downloaded.
+    pub(crate) fn downloading(&self) -> Vec<Vec<u8>> {
+        let mut all: Vec<_> = self.wanted.lock().unwrap().keys().cloned().collect();
+        all.sort();
+        all
+    }
+
+    /// Do something with the folder of a torrent, unless a download uses it.
+    pub(crate) fn while_idle<T>(&self, infohash: &[u8], work: impl FnOnce() -> T) -> Option<T> {
+        let wanted = self.wanted.lock().unwrap();
+        (!wanted.contains_key(infohash)).then(work)
+    }
+
+    /// Where to listen: at the port from the settings, or at any other while that is taken.
+    /// Also returns whether a router has to let peers in there.
+    fn listener(&self) -> Result<(ListenerOptions, bool), String> {
+        let mut options = ListenerOptions { mode: ListenerMode::TcpAndUtp, ..Default::default() };
+        let mut port = 0;
+        let mut forward = false;
+        if let Some(profile) = &self.settings {
+            port = self::port(profile)? + 1;
+            forward = crate::extensions::option(profile, crate::BITTORRENT, crate::FORWARD);
+        }
+        let (listener, fixed) = seeder::listen(port)?;
+        options.listen_addr = listener.bind_addr();
+        options.ipv4_only = options.listen_addr.is_ipv4();
+        Ok((options, fixed && forward && port != 0))
     }
 
     async fn session(&self) -> Result<Arc<Session>, String> {
@@ -143,6 +255,7 @@ impl Bridge {
         } else {
             None
         };
+        let (listen, forward) = if self.opts.listen { Some(self.listener()?).unzip() } else { (None, None) };
         let limits = self.settings.as_ref().map(|dir| Limits::of(dir));
         let options = SessionOptions {
             blocklist_url,
@@ -152,15 +265,7 @@ impl Bridge {
                 Some(DhtSessionConfig { persistence: None, ..Default::default() })
             },
             persistence: None,
-            listen: if self.opts.listen {
-                Some(ListenerOptions {
-                    listen_addr: (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
-                    ipv4_only: true,
-                    ..Default::default()
-                })
-            } else {
-                None
-            },
+            listen,
             ratelimits: librqbit::limits::LimitsConfig {
                 upload_bps: limits.as_ref().and_then(|l| l.up().outside()),
                 download_bps: limits.as_ref().and_then(|l| l.down().outside()),
@@ -170,14 +275,19 @@ impl Bridge {
         let session = Session::new_with_opts(self.dir.clone(), options)
             .await
             .map_err(|e| format!("starting the BitTorrent client: {e:#}"))?;
+        if let Some(addr) = session.listen_addr().filter(|_| forward == Some(true)) {
+            router::forward(addr.port(), session.cancellation_token().child_token());
+        }
         *slot = Some(Arc::clone(&session));
         if let Some(dir) = self.settings.clone() {
             // Another process may disable the bridge or change the limits during a download.
             let sessions = Arc::downgrade(&self.session);
             let active = Arc::downgrade(&session);
+            let (wanted, searches) = (self.wanted.clone(), self.searches.clone());
             tokio::spawn(async move {
                 let limits = Limits::of(&dir);
                 let mut moved = (0, 0);
+                let mut used = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let (Some(sessions), Some(active)) = (sessions.upgrade(), active.upgrade()) else {
@@ -187,7 +297,11 @@ impl Bridge {
                     if !slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &active)) {
                         break;
                     }
-                    if !crate::extensions::is_enabled(&dir, crate::BITTORRENT) {
+                    if searches.load(Relaxed) > 0 || !wanted.lock().unwrap().is_empty() {
+                        used = Instant::now();
+                    }
+                    let idle = used.elapsed() > LINGER;
+                    if idle || !crate::extensions::is_enabled(&dir, crate::BITTORRENT) {
                         slot.take();
                         active.stop().await;
                         break;
@@ -223,37 +337,189 @@ impl Bridge {
         }
     }
 
-    pub async fn download(
-        &self,
-        info: &[u8],
-        t: &TorrentSource,
-        size: u64,
-        seed: bool,
-        cancel: &crate::DownloadCancel,
-        progress: &mut (dyn FnMut(u64, Option<crate::BlockMap>) + Send),
-    ) -> Result<PathBuf, String> {
-        let session = self.session().await?;
+    /// Have the client download these files of a torrent together. They are given up when the result is dropped.
+    pub async fn join(self: &Arc<Self>, info: &[u8], t: &TorrentSource, files: Vec<Member>) -> Result<Managed, String> {
         let bytes = bencode::torrent_file(info, &swarm::public_trackers(&t.trackers).await)?;
-        let file = t.file()? as usize;
-        let output = self.dir.join(hex::encode(&t.infohash));
+        let _gate = self.gate.lock().await;
+        let session = self.session().await?;
+        let (key, user) = (t.infohash.to_vec(), rand::random());
+        let union: Vec<_> = {
+            let mut wanted = self.wanted.lock().unwrap();
+            let torrent = wanted.entry(key.clone()).or_default();
+            torrent.files.insert(user, files.iter().map(|m| m.file).collect());
+            torrent.files.values().flatten().copied().collect::<HashSet<_>>().into_iter().collect()
+        };
         let opts = AddTorrentOptions {
-            only_files: Some(vec![file]),
+            only_files: Some(union),
             overwrite: true,
-            output_folder: Some(output.to_string_lossy().into_owned()),
-            initial_peers: if self.opts.initial_peers.is_empty() {
-                None
-            } else {
-                Some(self.opts.initial_peers.clone())
-            },
+            output_folder: Some(self.dir.join(hex::encode(&key)).to_string_lossy().into_owned()),
+            initial_peers: Some(self.opts.initial_peers.clone()).filter(|peers| !peers.is_empty()),
             ..Default::default()
         };
-        let (id, handle) =
-            match session.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await.map_err(|e| format!("{e:#}"))? {
-                AddTorrentResponse::Added(id, handle) | AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle),
-                AddTorrentResponse::ListOnly(_) => return Err("unexpected list-only response".into()),
-            };
+        let added = match session.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await {
+            Ok(AddTorrentResponse::Added(id, handle) | AddTorrentResponse::AlreadyManaged(id, handle)) => {
+                Ok((id, handle))
+            }
+            Ok(AddTorrentResponse::ListOnly(_)) => Err("unexpected list-only response".into()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let (id, handle) = added.inspect_err(|_| {
+            self.forget(&key, user);
+        })?;
+        let share = Share { bridge: self.clone(), session, handle, id, key, user };
+        Ok(Managed { share: Arc::new(share), files: files.into(), runtime: tokio::runtime::Handle::current() })
+    }
+
+    /// Returns whether someone else still wants the torrent.
+    fn forget(&self, key: &[u8], user: u64) -> bool {
+        let mut wanted = self.wanted.lock().unwrap();
+        let Some(torrent) = wanted.get_mut(key) else { return false };
+        torrent.files.remove(&user);
+        if torrent.files.is_empty() {
+            wanted.remove(key);
+            return false;
+        }
+        true
+    }
+}
+
+/// A file of a torrent that a download wants, by its place among the files of the download and in the torrent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Member {
+    pub row: usize,
+    pub file: usize,
+    pub size: u64,
+}
+
+struct Share {
+    bridge: Arc<Bridge>,
+    session: Arc<Session>,
+    handle: Arc<ManagedTorrent>,
+    id: usize,
+    key: Vec<u8>,
+    user: u64,
+}
+
+/// A download's share in a torrent of the client.
+pub(crate) struct Managed {
+    share: Arc<Share>,
+    files: Mutex<Vec<Member>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Share {
+    /// Bring the client in line with what all downloads want of this torrent now.
+    async fn apply(&self) -> Result<(), String> {
+        self.handle.wait_until_initialized().await.map_err(|e| format!("{e:#}"))?;
+        let _gate = self.bridge.gate.lock().await;
+        let union: HashSet<usize> = match self.bridge.wanted.lock().unwrap().get(&self.key) {
+            Some(torrent) => torrent.files.values().flatten().copied().collect(),
+            None => return Ok(()),
+        };
+        let failed = |e| format!("{e:#}");
+        if union.is_empty() {
+            if !self.handle.is_paused() {
+                self.session.pause(&self.handle).await.map_err(failed)?;
+            }
+            return Ok(());
+        }
+        let now: Option<HashSet<_>> = self.handle.only_files().map(|files| files.into_iter().collect());
+        if now.is_none_or(|now| now != union) {
+            self.session.update_only_files(&self.handle, &union).await.map_err(failed)?;
+        }
+        if self.handle.is_paused() {
+            self.session.unpause(&self.handle).await.map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn want(&self, files: HashSet<usize>) {
+        if let Some(torrent) = self.bridge.wanted.lock().unwrap().get_mut(&self.key) {
+            torrent.files.insert(self.user, files);
+        }
+    }
+
+    /// Whether the folder has parts of files that are still to be finished. Pieces that reach into a finished file
+    /// do not count.
+    fn is_partial(&self, taken: &HashSet<usize>) -> bool {
+        let api = librqbit::Api::new(self.session.clone(), None);
+        let Ok((bits, _)) = api.api_dump_haves(TorrentIdOrHash::Id(self.id)) else { return true };
+        let left = self.handle.with_metadata(|m| {
+            let mut done = vec![false; bits.len()];
+            for (_, file) in m.file_infos.iter().enumerate().filter(|(i, _)| taken.contains(i)) {
+                done[file.piece_range_usize()].fill(true);
+            }
+            bits.iter().zip(done).any(|(have, done)| *have && !done)
+        });
+        left.unwrap_or(true)
+    }
+
+    async fn leave(&self) {
+        let gate = self.bridge.gate.lock().await;
+        let taken = self.bridge.wanted.lock().unwrap().get(&self.key).map(|t| t.taken.clone()).unwrap_or_default();
+        let partial = self.is_partial(&taken);
+        if self.bridge.forget(&self.key, self.user) {
+            drop(gate);
+            let _ = self.apply().await;
+            return;
+        }
+        let _ = self.session.delete(TorrentIdOrHash::Id(self.id), false).await;
+        if partial {
+            return;
+        }
+        let folder = self.bridge.dir.join(hex::encode(&self.key));
+        for _ in 0..20 {
+            // Windows keeps a file for as long as the client has it open.
+            if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Gets how much there is of the file, which parts of it, and how much of each file in the torrent.
+type Received<'a> = dyn FnMut(u64, Option<crate::BlockMap>, &[u64]) + Send + 'a;
+
+impl Managed {
+    /// Change which files to download.
+    pub fn select(&self, files: Vec<Member>) -> Result<(), String> {
+        self.share.want(files.iter().map(|m| m.file).collect());
+        *self.files.lock().unwrap() = files;
+        self.runtime.block_on(self.share.apply())
+    }
+
+    /// Stop downloading, unless files are selected again at once.
+    pub fn release(&self) {
+        self.share.want(HashSet::new());
+        let share = Arc::downgrade(&self.share);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Some(share) = share.upgrade() {
+                if let Err(e) = share.apply().await {
+                    eprintln!("BitTorrent: {e}");
+                }
+            }
+        });
+    }
+
+    /// Whether the client has a part of this file.
+    pub fn has_begun(&self, file: u64) -> bool {
+        self.share.handle.stats().file_progress.get(file as usize).is_some_and(|n| *n > 0)
+    }
+
+    /// Wait for one file, which is still in the client's folder then. Returns none if others that this download
+    /// wants are finished before it. Progress also gets how much there is of each file.
+    pub async fn receive(
+        &self,
+        file: u64,
+        size: u64,
+        cancel: &crate::DownloadCancel,
+        progress: &mut Received<'_>,
+    ) -> Result<Option<PathBuf>, String> {
+        let Share { bridge, session, handle, id, .. } = &*self.share;
+        let file = file as usize;
         let receive = async {
-            handle.wait_until_initialized().await.map_err(|e| format!("{e:#}"))?;
             let (relative, len, pieces, unit) = handle
                 .with_metadata(|m| {
                     m.file_infos.get(file).map(|f| {
@@ -265,15 +531,10 @@ impl Bridge {
             if len != size {
                 return Err(format!("the torrent says this file is {len} bytes, the index says {size}"));
             }
-            if let Some(selected) = handle.only_files() {
-                if !selected.contains(&file) {
-                    let union = selected.into_iter().chain([file]).collect();
-                    session.update_only_files(&handle, &union).await.map_err(|e| format!("{e:#}"))?;
-                }
-            }
+            handle.wait_until_initialized().await.map_err(|e| format!("{e:#}"))?;
             let api = librqbit::Api::new(session.clone(), None);
             loop {
-                if !self.session.lock().await.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                if !bridge.session.lock().await.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
                     return Err("BitTorrent has been turned off.".into());
                 }
                 let stats = handle.stats();
@@ -281,35 +542,59 @@ impl Bridge {
                     return Err(format!("torrent download failed: {err}"));
                 }
                 let done = stats.file_progress.get(file).copied().unwrap_or(0).min(size);
-                let map = api.api_dump_haves(TorrentIdOrHash::Id(id)).ok().and_then(|(bits, _)| {
+                let map = api.api_dump_haves(TorrentIdOrHash::Id(*id)).ok().and_then(|(bits, _)| {
                     let have = bits.get(pieces.clone())?;
                     Some(crate::BlockMap::torrent(size, unit.into(), have.len() as u64, |range| {
                         have[range].count_ones() as u32
                     }))
                 });
-                progress(done, map);
-                if stats.finished {
-                    break;
+                progress(done, map, &stats.file_progress);
+                if done == size {
+                    return Ok(Some(handle.output_folder().join(relative)));
+                }
+                if !self.finished(&stats.file_progress, file).is_empty() {
+                    return Ok(None);
                 }
                 tokio::time::sleep(POLL).await;
             }
-            Ok(handle.output_folder().join(relative))
         };
-        let result = tokio::select! {
+        tokio::select! {
             _ = cancel.cancelled() => Err(crate::DOWNLOAD_CANCELLED.into()),
             result = receive => result,
-        };
-        if !seed || result.is_err() {
-            // Other files may still use this torrent.
-            let others: std::collections::HashSet<_> =
-                handle.only_files().unwrap_or_default().into_iter().filter(|&i| i != file).collect();
-            if others.is_empty() {
-                let _ = session.delete(TorrentIdOrHash::Id(id), false).await;
-            } else {
-                let _ = session.update_only_files(&handle, &others).await;
-            }
         }
-        result
+    }
+
+    /// The selected files that the client has all of, except one.
+    fn finished(&self, progress: &[u64], but: usize) -> Vec<Member> {
+        let files = self.files.lock().unwrap();
+        files.iter().filter(|m| m.file != but && progress.get(m.file) == Some(&m.size)).copied().collect()
+    }
+
+    /// The selected files that can be moved out of the client's folder now.
+    pub fn ready(&self) -> Vec<Member> {
+        self.finished(&self.share.handle.stats().file_progress, usize::MAX)
+    }
+
+    pub fn selected(&self) -> Vec<Member> {
+        self.files.lock().unwrap().clone()
+    }
+
+    /// Note that a finished file was moved out of the client's folder, or is here in another way.
+    pub fn took(&self, file: u64) {
+        self.files.lock().unwrap().retain(|m| m.file != file as usize);
+        if let Some(torrent) = self.share.bridge.wanted.lock().unwrap().get_mut(&self.share.key) {
+            torrent.taken.insert(file as usize);
+        }
+    }
+}
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        let leave = self.share.leave();
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(|| self.runtime.block_on(leave)),
+            Err(_) => self.runtime.block_on(leave),
+        }
     }
 }
 
@@ -418,40 +703,50 @@ mod tests {
         let waiting =
             Bridge::with_options(&temp_dir("waiting"), BridgeOptions { disable_dht: true, ..Default::default() });
         let cancel = crate::DownloadCancel::new();
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(10),
-            waiting.download(&info, t, big.size, true, &cancel, &mut |_, _| cancel.cancel()),
-        )
-        .await
-        .unwrap();
+        let number = big.file.unwrap();
+        let member = Member { row: 0, file: number as usize, size: big.size };
+        let waiting = Arc::new(waiting);
+        let managed = waiting.join(&info, t, vec![member]).await.unwrap();
+        let mut stop = |_: u64, _: Option<crate::BlockMap>, _: &[u64]| cancel.cancel();
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(10), managed.receive(number, big.size, &cancel, &mut stop))
+                .await
+                .unwrap();
         assert_eq!(stopped.unwrap_err(), crate::DOWNLOAD_CANCELLED);
+        assert_eq!(waiting.downloading(), [t.infohash.to_vec()]);
+        drop(managed);
+        assert!(waiting.downloading().is_empty());
         assert_eq!(waiting.session().await.unwrap().with_torrents(|torrents| torrents.count()), 0);
         waiting.stop().await;
-        let bridge = Bridge::with_options(
+        let bridge = Arc::new(Bridge::with_options(
             &client_dir,
-            BridgeOptions { initial_peers: vec![peer], listen: false, disable_dht: true },
-        );
+            BridgeOptions { initial_peers: vec![peer], disable_dht: true, ..Default::default() },
+        ));
+        let cancel = crate::DownloadCancel::new();
+        let managed = bridge.join(&info, t, vec![member]).await.unwrap();
         let mut last = 0;
-        let path = bridge
-            .download(&info, t, big.size, false, &crate::DownloadCancel::new(), &mut |n, blocks| {
-                last = n;
-                if n == big.size {
-                    let b = blocks.unwrap();
-                    assert_eq!(b.counts().downloaded, b.total());
-                    assert_eq!(b.block_bytes(), 16384);
-                }
-            })
-            .await
-            .unwrap();
+        let mut progress = |n: u64, blocks: Option<crate::BlockMap>, all: &[u64]| {
+            last = n;
+            assert_eq!(all.len(), 2);
+            if n == big.size {
+                let b = blocks.unwrap();
+                assert_eq!(b.counts().downloaded, b.total());
+                assert_eq!(b.block_bytes(), 16384);
+            }
+        };
+        let path = managed.receive(number, big.size, &cancel, &mut progress).await.unwrap().unwrap();
         assert_eq!(fs::read(&path).unwrap(), content);
         assert_eq!(last, content.len() as u64);
         assert!(path.starts_with(client_dir.join(TORRENTS_DIR)));
-
-        let err = bridge
-            .download(&info, t, big.size + 1, false, &crate::DownloadCancel::new(), &mut |_, _| {})
-            .await
-            .unwrap_err();
-        assert!(err.contains("bytes"), "{err}");
+        let error = managed.receive(number, big.size + 1, &cancel, &mut |_, _, _| {}).await.unwrap_err();
+        assert!(error.contains("bytes"), "{error}");
+        // A finished file is moved out, and nothing else of the torrent stays.
+        let files = FileStore::open(&client_dir.join("files")).unwrap();
+        let root = files.take(&path, None, big.size, &cancel).unwrap();
+        assert_eq!(files.get(&root).unwrap().unwrap(), content);
+        managed.took(number);
+        drop(managed);
+        assert!(!client_dir.join(TORRENTS_DIR).join(hex::encode(&t.infohash)).exists());
 
         bridge.stop().await;
         assert!(bridge.listen_addr().await.is_none());
@@ -603,7 +898,14 @@ mod preservation_tests {
         drop(mirror_server);
         reader.set_peers(vec![]);
         reader.fetch(&v.id, Some(&v.signer), |_, _| {}).unwrap();
+        // It reads its own copies without asking anyone.
+        let nobody = std::net::TcpListener::bind(local(0)).unwrap();
+        nobody.set_nonblocking(true).unwrap();
+        reader.set_peers(vec![nobody.local_addr().unwrap()]);
         let hit = reader.file(&v.index_id, 1).unwrap();
+        let member = reader.folder_files(&hit).unwrap().into_iter().find(|f| f.path == "main.bin").unwrap();
+        let preview = reader.contents(&hit, Some(&member)).unwrap();
+        assert!(preview.read(0, content.len() as u64).unwrap() == content);
         let cancel = crate::DownloadCancel::new();
         let mut completed = vec![];
         let result = reader.download_cancellable(
@@ -634,6 +936,7 @@ mod preservation_tests {
             assert_eq!(fs::read(&p).unwrap(), fs::read(dir.join(p.file_name().unwrap())).unwrap());
         }
         assert!(!reader.directory().join(TORRENTS_DIR).exists());
+        assert!(nobody.accept().is_err(), "a peer was asked");
         reader.remove_replication(&v.index_id).unwrap();
         let pins = reader.serve_direct().unwrap();
         let mut copy = Nova::open(root.join("copy")).unwrap();
@@ -643,5 +946,7 @@ mod preservation_tests {
     }
 }
 
+#[cfg(test)]
+mod seeding_tests;
 #[cfg(test)]
 mod v2_tests;

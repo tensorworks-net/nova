@@ -260,6 +260,35 @@ impl FileStore {
         self.adopt(&tmp.into_temp_path(), expected, Some(cancel))
     }
 
+    /// Take over a finished file, without a second copy where its folder is on the same drive.
+    pub(crate) fn take(
+        &self,
+        source: &Path,
+        expected: Option<&Hash>,
+        size: u64,
+        cancel: &crate::DownloadCancel,
+    ) -> io::Result<Hash> {
+        if fs::metadata(source)?.len() != size {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Torrent size differs from the signed file"));
+        }
+        match self.adopt(source, expected, Some(cancel)) {
+            Ok((root, _)) => Ok(root),
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                let (root, _) = self.import_download(source, expected, size, cancel)?;
+                fs::remove_file(source)?;
+                Ok(root)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete a file. Returns whether it was there.
+    pub(crate) fn remove(&self, hash: &Hash) -> bool {
+        let removed = fs::remove_file(self.path(hash)).is_ok();
+        let _ = fs::remove_file(self.outboard_path(hash));
+        removed
+    }
+
     pub(crate) fn finish_download(
         &self,
         tmp: &Path,

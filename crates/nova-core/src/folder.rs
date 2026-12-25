@@ -334,15 +334,17 @@ impl Nova {
         if crate::index::contains(&index, &entry)? {
             return Err(format!("“{}” is already in this index.", entry.name));
         }
-        let new = crate::entry::FileManifest::from_entry(&entry)?.to_new_file().map_err(err)?;
-        if let Some(bridge) = &new.source {
+        let mut new = crate::entry::FileManifest::from_entry(&entry)?.to_new_file().map_err(err)?;
+        if let Some(bridge) = &mut new.source {
             // Publishing describes the torrent's pieces, so its dictionary has to be here.
             let mut source = self.fetcher();
             if let Some(version) = hit.version.as_deref().and_then(parse_hash) {
                 source = source.routed(version);
             }
-            if let Some(t) = bridge.torrent() {
-                torrent::fetch_layout(&mut source, &self.files, t)?;
+            if let Some(t) = bridge.torrent_mut() {
+                let (layout, _) = torrent::fetch_layout(&mut source, &self.files, t)?;
+                let trackers = std::mem::take(&mut t.trackers);
+                t.trackers = torrent::ledger::separate(&self.profile, &t.infohash, trackers, layout.private)?;
             }
             if let Source::Usenet(m) | Source::Mirrors(m) = bridge {
                 for map in &m.maps {

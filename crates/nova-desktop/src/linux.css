@@ -18,6 +18,15 @@
 #navigation row:hover { background: #e3eaf4; }
 #navigation row.marked { background: #84adfb; }
 #navigation row:selected { background: #84adfb; color: #12357f; outline: none; box-shadow: inset 3px 0 #12357f; }
+#settings #tabs { background: #edf2f8; border-bottom: 1px solid #d8e1ed; }
+#settings #tabs button { min-height: 25px; padding: 4px 8px; background: transparent; border: none; border-radius: 0; color: #1c283b; outline: none; transition: none; }
+#settings #tabs button:hover { background: #e3eaf4; }
+#settings #tabs button:checked { background: #84adfb; color: #12357f; box-shadow: inset 0 -3px #12357f; }
+#settings #tabs button:focus:not(:checked) { background: #e3eaf4; }
+.meter-name { font-size: 13pt; font-weight: 600; }
+.meter-value { color: #586a82; }
+.fact { border-bottom: 1px solid #d8e1ed; padding: 4px 0; }
+.fact-name { color: #586a82; }
 .group { font-size: 9pt; color: #586a82; padding-top: 4px; }
 #content { background: #f5f7fb; padding: 8px 12px 4px; }
 .title { font-size: 13.5pt; font-weight: 700; }
@@ -31,6 +40,7 @@
 #nova button.primary:disabled { color: #858e9d; background: #f4f6f9; border-color: #e2e6ec; }
 #nova button.primary:hover, #settings button.primary:hover, #form button.primary:hover { background: #1e48b0; }
 #nova entry, #settings entry, #form entry { border: 1px solid #d0dae8; border-radius: 3px; padding: 2px 6px; min-height: 21px; color: #1c283b; background: white; box-shadow: none; }
+#nova entry:not(.fixed), #settings entry:not(.fixed), #form entry:not(.fixed) { font-size: 11.25pt; }
 #nova entry:disabled { color: #858e9d; background: #f4f6f9; border-color: #e2e6ec; }
 #settings entry.fixed, #form entry.fixed { background: #f5f7fb; }
 #nova entry:focus, #settings entry:focus, #form entry:focus { border-color: #285ad4; }
@@ -64,7 +74,6 @@
 #pane-tabs tab:hover { background: #f2f6fe; }
 #pane-tabs tab:checked { background: white; margin-top: 0; padding-bottom: 5px; margin-bottom: 0; }
 #pane-body { margin: 0 0 2px; background: white; border: 1px solid #bfccde; box-shadow: 0 1px 2px rgba(36, 57, 88, 0.12); }
-#pane-body textview { font-size: 9.75pt; }
 #pane-body textview text { background: white; color: #253650; }
 #nova treeview check { min-width: 12px; min-height: 12px; }
 #nova paned > separator { background: transparent; min-height: 5px; }
@@ -79,3 +88,32 @@ scale marks indicator { min-height: 0; min-width: 0; background: transparent; co
 menuitem check, menuitem check:checked { border-color: transparent; background-color: transparent; box-shadow: none; color: inherit; }
 menuitem check:not(:checked) { background-image: none; }
 combobox.values { -GtkComboBox-appears-as-list: 1; }
+
+#form.advanced-search .field { font-weight: 600; }
+#form.advanced-search entry:not(.fixed), #form.advanced-search button { font-size: 10pt; min-height: 26px; }
+#form.advanced-search entry image { color: #586a82; margin: 0 5px 0 2px; }
+#form .filter-table { border: 1px solid #bfccde; margin: 6px 0; }
+#form .filter-table scrolledwindow { border: none; }
+#form .filter-table scrollbar.vertical slider { min-height: 24px; }
+#form .filter-header { background: #e8eef7; color: #283e5b; border-bottom: 1px solid #bfccde; }
+#form .filter-header label { padding: 6px 10px; }
+#form .filter-header label:not(:last-child) { border-right: 1px solid #cbd7e6; }
+#form .filter-row { background: white; border-bottom: 1px solid #d8e1ed; }
+#form .filter-row combobox:first-child, #form .filter-row .condition { border-right: 1px solid #d8e1ed; }
+#form .filter-row entry:not(.fixed), #form .filter-row button {
+    border: none; border-radius: 0; background: transparent; min-height: 35px; padding: 0 10px;
+}
+#form .filter-row combobox entry:not(.fixed) { padding-right: 0; }
+#form .filter-row button arrow { min-width: 12px; min-height: 12px; color: #586a82; }
+#form .filter-row button.remove { min-width: 16px; color: #586a82; font-size: 13pt; }
+#form .filter-row entry:hover, #form .filter-row button:hover { background: #f2f6fe; }
+#form .filter-row entry:focus, #form .filter-row button:focus { background: #f2f6fe; box-shadow: inset 0 0 0 1px #285ad4; }
+#form .filter-row button.remove:hover { color: #ad253a; background: #fff1f2; }
+#form .filter-footer { padding: 7px 10px; background: #f5f7fb; }
+#form .filter-footer button { color: #2051bd; min-height: 21px; }
+
+#index-keys { background: white; border: 1px solid #bfccde; }
+#index-keys treeview header button { padding: 4px 10px; }
+#index-keys .key-actions { padding: 8px; background: #f5f7fb; border-top: 1px solid #d8e1ed; }
+#index-keys .key-actions combobox button:not(:disabled) { color: #2051bd; }
+#nova .key-warning { color: #b42332; }

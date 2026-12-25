@@ -108,10 +108,7 @@ pub(super) async fn serve(
                 continue;
             };
             let limits = crate::throttle::Limits::of(files.base());
-            let wait = limits.up().spend(response.encoded_len());
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
+            limits.up().pay(response.encoded_len()).await;
             if replies.is_none() {
                 let Ok(stream) = control.open_stream(peer, PROTOCOL).await else { break };
                 replies = Some(Framed::new(stream, prost_codec::Codec::<Reply>::new(2 * MAX)));
