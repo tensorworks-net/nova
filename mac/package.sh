@@ -32,7 +32,7 @@ run_tests() {
       continue
     fi
     rustup target add "$(target "$arch")"
-    (cd "$ROOT" && cargo test --locked -p nova-core -p nova-cli -p nova --target "$(target "$arch")")
+    (cd "$ROOT" && cargo test --locked -p tensorworks-nova -p tensorworks-nova-cli -p nova --target "$(target "$arch")")
     # Whether a preview can get out of its web view. This opens a window, and needs macOS 14.
     if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
       (cd "$ROOT" && cargo test --locked -p nova --target "$(target "$arch")" -- --ignored --nocapture pages_are_locked_in)
@@ -46,7 +46,7 @@ build() {
   shift
   for arch in "$@"; do
     rustup target add "$(target "$arch")"
-    (cd "$ROOT" && cargo build --release --locked -p nova -p nova-cli --target "$(target "$arch")")
+    (cd "$ROOT" && cargo build --release --locked -p nova -p tensorworks-nova-cli --target "$(target "$arch")")
     mkdir -p "$out/$arch"
     for program in nova nova-cli; do
       cp "$ROOT/target/$(target "$arch")/release/$program" "$out/$arch/"

@@ -9,7 +9,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-nova-core = { path = "crates/nova-core" }
+nova-core = { package = "tensorworks-nova", path = "crates/nova-core", version = "0.1.0" }
 serde_json = "1"
 zeroize = "1"
 

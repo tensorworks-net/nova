@@ -1,7 +1,7 @@
-use nova_core::{protocol::Config, query::FieldType, FetchOutcome, Nova, SearchMode};
 use serde_json::{json, Value};
 use std::fs;
 use tempfile::tempdir;
+use tensorworks_nova::{protocol::Config, query::FieldType, FetchOutcome, Nova, SearchMode};
 
 fn config(alias: &str) -> Config {
     Config {
@@ -170,7 +170,7 @@ fn inline_contexts_are_offline_and_atomic() {
 
 #[test]
 fn automatic_keys_are_stable_and_labels_do_not_change_identity() -> Result<(), String> {
-    use nova_core::semantic::property_name;
+    use tensorworks_nova::semantic::property_name;
     for (predicate, expected) in [
         ("dct:isPartOf", "Is Part Of"),
         ("schema:isbn", "ISBN"),
@@ -239,8 +239,8 @@ fn references_retain_distinct_historical_labels() -> Result<(), String> {
     fs::write(&input, "topic").unwrap();
     n.add_files(&a, &[input], json!({"title":"Original"}).as_object().unwrap())?;
     let v0 = n.publish(&a, "demo", None)?;
-    let exact = nova_core::version_url(&v0.id, 1);
-    let live = nova_core::url(&v0.index_id, Some(1));
+    let exact = tensorworks_nova::version_url(&v0.id, 1);
+    let live = tensorworks_nova::url(&v0.index_id, Some(1));
     n.set_fields(&a, 1, json!({"title":"Updated"}).as_object().unwrap().clone())?;
     let reference = dir.path().join("ref");
     fs::write(&reference, "ref").unwrap();
@@ -257,7 +257,7 @@ fn references_retain_distinct_historical_labels() -> Result<(), String> {
     assert_eq!(links.labels[&exact], "Original");
     assert_eq!(links.labels[&live], "Updated");
     assert_eq!(links.snapshots[&live].removed_in, Some(2));
-    assert_eq!(links.snapshots[&live].url, nova_core::version_url(&v1.id, 1));
+    assert_eq!(links.snapshots[&live].url, tensorworks_nova::version_url(&v1.id, 1));
     let ask = format!("ASK {{ ?s dct:creator <{live}>, <{exact}> }}");
     assert_eq!(n.sparql(Some(&a), &ask)?["boolean"], true);
     Ok(())
@@ -282,7 +282,7 @@ fn fields_are_listed_with_names_and_searched_by_part_and_day() -> Result<(), Str
     n.add_files(&artists, &file("one"), &map(json!({"title":"The Oscillators"})))?;
     n.add_files(&artists, &file("two"), &map(json!({"title":"Mara Lind"})))?;
     let artist = n.publish(&artists, "demo", None)?.index_id;
-    let (first, second) = (nova_core::url(&artist, Some(1)), nova_core::url(&artist, Some(2)));
+    let (first, second) = (tensorworks_nova::url(&artist, Some(1)), tensorworks_nova::url(&artist, Some(2)));
     let albums = n.create_index("Albums")?.id;
     n.configure(&albums, &config("by"))?;
     let album = |name: &str, fields| n.add_files(&albums, &file(name), &map(fields)).map(|_| ());

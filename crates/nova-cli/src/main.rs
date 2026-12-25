@@ -14,7 +14,7 @@ const MEETING: Duration = Duration::from_secs(8);
 
 /// Manage Nova indexes. JSON goes to stdout, progress to stderr.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "nova-cli", version)]
 struct Args {
     /// Override NOVA_DATA_DIR.
     #[arg(long, global = true)]

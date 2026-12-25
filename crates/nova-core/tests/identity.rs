@@ -1,14 +1,14 @@
-use nova_core::{Nova, BITTORRENT, SEED};
 use std::{
     fs,
     path::Path,
     thread,
     time::{Duration, Instant},
 };
+use tensorworks_nova::{Nova, BITTORRENT, SEED};
 
 fn connect(profile: &Path) -> Nova {
     let mut node = Nova::open(profile).unwrap();
-    node.connect_with(nova_core::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {}).unwrap();
+    node.connect_with(tensorworks_nova::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {}).unwrap();
     node
 }
 
@@ -94,9 +94,11 @@ fn damaged_key_requires_explicit_replacement() {
     let key = dir.path().join("peer.key");
     fs::write(&key, b"truncated").unwrap();
     assert!(node.peer_identity().is_err());
-    assert!(node.connect_with(nova_core::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {}).is_err());
+    assert!(node
+        .connect_with(tensorworks_nova::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {})
+        .is_err());
     assert_eq!(fs::read(&key).unwrap(), b"truncated");
     let new_id = node.regenerate_peer_id().unwrap().peer_id;
-    node.connect_with(nova_core::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {}).unwrap();
+    node.connect_with(tensorworks_nova::DiscoveryConfig { no_internet: true, ..Default::default() }, |_| {}).unwrap();
     assert_eq!(new_id, node.peer_id().unwrap());
 }

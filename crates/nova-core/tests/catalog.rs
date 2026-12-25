@@ -1,7 +1,7 @@
-use nova_core::{DownloadLocation, FetchOutcome, Nova, BITTORRENT};
 use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
+use tensorworks_nova::{DownloadLocation, FetchOutcome, Nova, BITTORRENT};
 
 #[test]
 fn download_locations_round_trip_and_reject_invalid_edits_together() {
@@ -71,9 +71,9 @@ fn downloaded_paths_follow_exact_rows_across_restarts_and_history_clear() {
     drop(node);
     let node = Nova::open(&profile).unwrap();
     assert_eq!(node.download_paths(&hits).unwrap(), [Some(path.clone()), None]);
-    let cancel = nova_core::DownloadCancel::new();
+    let cancel = tensorworks_nova::DownloadCancel::new();
     let result = node.download_cancellable(&hits[0], &[], None, &cancel, |_| cancel.cancel(), |_, _| panic!());
-    assert_eq!(result.unwrap_err(), nova_core::DOWNLOAD_CANCELLED);
+    assert_eq!(result.unwrap_err(), tensorworks_nova::DOWNLOAD_CANCELLED);
     assert_eq!(node.download_paths(&hits).unwrap(), [Some(path.clone()), None]);
     assert!(node.history().unwrap()[0].blocks.is_none());
     fs::remove_file(path).unwrap();
@@ -94,7 +94,7 @@ fn cancelled_peer_download_keeps_only_resumable_ranges_and_retry_completes() {
     let mut reader = Nova::open(base.path().join("reader")).unwrap();
     reader.set_peers(vec![([127, 0, 0, 1], server.port).into()]);
     let out = base.path().join("out");
-    let cancel = nova_core::DownloadCancel::new();
+    let cancel = tensorworks_nova::DownloadCancel::new();
     let result = reader.download_cancellable(
         &hit,
         &[],
@@ -107,10 +107,10 @@ fn cancelled_peer_download_keeps_only_resumable_ranges_and_retry_completes() {
         },
         |_, _| panic!("cancelled job exported a file"),
     );
-    assert_eq!(result.unwrap_err(), nova_core::DOWNLOAD_CANCELLED);
+    assert_eq!(result.unwrap_err(), tensorworks_nova::DOWNLOAD_CANCELLED);
     assert!(!out.join("sample.bin").exists());
     let history = reader.history().unwrap();
-    assert_eq!(history[0].error.as_deref(), Some(nova_core::DOWNLOAD_CANCELLED));
+    assert_eq!(history[0].error.as_deref(), Some(tensorworks_nova::DOWNLOAD_CANCELLED));
     let blocks = history[0].blocks.as_ref().unwrap();
     let saved = blocks.counts().downloaded * blocks.block_bytes();
     assert!(saved > 0 && saved < hit.file.size);
@@ -128,7 +128,7 @@ fn cancelled_peer_download_keeps_only_resumable_ranges_and_retry_completes() {
 
 #[test]
 fn upload_and_download_limits_pace_transfers() {
-    use nova_core::Bandwidth;
+    use tensorworks_nova::Bandwidth;
     let base = tempdir().unwrap();
     let owner = Nova::open(base.path().join("owner")).unwrap();
     let index = owner.create_index("Shared").unwrap();
@@ -327,7 +327,7 @@ fn download_location_persists_and_explicit_destinations_take_precedence() {
 
 #[test]
 fn a_suspended_peer_download_resumes_committed_blocks_with_one_history_entry() {
-    use nova_core::DownloadCancel;
+    use tensorworks_nova::DownloadCancel;
     let base = tempdir().unwrap();
     let owner = Nova::open(base.path().join("owner")).unwrap();
     let index = owner.create_index("Shared").unwrap();

@@ -1,12 +1,12 @@
-use nova_core::{
-    protocol,
-    replication::{Policy, PreservationGroup, Status},
-    FetchOutcome, Nova, Published,
-};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
+};
+use tensorworks_nova::{
+    protocol,
+    replication::{Policy, PreservationGroup, Status},
+    FetchOutcome, Nova, Published,
 };
 
 fn addr(port: u16) -> SocketAddr {

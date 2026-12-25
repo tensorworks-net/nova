@@ -1,6 +1,6 @@
 //! The master key is shared by a process, so one test covers its whole life.
-use nova_core::{FetchOutcome, IndexKeys, KeyBackup, KeyKind, KeyLock, Nova, Protection, Secret, StoredKey};
 use std::{collections::HashMap, fs, path::Path};
+use tensorworks_nova::{FetchOutcome, IndexKeys, KeyBackup, KeyKind, KeyLock, Nova, Protection, Secret, StoredKey};
 
 fn files(dir: &Path) -> HashMap<String, Vec<u8>> {
     let mut found = HashMap::new();
@@ -50,7 +50,7 @@ fn keys_are_sealed_moved_and_recovered() {
     assert_eq!(main.protection, Protection::None);
 
     // Turning the keystore on encrypts what earlier versions wrote, and everything still works.
-    nova_core::activate_for_tests();
+    tensorworks_nova::activate_for_tests();
     node.upgrade_keys().unwrap();
     assert!(secrets.iter().all(|s| hides(&files(&a), s)));
     let node = Nova::open(&a).unwrap();
@@ -134,7 +134,7 @@ fn keys_are_sealed_moved_and_recovered() {
     assert!(other.index_access(&followed.index_id).unwrap().readable);
 
     // Without its master key a profile says so, takes a new identity and recovers from the backup.
-    nova_core::activate_for_tests();
+    tensorworks_nova::activate_for_tests();
     let node = Nova::open(&a).unwrap();
     assert_eq!(node.unreadable_keys(), 3);
     assert!(node.indexes().unwrap().is_empty());

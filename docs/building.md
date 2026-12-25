@@ -7,16 +7,16 @@ Install a current stable [Rust toolchain](https://rustup.rs/), a C compiler,
 Ubuntu). From the repository root, build the desktop app and CLI.
 
 ```sh
-cargo build --release --locked -p nova -p nova-cli
+cargo build --release --locked -p nova -p tensorworks-nova-cli
 ```
 
 Run `target/release/nova` or `target/release/nova-cli --help`. For a
-command-line installation without GTK, build just `-p nova-cli`.
+command-line installation without GTK, build just `-p tensorworks-nova-cli`.
 [File previews](transfers.md#previews) use the optional WebKitGTK 4.1 runtime.
 
 ## Windows builds
 
-From the Nova workspace root, run `cargo build --release --locked -p nova -p nova-cli`
+From the Nova workspace root, run `cargo build --release --locked -p nova -p tensorworks-nova-cli`
 on Windows with the MSVC toolchain. The [Cargo configuration](../.cargo/config.toml)
 links the Visual C++ runtime into both executables. They use the Universal
 CRT included with Windows and need no separate Visual C++ Redistributable.

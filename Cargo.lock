@@ -4357,7 +4357,6 @@ dependencies = [
  "gtk",
  "libc",
  "libloading",
- "nova-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -4367,81 +4366,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tensorworks-nova",
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",
  "winresource",
- "zeroize",
-]
-
-[[package]]
-name = "nova-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "nova-core",
- "rpassword",
- "serde_json",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
-name = "nova-core"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "asynchronous-codec",
- "bao-tree",
- "blake3",
- "block2",
- "chacha20 0.9.1",
- "chacha20poly1305 0.10.1",
- "chrono",
- "cid",
- "data-encoding",
- "dirs",
- "ed25519-dalek 2.2.0",
- "futures",
- "futures-timer",
- "hex 0.4.3",
- "if-addrs",
- "ipld-core",
- "keyring",
- "libc",
- "libp2p",
- "libp2p-stream",
- "librqbit",
- "librqbit-tracker-comms",
- "mime_guess",
- "objc2",
- "objc2-foundation",
- "objc2-local-authentication",
- "oxigraph",
- "positioned-io",
- "prost",
- "prost-codec",
- "quick-xml 0.42.0",
- "rand 0.8.8",
- "reqwest",
- "rusqlite",
- "rustls",
- "rustls-platform-verifier",
- "security-framework 3.7.0",
- "serde",
- "serde_bytes",
- "serde_ipld_dagcbor",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.10.9",
- "snow",
- "socket2 0.5.10",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "windows",
- "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -4452,13 +4381,13 @@ dependencies = [
  "blake3",
  "clap",
  "libc",
- "nova-core",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
  "sha1 0.11.0",
  "tempfile",
+ "tensorworks-nova",
 ]
 
 [[package]]
@@ -6794,6 +6723,77 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tensorworks-nova"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "asynchronous-codec",
+ "bao-tree",
+ "blake3",
+ "block2",
+ "chacha20 0.9.1",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "cid",
+ "data-encoding",
+ "dirs",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "futures-timer",
+ "hex 0.4.3",
+ "if-addrs",
+ "ipld-core",
+ "keyring",
+ "libc",
+ "libp2p",
+ "libp2p-stream",
+ "librqbit",
+ "librqbit-tracker-comms",
+ "mime_guess",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
+ "oxigraph",
+ "positioned-io",
+ "prost",
+ "prost-codec",
+ "quick-xml 0.42.0",
+ "rand 0.8.8",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "rustls-platform-verifier",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_bytes",
+ "serde_ipld_dagcbor",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.10.9",
+ "snow",
+ "socket2 0.5.10",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "tensorworks-nova-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rpassword",
+ "serde_json",
+ "tempfile",
+ "tensorworks-nova",
+ "zeroize",
 ]
 
 [[package]]

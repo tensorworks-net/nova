@@ -1,5 +1,5 @@
 [package]
-name = "nova-core"
+name = "tensorworks-nova"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

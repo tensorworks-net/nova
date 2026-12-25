@@ -17,7 +17,7 @@ After a change to a model or a limit, record its results again. The tests fail
 until the recorded file matches.
 
 ```sh
-cargo build --release --locked -p nova-scale -p nova-cli
+cargo build --release --locked -p nova-scale -p tensorworks-nova-cli
 target/release/nova-scale baseline > scale/results/model.jsonl
 target/release/nova-scale after > scale/results/after/model.jsonl
 target/release/nova-scale discovery > scale/results/discovery/model.jsonl
@@ -63,7 +63,7 @@ and nothing keeps running after an interruption. It downloads real files and
 compares every byte.
 
 ```sh
-cargo build --release --locked -p nova-scale -p nova-cli
+cargo build --release --locked -p nova-scale -p tensorworks-nova-cli
 sudo bash scale/lab.sh -j 8 > scale/results/lab/lab.jsonl   # all, about 8 minutes
 sudo bash scale/lab.sh partition usenet_drops               # some
 target/release/nova-scale lab                               # names
@@ -87,7 +87,7 @@ create temporary catalogs with a million rows or open 1,024 listeners.
 
 ```sh
 ulimit -n 8192
-cargo test --release --locked -p nova-core --lib scale:: -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p tensorworks-nova --lib scale:: -- --ignored --nocapture --test-threads=1
 ```
 
 | Workload | Model or test | Results |

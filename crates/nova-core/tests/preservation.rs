@@ -1,10 +1,10 @@
-use nova_core::{protocol, replication::Policy, FetchOutcome, Nova, Published, SearchMode};
 use serde_json::json;
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
 };
+use tensorworks_nova::{protocol, replication::Policy, FetchOutcome, Nova, Published, SearchMode};
 fn addr(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
@@ -102,7 +102,7 @@ fn reconstruct_from_disjoint_volunteers_with_no_publisher() {
     let part = base.join("reader/files").join(format!("{}.download", hex::encode(hash)));
     assert_eq!(fs::metadata(&part).unwrap().len(), 2097152);
     let interrupted = reader.history().unwrap().remove(0).blocks.unwrap();
-    assert_eq!(interrupted.counts(), nova_core::BlockGroup { total: 7, downloaded: 2, downloading: 0 });
+    assert_eq!(interrupted.counts(), tensorworks_nova::BlockGroup { total: 7, downloaded: 2, downloading: 0 });
     drop(reader);
     let mut reader = Nova::open(base.join("reader")).unwrap();
     let reopened = reader.history().unwrap().remove(0).blocks.unwrap();
@@ -135,7 +135,7 @@ fn reconstruct_from_disjoint_volunteers_with_no_publisher() {
     assert_eq!(previous, data.len() as u64);
     let finished = reader.history().unwrap().remove(0).blocks.unwrap();
     assert_eq!(Some(finished.id()), job);
-    assert_eq!(finished.counts(), nova_core::BlockGroup { total: 7, downloaded: 7, downloading: 0 });
+    assert_eq!(finished.counts(), tensorworks_nova::BlockGroup { total: 7, downloaded: 7, downloading: 0 });
     assert_eq!(fs::read(&got[0]).unwrap(), data);
     drop(servers.remove(1));
     let page = reader.search_mode(None, "", 100, 0, SearchMode::Distributed).unwrap();
@@ -367,7 +367,7 @@ fn signed_forks_invalid_types_and_stable_pagination() {
 
 #[test]
 fn capped_drives_survive_restart_and_serve_without_the_publisher() {
-    use nova_core::replication::PreservationLocation;
+    use tensorworks_nova::replication::PreservationLocation;
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
     #[cfg(target_os = "linux")]
@@ -445,7 +445,7 @@ fn capped_drives_survive_restart_and_serve_without_the_publisher() {
 
 #[test]
 fn location_changes_preserve_existing_objects_and_reject_impossible_moves() {
-    use nova_core::replication::PreservationLocation;
+    use tensorworks_nova::replication::PreservationLocation;
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
     let (owner, _, v, _) = dataset(base);

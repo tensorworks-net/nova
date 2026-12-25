@@ -1,9 +1,9 @@
-use nova_core::{protocol, replication::Policy, FetchOutcome, Nova};
 use serde_json::json;
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
 };
+use tensorworks_nova::{protocol, replication::Policy, FetchOutcome, Nova};
 
 const META: u8 = 1;
 const A: u8 = 2;

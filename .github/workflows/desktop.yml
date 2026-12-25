@@ -40,9 +40,9 @@ jobs:
         env:
           NOVA_DATA_DIR: ${{ runner.temp }}\nova-profile
         run: |
-          cargo +stable test --locked --release --no-fail-fast -p nova-core -p nova-cli -p nova
+          cargo +stable test --locked --release --no-fail-fast -p tensorworks-nova -p tensorworks-nova-cli -p nova
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable build --locked --release -p nova -p nova-cli
+          cargo +stable build --locked --release -p nova -p tensorworks-nova-cli
       - name: Package and test installation
         run: |
           ./windows/package.ps1
@@ -86,12 +86,12 @@ jobs:
             rustup target add --toolchain stable aarch64-apple-darwin
             flags+=(--target aarch64-apple-darwin)
             out=target/aarch64-apple-darwin/release
-            cargo +stable test "${flags[@]}" --no-run -p nova-core -p nova-cli -p nova
+            cargo +stable test "${flags[@]}" --no-run -p tensorworks-nova -p tensorworks-nova-cli -p nova
           else
             test "$(uname -m)" = "$ARCH"
-            cargo +stable test "${flags[@]}" --no-fail-fast -p nova-core -p nova-cli -p nova
+            cargo +stable test "${flags[@]}" --no-fail-fast -p tensorworks-nova -p tensorworks-nova-cli -p nova
           fi
-          cargo +stable build "${flags[@]}" -p nova -p nova-cli
+          cargo +stable build "${flags[@]}" -p nova -p tensorworks-nova-cli
           mkdir -p target/slice
           cp "$out/nova" "$out/nova-cli" target/slice/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

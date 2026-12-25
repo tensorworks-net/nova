@@ -1,8 +1,8 @@
 //! Indexes that list other indexes.
-use nova_core::{FetchOutcome, Hit, IndexKeys, Nova, Secret};
 use serde_json::json;
 use std::{fs, path::Path, slice::from_ref};
 use tempfile::tempdir;
+use tensorworks_nova::{FetchOutcome, Hit, IndexKeys, Nova, Secret};
 
 fn publisher(dir: &Path) -> Nova {
     let node = Nova::open(dir).unwrap();
@@ -135,7 +135,7 @@ fn incremental_publishes_match_a_fresh_one() {
     let after = node.publish(&hub, "main", None).unwrap();
     // The directory depends on the entries alone, so changing the schema and back forces a rebuild.
     let config = node.index_config(&hub).unwrap();
-    let deeper = nova_core::protocol::Config { depth: 2, ..Default::default() };
+    let deeper = tensorworks_nova::protocol::Config { depth: 2, ..Default::default() };
     node.configure(&hub, &deeper).unwrap();
     assert_ne!(node.publish(&hub, "main", None).unwrap().directory, after.directory);
     node.configure(&hub, &config).unwrap();
