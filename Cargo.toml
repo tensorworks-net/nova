@@ -7,6 +7,7 @@ version = "0.1.0"
 authors = ["Evan Jacobs"]
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/tensorworks-net/nova"
 
 [workspace.dependencies]
 nova-core = { package = "tensorworks-nova", path = "crates/nova-core", version = "0.1.0" }
