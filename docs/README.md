@@ -5,7 +5,8 @@ index without downloading the files it describes. A publisher signs each
 update, and readers keep using the same index ID.
 
 Nova includes a desktop app for Windows, macOS and Linux, a command-line
-client and a Rust library. See [Build Nova](building.md) for setup.
+client and a Rust library. [Install Nova](install.md) or [build it](building.md)
+to start.
 
 ## Follow a collection
 
@@ -31,14 +32,17 @@ Use a creator ID from your own collection to try it.
 ## Publish a collection
 
 1. Choose **Create index** and give it a name. Nova uses the local network and
-   public internet by default. Choose [privacy and encryption](settings.md#access-to-an-index)
-   under **Advanced settings** before creating the index. You cannot change
-   these choices later.
+   public internet by default. Use **+ Peering key** or **+ Encryption key**
+   for [restricted access](settings.md#access-to-an-index). These choices
+   are permanent. To [set up shared publishing](indexes.md#shared-publishing),
+   add signing keys and select each row to edit its permissions. Select
+   **Create index**.
 2. Choose **Add > Add files** or **Add > Add folder**. A folder gets one
    entry with its own file list. Use **Edit metadata** to describe an entry.
 3. Choose **Publish**. If you need a signing key, choose **Generate key**,
    protect it and return to **Publish**. [Back up your key](settings.md#keys)
-   so you can sign future updates.
+   so you can sign future updates. For a team, check **Set up shared
+   publishing first** to [choose roles](indexes.md#shared-publishing).
 4. Choose **Copy index ID** to share a public index. Keep Nova running so
    peers can fetch it. To share a restricted index, use an invite from
    **Index details**.
@@ -47,6 +51,7 @@ Use a creator ID from your own collection to try it.
 
 | Guide | What you can do |
 | --- | --- |
+| [Install Nova](install.md) | Install, update or remove Nova, and check a download. |
 | [Indexes and links](indexes.md) | Share an index, link to a particular entry or publication, and inspect history. |
 | [Semantic search](semantics.md) | Map fields to shared properties, trace references and query signed records with SPARQL. |
 | [Preservation](preservation.md) | Offer storage, coordinate copies and check coverage. |

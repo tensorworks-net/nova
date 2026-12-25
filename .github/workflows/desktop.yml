@@ -4,9 +4,9 @@ on:
     inputs:
       platform:
         type: choice
-        description: Platforms to test and package
-        options: [both, windows, macos]
-        default: both
+        description: Platforms to test and package (both is Windows and macOS)
+        options: [all, both, windows, macos, linux]
+        default: all
       cross_compile_arm64:
         type: boolean
         description: Build Apple silicon on Intel when ARM runners are unavailable (compile ARM tests only)
@@ -27,8 +27,46 @@ env:
   RUST_TEST_THREADS: '1'
 
 jobs:
+  linux:
+    if: contains(fromJSON('["all", "linux"]'), inputs.platform)
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    # The oldest system that the packages support.
+    container: ubuntu:22.04
+    timeout-minutes: 75
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates curl git gcc g++ make cmake pkg-config \
+            dpkg-dev file xz-utils libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            dbus xvfb xauth desktop-file-utils fonts-dejavu-core adwaita-icon-theme
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        shell: bash
+        env:
+          NOVA_DATA_DIR: /tmp/nova-profile
+        run: |
+          xvfb-run -a dbus-run-session -- \
+            cargo +stable test --locked --release --no-fail-fast -p tensorworks-nova -p tensorworks-nova-cli -p nova
+          cargo +stable build --locked --release -p nova -p tensorworks-nova-cli
+      - name: Package and test installation
+        run: |
+          linux/package.sh
+          linux/test-package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: target/linux
+          if-no-files-found: error
+          retention-days: 7
+
   windows:
-    if: inputs.platform != 'macos'
+    if: contains(fromJSON('["all", "both", "windows"]'), inputs.platform)
     name: Windows x64
     runs-on: windows-2025
     timeout-minutes: 75
@@ -55,7 +93,7 @@ jobs:
           retention-days: 7
 
   mac:
-    if: inputs.platform != 'windows'
+    if: contains(fromJSON('["all", "both", "macos"]'), inputs.platform)
     name: macOS ${{ matrix.arch }}${{ matrix.arch == 'arm64' && inputs.cross_compile_arm64 && ' (cross-compiled)' || '' }}
     strategy:
       fail-fast: false

@@ -14,6 +14,10 @@ Run `target/release/nova` or `target/release/nova-cli --help`. For a
 command-line installation without GTK, build just `-p tensorworks-nova-cli`.
 [File previews](transfers.md#previews) use the optional WebKitGTK 4.1 runtime.
 
+`linux/package.sh` makes a `.deb` file and an archive in `target/linux`. Build on
+the oldest system that they should run on. `linux/test-package.sh` installs,
+starts and removes them, so run it as root in a container.
+
 ## Windows builds
 
 From the Nova workspace root, run `cargo build --release --locked -p nova -p tensorworks-nova-cli`
@@ -66,25 +70,48 @@ while it goes through the pages, and `mac/icon.py` makes the icon from the logo.
 Closing the window keeps Nova in the menu bar, where it goes on sharing.
 Shortcuts use Command where Windows and Linux use Control.
 
+## Regenerate the icons
+
+The desktop artwork lives in `crates/nova-desktop/icons/nova.svg`. It switches to
+a simpler drawing through 24 pixels. Run `crates/nova-desktop/icons/render.sh`
+with GdkPixbuf and ImageMagick installed to rebuild the Windows icon, Linux
+PNG and menu bar template. Supply an output directory as the first argument
+to also export the browser icons. Run `python3 mac/icon.py` with Chrome
+installed to rebuild the macOS app icon.
+
 ## Release builds
 
 The [Desktop builds workflow](https://github.com/tensorworks-net/nova/actions/workflows/desktop.yml)
-runs on demand. It runs Windows x64, Intel Mac and Apple silicon Mac
-tests natively, exercises MSI installation and removal, and checks both
-architectures inside the mounted universal DMG. When Apple silicon runners
+runs on demand. It runs Linux x64, Windows x64, Intel Mac and Apple silicon Mac
+tests natively. It also installs, starts and removes the Linux package, exercises
+MSI installation and removal, and checks both architectures inside the mounted
+universal DMG. When Apple silicon runners
 are unavailable, a manual test build can cross-compile on Intel. This compiles
 the ARM tests and runs the Intel tests. Signing always requires native tests
 for both architectures. Test builds have no verified publisher.
 On macOS, drag `Nova.app` to Applications and copy
 `nova-cli` separately if you want the CLI.
 
-The [release workflow](../.github/workflows/sign.yml) starts manually from
+The [signing workflow](../.github/workflows/sign.yml) starts manually from
 main. It rebuilds the chosen platforms and tests them before requesting
 approval to sign on fresh runners. Windows signs each executable before
 packaging, then signs the MSI. macOS signs the app, CLI and DMG with
 Developer ID, waits for Apple's notarization and staples the ticket.
-Only `windows-signed` and `macos-signed` are distribution artifacts.
-Publishing a GitHub Release is a separate step.
+It needs the credentials in the `windows-signing` and `macos-signing`
+environments, which are not set up yet.
+
+To publish a release
+
+1. Raise the workspace version in `Cargo.toml`, also for `nova-core`.
+2. Write the notes in `.github/releases/vVERSION.md` and merge both to main.
+3. Push the tag `vVERSION`. The [Release workflow](../.github/workflows/release.yml)
+   tests and builds everything again and makes a draft with all files.
+4. Try the files of the draft, then publish it on GitHub.
+
+The release contains the unsigned builds until signing is set up. Then replace
+the Windows and Mac files in the draft with those from `windows-signed` and
+`macos-signed`, update `SHA256SUMS` and remove the warnings from the notes and
+[Install Nova](install.md).
 
 [Azure Pipelines definitions](../.azure/) are available for maintainers who
 use Azure DevOps.

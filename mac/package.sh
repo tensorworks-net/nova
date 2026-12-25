@@ -88,6 +88,32 @@ info_plist() {
       <key>CFBundleURLName</key><string>$BUNDLE_ID.link</string>
       <key>CFBundleURLSchemes</key><array><string>nova</string></array>
     </dict>
+    <dict>
+      <key>CFBundleURLName</key><string>$BUNDLE_ID.magnet</string>
+      <key>CFBundleURLSchemes</key><array><string>magnet</string></array>
+    </dict>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Torrent</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>org.bittorrent.torrent</string></array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.bittorrent.torrent</string>
+      <key>UTTypeDescription</key><string>Torrent</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>torrent</string></array>
+        <key>public.mime-type</key><array><string>application/x-bittorrent</string></array>
+      </dict>
+    </dict>
   </array>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>
@@ -151,14 +177,19 @@ sign_id() { case $1 in *nova-cli) echo "$BUNDLE_ID.cli" ;; *) echo "$BUNDLE_ID" 
 
 # image APP CLI DMG
 image() {
-  local app=$1 cli=$2 dmg=$3 folder size
+  local app=$1 cli=$2 dmg=$3 folder size try
   folder=$(mktemp -d)
   cp -R "$app" "$cli" "$ROOT/LICENSE" "$folder/"
   ln -s /Applications "$folder/Applications"
   # Automatic sizing can exhaust the mounted volume while copying a universal binary.
   # Empty space compresses away in the read-only image.
   size=$(du -sm "$folder" | cut -f1)
-  hdiutil create -volname Nova -fs HFS+ -size "$((size + 128))m" -srcfolder "$folder" -format UDZO -ov "$dmg"
+  # The system can still hold the volume for a moment, which fails with "Resource busy".
+  for try in 1 2 3 4 5; do
+    if hdiutil create -volname Nova -fs HFS+ -size "$((size + 128))m" -srcfolder "$folder" -format UDZO -ov "$dmg"; then break; fi
+    if [ $try = 5 ]; then return 1; fi
+    sleep $((try * 5))
+  done
   rm -rf "$folder"
 }
 

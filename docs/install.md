@@ -1,0 +1,67 @@
+# Install Nova
+
+Download Nova from the [latest release](https://github.com/tensorworks-net/nova/releases/latest).
+Every download contains the desktop app and the command-line client `nova-cli`.
+
+The builds have no verified publisher yet. Windows and macOS therefore warn you
+the first time. Only continue with a file from the release page. You can
+[check it](#check-a-download) first.
+
+## Windows
+
+You need Windows 10 version 1703 or newer on an x64 PC.
+
+- **Installer:** open the `.msi` file. It installs Nova for all users and adds it
+  to the Start menu. Remove it in **Settings > Apps**.
+- **Without installation:** extract the `.zip` file and open `nova.exe`.
+
+If Windows shows **Windows protected your PC**, choose **More info > Run anyway**.
+
+## macOS
+
+You need macOS 13 or newer. File previews need macOS 14. The app runs on Apple
+silicon and Intel.
+
+1. Open the `.dmg` file and drag **Nova** to **Applications**.
+2. Open Nova. macOS says that it cannot check the app. Close the message.
+3. Open **System Settings > Privacy & Security**, scroll down and choose **Open
+   Anyway** next to Nova. You only do this once for each version.
+
+To use `nova-cli`, copy it from the disk image to a folder in your path and
+allow it with `xattr -d com.apple.quarantine nova-cli`.
+
+## Linux
+
+The packages are for x64.
+
+- **Ubuntu 22.04, Debian 12 or newer:** install the `.deb` file. Nova then
+  shows up in your applications. Remove it with `sudo apt remove tensorworks-nova`.
+
+  ```sh
+  sudo apt install ./Nova-*-linux-x64.deb
+  ```
+
+- **Other systems, or without installation:** extract the `.tar.gz` file and run
+  `nova`. It needs GTK 3, OpenSSL 3 and glibc 2.34 or newer.
+
+File previews also need WebKitGTK 4.1 and `bubblewrap`. The `.deb` file
+recommends both.
+
+## Update
+
+Quit Nova, then install the new version over the old one. Your indexes, keys,
+downloads and settings stay. Removing Nova leaves them too, in the folders
+listed under [Profile location](settings.md#profile-location).
+
+## Check a download
+
+Each release has a `SHA256SUMS` file. Compare its line for your file with the
+hash that your computer finds.
+
+```sh
+sha256sum Nova-*                              # Linux
+shasum -a 256 Nova-*                          # macOS
+Get-FileHash Nova-*                           # Windows PowerShell
+```
+
+[All guides](README.md)

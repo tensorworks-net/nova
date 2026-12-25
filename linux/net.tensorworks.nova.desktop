@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nova
+GenericName=File sharing
+Comment=Share, search and preserve files on a peer-to-peer network
+Exec=/usr/lib/tensorworks-nova/nova
+Icon=net.tensorworks.nova
+Terminal=false
+Categories=Network;FileTransfer;P2P;GTK;
+Keywords=torrent;download;archive;peer;
+StartupWMClass=net.tensorworks.nova
