@@ -5610,16 +5610,33 @@ fn wrapped_dialog_messages_fit_above_the_delete_checkbox() {
         GetWindowRect(GetDlgItem(dlg, IDOK), &mut button);
         let y = |i: isize| (SendMessageW(view, EM_POSFROMCHAR, i as usize, 0) >> 16) as i16 as i32;
         let line = y(SendMessageW(view, EM_LINEINDEX, 1, 0)) - y(0);
-        let last = y(GetWindowTextLengthW(view) as isize - 1);
+        let end = GetWindowTextLengthW(view) as isize - 1;
+        let last = y(end);
+        let height = message.bottom - message.top;
+        let first = SendMessageW(view, EM_GETFIRSTVISIBLELINE, 0, 0);
+        // At high DPI a short monitor can require the scrollable layout.
+        // Exercise it and check that the last line is fully readable.
+        let scroll = GetWindowLongW(view, GWL_STYLE) as u32 & WS_VSCROLL != 0;
+        if scroll {
+            SendMessageW(view, EM_LINESCROLL, 0, SendMessageW(view, EM_GETLINECOUNT, 0, 0));
+        }
+        let bottom = y(end);
         FITS.set(
             line > 0
                 && last >= 5 * line
-                && last + line <= message.bottom - message.top
+                && first == 0
+                && bottom >= 0
+                && bottom + line <= height
                 && message.bottom <= check.top
                 && check.bottom <= button.top
-                && button.bottom <= client.bottom
-                && SendMessageW(view, EM_GETFIRSTVISIBLELINE, 0, 0) == 0,
+                && button.bottom <= client.bottom,
         );
+        if !FITS.get() {
+            eprintln!(
+                "first={first} line={line} last={last} height={height} scroll={scroll} bottom={bottom} gaps={:?}",
+                [check.top - message.bottom, button.top - check.bottom, client.bottom - button.bottom]
+            );
+        }
         dump(dlg, "delete-transfer");
         PostMessageW(dlg, WM_CLOSE, 0, 0);
     }
