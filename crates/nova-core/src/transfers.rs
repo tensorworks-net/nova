@@ -142,6 +142,8 @@ struct Retrieved {
     root: Hash,
     path: PathBuf,
     partial: bool,
+    // Keep the shared file reserved through placement and registration.
+    _claim: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Nova {
@@ -948,7 +950,7 @@ impl Nova {
                 return Err(DAMAGED.into());
             }
             progress(size, BlockMap::native(size, size));
-            return Ok(Retrieved { root: *root, path: stored, partial: false });
+            return Ok(Retrieved { root: *root, path: stored, partial: false, _claim: None });
         }
         let tmp = party.native_partial(self, root, -1)?;
         let mut file =
@@ -998,7 +1000,7 @@ impl Nova {
             }
             return Err(err(error));
         }
-        Ok(Retrieved { root: *root, path: tmp, partial: true })
+        Ok(Retrieved { root: *root, path: tmp, partial: true, _claim: None })
     }
 
     /// Verify a local file or destination partial. Other files may finish first.
@@ -1050,7 +1052,7 @@ impl Nova {
             let root = file.root.as_deref().and_then(parse_hash).ok_or("Missing mirror root")?;
             if !m.links.is_empty() {
                 match self.restore_links(file, m, party, cancel, |label, n| progress(label, n, None)) {
-                    Ok(path) => return Ok(Some(Retrieved { root, path, partial: true })),
+                    Ok(path) => return Ok(Some(Retrieved { root, path, partial: true, _claim: None })),
                     Err(e) => native_error = Some(e),
                 }
                 check_cancel(cancel)?;
@@ -1062,7 +1064,7 @@ impl Nova {
                 progress("Usenet", 0, None);
                 return self
                     .retrieve_usenet(file, m, version, party, cancel, |n| progress("Usenet", n, None))
-                    .map(|path| Some(Retrieved { root, path, partial: true }));
+                    .map(|path| Some(Retrieved { root, path, partial: true, _claim: None }));
             }
             return Err(format!(
                 "{}. Enable the Usenet bridge to try the verified mirror.",
@@ -1090,7 +1092,7 @@ impl Nova {
         let download = torrent::pieces::Download::get(batch, self, t, cancel)?;
         if !download.has_begun(file) {
             if let Some((root, path)) = torrent::pieces::restore(self, download, t, file, party, cancel, progress)? {
-                return Ok(Some(Retrieved { root, path, partial: true }));
+                return Ok(Some(Retrieved { root, path, partial: true, _claim: None }));
             }
         }
         if !extensions::is_enabled(&self.dir, BITTORRENT) {
@@ -1140,6 +1142,10 @@ impl Nova {
                 return Err(e);
             }
         };
+        // Placement briefly creates a second hard link before unlinking the partial.
+        // A concurrent consumer must wait for the registered copy instead of treating
+        // that link as a replacement or racing to remove the same source.
+        let claim = runtime.block_on(managed.claim(number, cancel))?;
         let expected = file.root.as_deref().and_then(parse_hash);
         if managed.is_partial_path(number) && fetched.exists() && self.partial_file(t).as_ref() != Some(&fetched) {
             return Err("The torrent partial was replaced. Nova left it untouched.".into());
@@ -1153,8 +1159,11 @@ impl Nova {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     self.torrent_copy(file)
                 };
-                let root = std::iter::repeat_with(copy).take(50).flatten().next().ok_or_else(|| e.to_string())?;
-                return Ok(Some(Retrieved { root, path: self.files.path(&root), partial: false }));
+                let root = self
+                    .torrent_copy(file)
+                    .or_else(|| std::iter::repeat_with(copy).take(50).flatten().next())
+                    .ok_or_else(|| e.to_string())?;
+                return Ok(Some(Retrieved { root, path: self.files.path(&root), partial: false, _claim: None }));
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -1162,7 +1171,7 @@ impl Nova {
             download.layout.remember(&self.dir, [(root, download.layout.interval(number, file.size)?)]);
         }
         let _ = fs::remove_file(torrent::pieces::staged(self, t, number));
-        Ok(Some(Retrieved { root, path: fetched, partial: true }))
+        Ok(Some(Retrieved { root, path: fetched, partial: true, _claim: Some(claim) }))
     }
 
     /// Note which stored file belongs to a torrent, so that it can be seeded and is not downloaded again.

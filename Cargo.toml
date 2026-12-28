@@ -3,14 +3,14 @@ members = ["crates/nova-core", "crates/nova-cli", "crates/nova-desktop", "scale"
 resolver = "2"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 authors = ["Evan Jacobs"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/tensorworks-net/nova"
 
 [workspace.dependencies]
-nova-core = { package = "tensorworks-nova", path = "crates/nova-core", version = "0.3.1" }
+nova-core = { package = "tensorworks-nova", path = "crates/nova-core", version = "0.3.2" }
 serde_json = "1"
 zeroize = "1"
 

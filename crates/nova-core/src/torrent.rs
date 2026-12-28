@@ -200,6 +200,8 @@ struct Wanted {
     files: HashMap<u64, HashSet<usize>>,
     /// Finished files that are in the store now.
     taken: HashSet<usize>,
+    /// Only one destination may verify and move a shared partial at a time.
+    finishing: HashMap<usize, Arc<tokio::sync::Mutex<()>>>,
     /// Shared by downloads of the same torrent, including batches of tiny files.
     reported: Option<Instant>,
     counters: HashMap<String, (u64, u64)>,
@@ -699,6 +701,22 @@ impl Share {
 type Received<'a> = dyn FnMut(u64, Option<crate::BlockMap>, &[u64]) + Send + 'a;
 
 impl Managed {
+    pub async fn claim(
+        &self,
+        number: u64,
+        cancel: &crate::DownloadCancel,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let lock = {
+            let mut wanted = self.share.bridge.wanted.lock().unwrap();
+            let torrent = wanted.get_mut(&self.share.key).ok_or("Torrent session ended")?;
+            torrent.finishing.entry(number as usize).or_default().clone()
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => Err(crate::DOWNLOAD_CANCELLED.into()),
+            guard = lock.lock_owned() => Ok(guard),
+        }
+    }
+
     pub fn is_partial_path(&self, number: u64) -> bool {
         self.share.partials.0.contains_key(&(number as usize))
     }
@@ -862,6 +880,7 @@ impl Managed {
         self.files.lock().unwrap().retain(|m| m.file != file as usize);
         if let Some(torrent) = self.share.bridge.wanted.lock().unwrap().get_mut(&self.share.key) {
             torrent.taken.insert(file as usize);
+            torrent.finishing.remove(&(file as usize));
         }
     }
 }
@@ -1018,6 +1037,20 @@ mod tests {
         assert!(path.starts_with(client_dir.join(TORRENTS_DIR)));
         let error = managed.receive(number, big.size + 1, &cancel, &mut |_, _, _| {}).await.unwrap_err();
         assert!(error.contains("bytes"), "{error}");
+        // Concurrent destinations share the claim even with different handles.
+        let other = bridge.join(&info, t, vec![member], || unreachable!()).await.unwrap();
+        let guard = managed.claim(number, &cancel).await.unwrap();
+        let stopped = cancel.child_token();
+        {
+            let wait = other.claim(number, &stopped);
+            futures::pin_mut!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            stopped.cancel();
+            assert_eq!(wait.await.unwrap_err(), crate::DOWNLOAD_CANCELLED);
+        }
+        drop(guard);
+        drop(other.claim(number, &cancel).await.unwrap());
+        drop(other);
         // A finished file is moved out, and nothing else of the torrent stays.
         let files = FileStore::open(&client_dir.join("files")).unwrap();
         let out = client_dir.join("output");
