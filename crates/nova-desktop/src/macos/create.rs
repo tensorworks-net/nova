@@ -1,6 +1,8 @@
 //! The key table and its inline editor on Create index.
 use super::*;
 use crate::controller::create::{self, Draft, Key};
+use objc2::runtime::AnyObject;
+use objc2::AnyThread;
 
 pub(super) struct Keys {
     pub options: create::Options,
@@ -18,16 +20,67 @@ pub(super) struct Keys {
     warnings: [Retained<NSTextField>; 2],
 }
 
+/// Native menu items keep their plain titles for keyboard navigation. A shared
+/// right tab stop aligns the ID column even with a proportional system font.
+fn key_menu(title: &str, options: &[(create::MenuLabel, create::Choice)]) -> Retained<NSPopUpButton> {
+    let titles = std::iter::once(title.to_owned()).chain(options.iter().map(|(label, _)| label.title()));
+    let menu = form::popup(titles, 0);
+    let font = NSFont::menuFontOfSize(0.);
+    let mut width = 280_f64;
+    let mut rows = Vec::new();
+    for (i, (label, _)) in options.iter().enumerate() {
+        if label.id.is_empty() {
+            continue;
+        }
+        let mut name: String = label.name.chars().take(64).collect();
+        if name != label.name || text_width(&name, &font) > 320. {
+            while text_width(&name, &font) > 300. {
+                name.pop();
+            }
+            name.push('…');
+        }
+        width = width.max(text_width(&name, &font) + 24. + text_width(&label.id, &font));
+        rows.push((i + 1, format!("{name}\t{}", label.id)));
+    }
+    let style = NSMutableParagraphStyle::new();
+    // SAFETY: no tab options are needed. These AppKit keys take a font and a paragraph style.
+    unsafe {
+        let tab = NSTextTab::initWithTextAlignment_location_options(
+            NSTextTab::alloc(),
+            NSTextAlignment::Right,
+            width,
+            &NSDictionary::new(),
+        );
+        style.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
+        let attrs: Retained<NSDictionary<NSAttributedStringKey, AnyObject>> = NSDictionary::from_slices(
+            &[NSFontAttributeName, NSParagraphStyleAttributeName],
+            &[font.as_ref(), style.as_ref()],
+        );
+        for (i, text) in rows {
+            if let Some(item) = menu.itemAtIndex(i as NSInteger) {
+                let title = NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &ns(&text),
+                    Some(&attrs),
+                );
+                item.setAttributedTitle(Some(&title));
+            }
+        }
+    }
+    menu
+}
+
 impl Keys {
     pub fn new(panel: &NSStackView, bus: &Bus, catalog: &Catalog, values: &[String]) -> Rc<Self> {
         let options = create::options(catalog);
         let draft = Draft::restore(values);
-        let [kind, key, permissions] = create::HEADINGS;
+        let [kind, key, id, permissions] = create::HEADINGS;
         let table = Table::new(
-            &[(kind, 116.), (key, 246.), (permissions, 310.)],
-            Look { grow: 2, height: 26., ..LIST },
+            &[(kind, 108.), (key, 160.), (id, 122.), (permissions, 282.)],
+            Look { grow: 3, height: 26., ..LIST },
             Hooks::default(),
         );
+        table.view.tableColumns().objectAtIndex(create::ID_COLUMN).headerCell().setAlignment(NSTextAlignment::Right);
         height(&table.frame, 156.);
         table.frame.setBorderType(NSBorderType::LineBorder);
         add_wide(panel, &table.frame);
@@ -38,8 +91,7 @@ impl Keys {
         empty.centerYAnchor().constraintEqualToAnchor_constant(&table.frame.centerYAnchor(), 12.).setActive(true);
         let bar = line(8.);
         let add = std::array::from_fn(|i| {
-            let choices = std::iter::once(create::ADD[i].to_owned()).chain(options[i].iter().map(|(s, _)| s.clone()));
-            let menu = form::popup(choices, 0);
+            let menu = key_menu(create::ADD[i], &options[i]);
             width(&menu, 162.);
             bar.addArrangedSubview(&menu);
             menu
@@ -86,7 +138,7 @@ impl Keys {
                 width(&group, 173.);
                 group.addArrangedSubview(&roles[i]);
                 let count = form::popup([], 0);
-                count.setToolTip(Some(&ns(create::REQUIRED)));
+                count.setAccessibilityLabel(Some(&ns(create::REQUIRED)));
                 add_wide(&group, &count);
                 permissions.addArrangedSubview(&group);
                 count
@@ -118,7 +170,11 @@ impl Keys {
             hooks.cell = Box::new(move |row, col| {
                 let Some(keys) = weak.upgrade() else { return Shows::default() };
                 let draft = keys.draft.borrow();
-                draft.rows.get(row).map(|r| Shows::text(&r.cells()[col])).unwrap_or_default()
+                draft
+                    .rows
+                    .get(row)
+                    .map(|r| Shows { right: col == create::ID_COLUMN, ..Shows::text(&r.cells()[col]) })
+                    .unwrap_or_default()
             });
             let weak = Rc::downgrade(&keys);
             hooks.pick = Box::new(move |selected| {

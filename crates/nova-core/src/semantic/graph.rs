@@ -38,6 +38,13 @@ fn object(value: &Value, kind: Option<&FieldType>) -> Result<Term, String> {
     Ok(Literal::new_typed_literal(lexical, node(&expand(ty))?).into())
 }
 
+fn property_iri(config: &Config, index: &str, key: &str) -> String {
+    config.semantics.properties.get(key).map(|p| expand(&p.iri)).unwrap_or_else(|| {
+        let encoded = url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>();
+        format!("{index}/property/{encoded}")
+    })
+}
+
 struct Graph<'a> {
     name: GraphName,
     index: NamedNode,
@@ -96,15 +103,8 @@ impl Graph<'_> {
     }
 
     fn property(&mut self, id: &NamedNode, key: &str, val: &Value) -> Result<(), String> {
-        let property = self.config.semantics.properties.get(key);
         let kind = self.config.schema.get(key);
-        let pred = property.map(|p| p.iri.clone()).unwrap_or_else(|| {
-            format!(
-                "{}/property/{}",
-                self.index.as_str(),
-                url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
-            )
-        });
+        let pred = property_iri(self.config, self.index.as_str(), key);
         // Nulls and empty arrays have no RDF edges. Preserve them in clipboard JSON.
         if self.name.is_default_graph() && (items(val).is_empty() || items(val).iter().any(Value::is_null)) {
             return self.add(id, &pred, Literal::new_typed_literal(val.to_string(), node(&expand("rdf:JSON"))?));
@@ -130,14 +130,14 @@ pub struct ReferenceVersion {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct Relations {
+pub struct Relations<P = String> {
     pub subject: String,
-    pub outgoing: Vec<(String, String)>,
+    pub outgoing: Vec<(P, String)>,
     pub labels: BTreeMap<String, String>,
     /// Explicit version references and permanent references resolved from history.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub snapshots: BTreeMap<String, ReferenceVersion>,
-    pub incoming: Vec<(String, String, String)>,
+    pub incoming: Vec<(P, String, String)>,
     pub partial: bool,
 }
 
@@ -296,9 +296,33 @@ impl Nova {
     /// Follow only explicit references. Read reverse links from the existing
     /// (key, value) index, then compare the original value case-sensitively.
     pub fn related(&self, hit: &Hit) -> Result<Relations, String> {
+        self.relations(hit, |_, cfg, key| {
+            cfg.and_then(|c| c.semantics.properties.get(key)).map_or_else(|| key.into(), |p| p.iri.clone())
+        })
+    }
+
+    /// Resolve each link using the vocabulary of the index that declares it.
+    /// Incoming links may use the same local key for entirely different properties.
+    pub fn related_named(&self, hit: &Hit) -> Result<Relations<Property>, String> {
+        self.relations(hit, |root, cfg, key| {
+            let Some(cfg) = cfg else {
+                return Property { label: "Lists index".into(), iri: key.into(), ..Default::default() };
+            };
+            let label =
+                cfg.semantics.properties.get(key).map(Property::display_name).unwrap_or_else(|| property_name(key));
+            Property { iri: property_iri(cfg, &crate::url(root, None), key), label, ..Default::default() }
+        })
+    }
+
+    fn relations<P: Clone>(
+        &self,
+        hit: &Hit,
+        describe: impl Fn(&str, Option<&Config>, &str) -> P,
+    ) -> Result<Relations<P>, String> {
         let permanent =
             |id: &str| index::load_published(&self.of(id).dir, id).map(|p| p.index_id).unwrap_or_else(|| id.to_owned());
-        let subject = crate::url(&permanent(&hit.index_id), Some(hit.file.id));
+        let root = permanent(&hit.index_id);
+        let subject = crate::url(&root, Some(hit.file.id));
         let cfg = self.index_config(&hit.index_id)?;
         let mut links = Relations {
             subject,
@@ -309,7 +333,7 @@ impl Nova {
             partial: false,
         };
         if let Some(other) = hit.file.index() {
-            links.outgoing.push(("nova:lists".into(), format!("nova:index:{}", other.index_id)));
+            links.outgoing.push((describe(&root, None, "nova:lists"), crate::url(&other.index_id, None)));
         }
         for (k, kind) in &cfg.schema {
             if *kind != FieldType::Reference {
@@ -317,7 +341,7 @@ impl Nova {
             }
             let Some(value) = hit.file.fields.get(k) else { continue };
             for v in items(value).iter().filter_map(Value::as_str) {
-                links.outgoing.push((cfg.semantics.properties.get(k).map_or(k.clone(), |p| p.iri.clone()), v.into()));
+                links.outgoing.push((describe(&root, Some(&cfg), k), v.into()));
             }
         }
         // Group references by permanent index ID. A version must match its own
@@ -388,7 +412,7 @@ impl Nova {
                 if *kind != FieldType::Reference {
                     continue;
                 }
-                let pred = cfg.semantics.properties.get(k).map_or(k.clone(), |p| p.iri.clone());
+                let pred = describe(&from, Some(&cfg), k);
                 let rows = stmt
                     .query_map([k, &links.subject], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
                     .map_err(err)?;

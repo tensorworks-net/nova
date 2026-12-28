@@ -494,6 +494,9 @@ fn preservation() {
                 assert_eq!(lost_ranges, 4);
             }
             let mut volunteer = Nova::open(profiles.path().join(i.to_string())).unwrap();
+            // The fixed budget must fit four full ranges. The repeated test bytes otherwise
+            // compress enough for a single volunteer to hold the entire dataset.
+            volunteer.set_compression(false).unwrap();
             let mut peers = vec![addr(&source)];
             if scenario == "shared" {
                 peers.extend(volunteers.iter().map(addr));

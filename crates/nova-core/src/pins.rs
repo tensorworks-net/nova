@@ -3,11 +3,7 @@ use crate::{
     protocol::{err, Block, MAX_BLOCK},
 };
 use rusqlite::{params, Connection, OpenFlags};
-use std::{
-    fs,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{fs, path::Path};
 
 const MAP: &str = "pinned-blocks.sqlite";
 /// Marks torrent padding, which is zeros and has no stored file.
@@ -40,10 +36,13 @@ pub(crate) fn record(base: &Path, parts: impl Iterator<Item = Part>) -> Result<(
             WHERE excluded.len>parts.len",
             )
             .map_err(err)?;
+        let mut blocks = vec![];
         for part in parts {
+            let address = part.block.address()?;
+            blocks.push((address, part.block.size));
             insert
                 .execute(params![
-                    part.block.address()?,
+                    address,
                     part.offset as i64,
                     part.root,
                     part.start as i64,
@@ -52,6 +51,7 @@ pub(crate) fn record(base: &Path, parts: impl Iterator<Item = Part>) -> Result<(
                 ])
                 .map_err(err)?;
         }
+        crate::seeding::remember(base, blocks)?;
     }
     tx.commit().map_err(err)
 }
@@ -87,7 +87,7 @@ pub(crate) fn lookup(base: &Path, address: &Hash) -> Option<Pin> {
         if end <= cursor {
             continue;
         }
-        let path = base.join("files").join(hex::encode(root));
+        let path = crate::files::resolve(base.join("files").join(hex::encode(root)));
         if root != ZEROS && fs::metadata(path).ok()?.len() < start.checked_add(len)? {
             return None;
         }
@@ -100,6 +100,9 @@ pub(crate) fn lookup(base: &Path, address: &Hash) -> Option<Pin> {
     None
 }
 impl Pin {
+    pub fn size(&self) -> u64 {
+        self.0.last().map_or(0, |part| part.end)
+    }
     pub fn fragment(&self, base: &Path, offset: u64) -> Option<Vec<u8>> {
         let end = self.0.last()?.end.min(offset.checked_add(RANGE_BYTES)?);
         if offset >= end {
@@ -112,9 +115,13 @@ impl Pin {
             if from >= to || slice.root == ZEROS {
                 continue;
             }
-            let mut file = fs::File::open(base.join("files").join(hex::encode(slice.root))).ok()?;
-            file.seek(SeekFrom::Start(slice.start.checked_add(from - slice.pos)?)).ok()?;
-            file.read_exact(&mut bytes[(from - offset) as usize..(to - offset) as usize]).ok()?;
+            crate::files::read_slice(
+                base,
+                &slice.root,
+                slice.start.checked_add(from - slice.pos)?,
+                &mut bytes[(from - offset) as usize..(to - offset) as usize],
+            )
+            .ok()?;
         }
         Some(bytes)
     }

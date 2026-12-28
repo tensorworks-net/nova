@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 mod bitswap;
+mod routed;
 mod swarm;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ fn key(index: Option<&Hash>) -> RecordKey {
 }
 
 struct Remote {
+    client: String,
     endpoint: Endpoint,
     address: Multiaddr,
     rtt: Option<Duration>,
@@ -48,6 +50,8 @@ struct Lookup {
 struct Directory {
     control: Option<libp2p_stream::Control>,
     live: HashMap<PeerId, Remote>,
+    // Identified peers without the Nova protocol. Never use these as block sources.
+    other: HashSet<PeerId>,
     lookups: HashMap<RecordKey, Lookup>,
     upgrading: HashMap<PeerId, Instant>,
 }
@@ -69,6 +73,7 @@ impl Shared {
 }
 
 pub(crate) struct Internet {
+    stopped: Mutex<std::sync::mpsc::Receiver<()>>,
     shared: Arc<Shared>,
     profile: std::path::PathBuf,
 }
@@ -76,6 +81,9 @@ pub(crate) struct Internet {
 impl Drop for Internet {
     fn drop(&mut self) {
         self.shared.stop.cancel();
+        // Give the runtime a bounded chance to remove even permanent IGD leases
+        // before the desktop exits with its networking thread still running.
+        let _ = self.stopped.get_mut().unwrap().recv_timeout(Duration::from_secs(3));
     }
 }
 
@@ -86,6 +94,7 @@ struct Node {
     hooks: SyncHooks,
     shared: Arc<Shared>,
     seeds: Vec<Multiaddr>,
+    gateway: Option<SocketAddr>,
 }
 
 impl Internet {
@@ -108,10 +117,18 @@ impl Internet {
             hooks,
             shared: shared.clone(),
             seeds,
+            #[cfg(test)]
+            gateway: config.test_router,
+            #[cfg(not(test))]
+            gateway: None,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        super::spawn("nova-libp2p", move || runtime.block_on(node.run()))?;
-        Ok(Some(Self { shared, profile: server.files.base().to_owned() }))
+        let (done, stopped) = std::sync::mpsc::channel();
+        super::spawn("nova-libp2p", move || {
+            runtime.block_on(node.run());
+            let _ = done.send(());
+        })?;
+        Ok(Some(Self { shared, stopped: Mutex::new(stopped), profile: server.files.base().to_owned() }))
     }
 
     pub(super) fn reset(&self) {
@@ -142,6 +159,10 @@ impl Internet {
         net::wait_io(Duration::from_secs(5), async { control.open_stream(peer, NOVA).await.map_err(io::Error::other) })
     }
 
+    pub(super) fn other_peer_count(&self) -> usize {
+        self.shared.directory.lock().unwrap().other.len()
+    }
+
     pub(super) fn peers(&self) -> Vec<Peer> {
         self.shared
             .directory
@@ -150,7 +171,9 @@ impl Internet {
             .live
             .iter()
             .map(|(peer, remote)| Peer {
+                bridge: None,
                 id: hex::encode(remote.endpoint.id.unwrap()),
+                client: remote.client.clone(),
                 addr: remote.address.clone().with_p2p(*peer).unwrap_or_else(|a| a).to_string(),
                 block_port: 0,
                 last_seen_secs: remote.seen.elapsed().as_secs(),
@@ -213,20 +236,32 @@ impl Node {
     async fn run(self) {
         let shared = &self.shared;
         loop {
+            let mut mappings = crate::router::Mappings::default();
             let run = async {
-                if !crate::access::private_only(self.files.base()) {
-                    if let Err(e) = swarm::run(&self).await {
-                        eprintln!("Nova internet discovery unavailable: {e}");
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                    }
-                } else {
+                if crate::access::private_only(self.files.base()) {
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok(())
+                } else {
+                    swarm::run(&self, &mut mappings).await
                 }
             };
-            tokio::select! {
-                _ = shared.stop.cancelled() => break,
-                _ = shared.reset.notified() => (),
-                _ = run => (),
+            let result = tokio::select! {
+                _ = shared.stop.cancelled() => None,
+                _ = shared.reset.notified() => Some(Ok(())),
+                result = run => Some(result),
+            };
+            mappings.close().await;
+            match result {
+                None => break,
+                Some(Err(e)) => {
+                    eprintln!("Nova internet discovery unavailable: {e}");
+                    tokio::select! {
+                        _ = shared.stop.cancelled() => break,
+                        _ = shared.reset.notified() => (),
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => (),
+                    }
+                }
+                Some(Ok(())) => (),
             }
             shared.clear();
         }

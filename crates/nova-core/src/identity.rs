@@ -109,21 +109,16 @@ impl Identity {
     // Only the first network lease can rotate the profile key.
     pub fn start(dir: &Path) -> Result<(Arc<Self>, File), String> {
         let _lock = write_lock(dir)?;
-        let lease = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("peer.lock"))
-            .map_err(err)?;
-        let first = match lease.try_lock() {
-            Ok(()) => {
-                lease.unlock().map_err(err)?;
-                true
-            }
+        let path = dir.join("peer.lock");
+        let open = || File::options().read(true).write(true).create(true).truncate(false).open(&path).map_err(err);
+        // Drop the probe before taking the shared lease. Explicit unlock can
+        // report a lock violation on Wine. The catalog lock serializes starts.
+        let first = match open()?.try_lock() {
+            Ok(()) => true,
             Err(TryLockError::WouldBlock) => false,
             Err(TryLockError::Error(e)) => return Err(err(e)),
         };
+        let lease = open()?;
         lease.lock_shared().map_err(err)?;
         let signing = key(dir, first && extensions::load(dir)?.new_peer_id_on_start)?;
         let session = Mutex::new(Session::new(signing));

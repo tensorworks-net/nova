@@ -8,7 +8,7 @@ pub(super) struct Keys {
     tree: gtk::TreeView,
     store: gtk::ListStore,
     empty: gtk::Label,
-    add: [gtk::ComboBoxText; 3],
+    add: [gtk::ComboBox; 3],
     remove: gtk::Button,
     editor: Panel,
     name: gtk::Entry,
@@ -26,7 +26,7 @@ impl Keys {
         let draft = Draft::restore(values);
         let table = Panel::new(Vertical, 0);
         table.set_widget_name("index-keys");
-        let store = gtk::ListStore::new(&[String::static_type(); 3]);
+        let store = gtk::ListStore::new(&[String::static_type(); create::HEADINGS.len()]);
         let tree = gtk::TreeView::with_model(&store);
         tree.set_headers_clickable(false);
         tree.set_enable_search(false);
@@ -35,17 +35,20 @@ impl Keys {
             let col = gtk::TreeViewColumn::new();
             col.set_title(title);
             col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
-            col.set_fixed_width([118, 222, 260][i]);
-            col.set_expand(i > 0);
+            col.set_fixed_width([108, 146, 132, 216][i]);
+            col.set_expand(i == 1 || i == 3);
             col.set_resizable(true);
             let cell = gtk::CellRendererText::new();
+            if i == create::ID_COLUMN {
+                col.set_alignment(1.);
+                CellRendererExt::set_alignment(&cell, 1., 0.5);
+            }
             cell.set_padding(10, 6);
             cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
             TreeViewColumnExt::pack_start(&col, &cell, true);
             TreeViewColumnExt::add_attribute(&col, &cell, "text", i as i32);
             tree.append_column(&col);
         }
-        cell_tips(&tree, |model, iter, col| model.value(iter, col as i32).get().ok());
         let sc = scroll(&tree);
         sc.set_size_request(-1, 158);
         let overlay = gtk::Overlay::new();
@@ -62,14 +65,24 @@ impl Keys {
         menus.set_homogeneous(true);
         bar.pack_start(&menus, true, true, 0);
         let add = std::array::from_fn(|i| {
-            let combo = gtk::ComboBoxText::new();
-            combo.append_text(create::ADD[i]);
-            for (title, _) in &options[i] {
-                combo.append_text(title);
+            let items = gtk::ListStore::new(&[String::static_type(), String::static_type(), bool::static_type()]);
+            items.insert_with_values(None, &[(0, &create::ADD[i])]);
+            for (label, _) in &options[i] {
+                items.insert_with_values(None, &[(0, &label.name), (1, &label.id), (2, &!label.id.is_empty())]);
             }
-            for cell in combo.cells() {
-                cell.set_property("ellipsize", gtk::pango::EllipsizeMode::End);
-            }
+            let combo = gtk::ComboBox::with_model(&items);
+            let name = gtk::CellRendererText::new();
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name.set_max_width_chars(36);
+            CellLayoutExt::pack_start(&combo, &name, true);
+            combo.add_attribute(&name, "text", 0);
+            let id = gtk::CellRendererText::new();
+            CellRendererExt::set_alignment(&id, 1., 0.5);
+            id.set_padding(8, 2);
+            CellLayoutExt::pack_end(&combo, &id, false);
+            combo.add_attribute(&id, "text", 1);
+            // The collapsed button and actions need the full width for their labels.
+            combo.add_attribute(&id, "visible", 2);
             combo.set_popup_fixed_width(false);
             combo.set_size_request(158, -1);
             combo.set_active(Some(0));
@@ -100,7 +113,7 @@ impl Keys {
         let required = std::array::from_fn(|i| {
             let group = Panel::new(Vertical, 4);
             let count = gtk::ComboBoxText::new();
-            count.set_tooltip_text(Some(create::REQUIRED));
+            accessible_name(&count, create::REQUIRED);
             press_button(&roles[i]);
             group.add(&roles[i]);
             group.add(&count);

@@ -109,7 +109,7 @@ pub(super) unsafe fn list_view(parent: HWND, id: usize, columns: &[&str], proc: 
     SetWindowTheme(list, w!("Explorer"), null());
     SetWindowSubclass(list, Some(proc), id, 0);
     let style = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
-    SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, style as isize);
+    list_style(list, style);
     for (i, name) in columns.iter().enumerate() {
         let mut caption = wide(name);
         let c = LVCOLUMNW {
@@ -134,8 +134,7 @@ impl Pane {
     pub unsafe fn new(parent: HWND) -> Self {
         let tree = list_view(parent, TREE, &COLUMNS, tree_proc);
         let fields = list_view(parent, FIELDS, &FIELD_COLUMNS, fields_proc);
-        SendMessageW(fields, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_INFOTIP as usize, LVS_EX_INFOTIP as isize);
-        let filter = child(parent, w!("EDIT"), FILTER, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
+        let filter = edit_box(parent, FILTER, ES_AUTOHSCROLL as u32);
         SendMessageW(filter, EM_SETCUEBANNER, 1, w!("Filter files") as isize);
         let tabs = child(parent, WC_TABCONTROLW, TABS, WS_CLIPSIBLINGS, 0);
         SetWindowSubclass(tabs, Some(tabs_proc), TABS, 0);
@@ -238,12 +237,6 @@ impl Pane {
         self.rows.borrow().get(row).map(|&n| n as usize)
     }
 
-    /// Beside the buttons that end at `right`.
-    pub fn filter_bounds(&self, s: Scale, right: i32) -> RECT {
-        let (top, right) = (self.top.get(), right - s.px(self.buttons.get()));
-        RECT { left: right - s.px(190), top, right, bottom: top + s.px(25) }
-    }
-
     pub unsafe fn place(&self, layout: &mut Layout, s: Scale, area: RECT) {
         let shown = area.bottom > area.top;
         let detail = self.detail.borrow();
@@ -254,7 +247,8 @@ impl Pane {
         let tree = tab == Some(Tab::Files) && detail.as_ref().is_some_and(|d| d.loading() || d.tree().is_some());
         let mut body = RECT { top: area.top + s.px(GAP + HEADER), ..area };
         InflateRect(&mut body, -1, -1);
-        self.body.set(body);
+        let end = area.right - s.px(self.buttons.get());
+        let mut filter = None;
         let strip = detail.as_ref().zip(tab).map(|(detail, tab)| {
             self.set_tabs(detail, tab);
             let mut last = RECT::default();
@@ -264,23 +258,32 @@ impl Pane {
             SendMessageW(self.tabs, TCM_GETITEMRECT, 0, &mut first as *mut _ as isize);
             // A strip that was too narrow has scrolled, so measure from the first tab.
             let (top, right) = (body.top - last.bottom, area.left + last.right - first.left + s.px(5));
-            RECT { left: area.left, top, right, bottom: body.top }
+            let strip = RECT { left: area.left, top, right: right.min(end), bottom: body.top };
+            if tree && detail.is_folder() {
+                let left = end - s.px(190);
+                let (left, top, right) = if left >= right + s.px(4) {
+                    (left, self.top.get(), end)
+                } else {
+                    body.top += s.px(HEADER);
+                    (area.left, strip.bottom + s.px(3), area.right)
+                };
+                filter = Some(RECT { left, top, right, bottom: top + s.px(25) });
+            }
+            strip
         });
+        self.body.set(body);
         layout.place(self.tabs, strip);
-        layout.place(
-            self.filter,
-            (tree && detail.as_ref().is_some_and(|d| d.is_folder())).then(|| self.filter_bounds(s, area.right)),
-        );
+        layout.place(self.filter, filter);
         layout.place(self.tree, tree.then_some(body));
         layout.place(self.fields, fields.then_some(body));
     }
 
     pub unsafe fn column_widths(&self, s: Scale, area: i32) {
         for (i, width) in [(area - 398).max(150), 100, 178, 96].into_iter().enumerate() {
-            SendMessageW(self.tree, LVM_SETCOLUMNWIDTH, i, s.px(width) as isize);
+            set_column_width(self.tree, i, s.px(width));
         }
         for (i, width) in [190, (area - 214).max(128)].into_iter().enumerate() {
-            SendMessageW(self.fields, LVM_SETCOLUMNWIDTH, i, s.px(width) as isize);
+            set_column_width(self.fields, i, s.px(width));
         }
     }
 
@@ -390,12 +393,10 @@ impl Win {
         match act {
             Act::Open => self.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
             Act::Copy => self.copy(&shown.value),
-            Act::Relationship(id) => self.bus.send(Event::CopyMetadata(id, shown.key.clone())),
-            Act::FullMetadata(id) => self.bus.send(Event::CopyMetadata(id, None)),
+            Act::Relationship(id) => self.bus.send(shown.relationship(id)),
+            Act::FullMetadata(id) => self.bus.send(Event::CopyMetadata(id, crate::metadata::Export::Full)),
             Act::CopyUrl => self.copy(&shown.urls.join("\r\n")),
-            Act::Search => {
-                SetWindowTextW(self.search, wide(shown.query.as_deref().unwrap_or_default()).as_ptr());
-            }
+            Act::Search => self.bus.send(Event::SearchValue(shown.query.clone().unwrap_or_default())),
             Act::Edit => self.bus.send(Event::Run(Action::Fields, self.selected())),
         }
     }
@@ -451,33 +452,6 @@ impl Win {
                     field_text(item.pszText, item.cchTextMax, text.as_deref().unwrap_or_default());
                 }
             }
-            LVN_GETINFOTIPW => {
-                // Show the whole value if it is cut off.
-                let tip = &*(lparam as *const NMLVGETINFOTIPW);
-                let Some((shown, _)) = self.field(tip.iItem as usize) else { return 0 };
-                let dc = GetDC(self.pane.fields);
-                let old = SelectObject(dc, self.fonts.borrow().normal);
-                let mut cut = Vec::new();
-                let line = shown.line();
-                for (i, value) in [&shown.name, &line].into_iter().enumerate() {
-                    let mut size = SIZE::default();
-                    let text = wide(value);
-                    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size);
-                    let room =
-                        SendMessageW(self.pane.fields, LVM_GETCOLUMNWIDTH, i, 0) as i32 - self.scale.get().px(12);
-                    if size.cx > room {
-                        cut.push(if i == 1 { &shown.value } else { value }.as_str());
-                    }
-                }
-                SelectObject(dc, old);
-                ReleaseDC(self.pane.fields, dc);
-                if !shown.property.is_empty() {
-                    cut.insert(0, shown.property.as_str());
-                }
-                if tip.cchTextMax > 0 && !tip.pszText.is_null() {
-                    field_text(tip.pszText, tip.cchTextMax, &cut.join("\n").replace('\n', "\r\n"));
-                }
-            }
             _ => (),
         }
         0
@@ -501,10 +475,7 @@ impl Win {
             let hot = SendMessageW(list, LVM_GETHOTITEM, 0, 0) as usize == row;
             fill(dc, draw.rc, row_color(Tone::Plain, selected, hot));
             for (i, value) in [shown.name.clone(), shown.line()].into_iter().enumerate() {
-                let mut r = RECT::default();
-                SendMessageW(header, HDM_GETITEMRECT, i, &mut r as *mut RECT as isize);
-                MapWindowPoints(header, list, (&mut r as *mut RECT).cast(), 2);
-                r = RECT { left: r.left + s.px(6), top: draw.rc.top, right: r.right - s.px(6), bottom: draw.rc.bottom };
+                let Some(r) = cell_rect(header, draw.rc, i, s) else { continue };
                 if r.right > r.left {
                     draw_text(dc, self.fonts.borrow().normal, INK, r, &value, false);
                 }
@@ -743,12 +714,7 @@ impl Win {
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, fonts.normal);
         for i in 0..COLUMNS.len() {
-            let mut r = RECT::default();
-            if SendMessageW(header, HDM_GETITEMRECT, i, &mut r as *mut RECT as isize) == 0 {
-                continue;
-            }
-            MapWindowPoints(header, list, (&mut r as *mut RECT).cast(), 2);
-            r = RECT { left: r.left + s.px(6), top: draw.rc.top, right: r.right - s.px(6), bottom: draw.rc.bottom };
+            let Some(mut r) = cell_rect(header, draw.rc, i, s) else { continue };
             let value = match i {
                 0 => tree.name(node).to_owned(),
                 1 => tree.size(node),

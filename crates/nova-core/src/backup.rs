@@ -32,6 +32,15 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
+    /// How Nova uses this key, independently of how it is protected on disk.
+    pub fn algorithm(self) -> &'static str {
+        match self {
+            Self::Signing => "Ed25519",
+            Self::Peering => "Noise NNpsk0 (X25519, ChaChaPoly, BLAKE2s)",
+            Self::Encryption => "XChaCha20-Poly1305 (metadata), XChaCha20 (files)",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             KeyKind::Signing => "Signing",

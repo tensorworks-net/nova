@@ -5,7 +5,7 @@ use crate::{
     protocol::err,
 };
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -74,15 +74,20 @@ pub(crate) fn separate(
     private: bool,
 ) -> Result<Vec<String>, String> {
     let (personal, public): (Vec<_>, Vec<_>) = trackers.into_iter().partition(|t| private || is_personal(t));
-    if !personal.is_empty() {
+    remember_trackers(base, infohash, personal)?;
+    Ok(public)
+}
+
+pub(super) fn remember_trackers(base: &Path, infohash: &[u8], trackers: Vec<String>) -> Result<(), String> {
+    if !trackers.is_empty() {
         let mut db = open(base)?;
         let tx = db.transaction().map_err(err)?;
-        for url in personal {
+        for url in trackers {
             tx.execute("INSERT OR IGNORE INTO trackers VALUES (?,?)", params![infohash, url]).map_err(err)?;
         }
         tx.commit().map_err(err)?;
     }
-    Ok(public)
+    Ok(())
 }
 
 /// A source with all trackers that this device knows for it.
@@ -110,15 +115,14 @@ pub(crate) fn with_trackers(base: &Path, t: &TorrentSource) -> TorrentSource {
     t
 }
 
-/// Note which stored file has the contents of a torrent's file, and whether to seed it.
-pub(crate) fn hold(
-    base: &Path,
-    t: &TorrentSource,
-    file: u64,
-    root: &Hash,
-    size: u64,
-    seed: bool,
-) -> Result<(), String> {
+/// Enroll a verified file for seeding.
+pub(crate) fn hold(base: &Path, t: &TorrentSource, file: u64, root: &Hash, size: u64) -> Result<(), String> {
+    hold_all(base, t, &[(file, *root, size)])
+}
+
+/// A verified folder becomes available as one transaction, including shared boundary pieces.
+pub(super) fn hold_all(base: &Path, t: &TorrentSource, files: &[(u64, Hash, u64)]) -> Result<(), String> {
+    crate::seeding::remember(base, files.iter().map(|&(_, root, size)| (root, size)))?;
     let whole = TorrentSource { file: None, ..t.clone() };
     let whole = if t.infohash.len() == 32 { Source::TorrentV2(whole) } else { Source::Torrent(whole) };
     let mut db = open(base)?;
@@ -126,12 +130,14 @@ pub(crate) fn hold(
     let infohash = t.infohash.as_slice();
     tx.execute("INSERT OR REPLACE INTO torrents VALUES (?,?)", params![infohash, whole.to_json().to_string()])
         .map_err(err)?;
-    tx.execute(
-        "INSERT INTO files VALUES (?,?,?,?,?) ON CONFLICT(infohash,file) DO UPDATE SET
-        root=excluded.root,size=excluded.size,seed=max(seed,excluded.seed)",
-        params![infohash, file as i64, root, size as i64, seed],
-    )
-    .map_err(err)?;
+    for &(file, root, size) in files {
+        tx.execute(
+            "INSERT INTO files VALUES (?,?,?,?,1) ON CONFLICT(infohash,file) DO UPDATE SET
+        root=excluded.root,size=excluded.size,seed=1",
+            params![infohash, file as i64, root, size as i64],
+        )
+        .map_err(err)?;
+    }
     tx.commit().map_err(err)
 }
 
@@ -153,6 +159,17 @@ pub(crate) fn held(base: &Path, infohash: &[u8], file: Option<u64>) -> HashMap<u
         rows.collect::<Result<_, _>>().map_err(err)
     };
     find().unwrap_or_default()
+}
+
+pub(super) fn seed_size(base: &Path, hash: &[u8]) -> Result<u64, String> {
+    if !path(base).is_file() {
+        return Ok(0);
+    }
+    open(base)?
+        .query_row("SELECT coalesce(sum(size),0) FROM files WHERE infohash=? AND seed", [hash], |r| {
+            Ok(r.get::<_, i64>(0)? as u64)
+        })
+        .map_err(err)
 }
 
 pub(crate) fn seeds(base: &Path) -> Result<Vec<Seed>, String> {
@@ -200,26 +217,83 @@ pub(crate) fn are_seeded(base: &Path, torrents: &[Option<TorrentSource>]) -> Res
     torrents.iter().map(&mut find).collect()
 }
 
-/// Forget which stored files belong to a torrent, all of them or one. Returns them.
-pub(crate) fn release(base: &Path, infohash: &[u8], file: Option<u64>) -> Result<Vec<(Hash, u64)>, String> {
+/// Only check whether a listing occurs elsewhere if it is still being seeded.
+pub(super) fn active(base: &Path, candidates: HashSet<Vec<u8>>) -> Result<HashSet<Vec<u8>>, String> {
+    let db = open(base)?;
+    let mut query = db.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE infohash=? AND seed)").map_err(err)?;
+    let mut active = HashSet::new();
+    for hash in candidates {
+        if query.query_row([&hash], |row| row.get::<_, bool>(0)).map_err(err)? {
+            active.insert(hash);
+        }
+    }
+    Ok(active)
+}
+
+/// Stop sharing the torrent while keeping its verified files.
+pub(crate) fn retire_in(db: &Connection, hash: &[u8]) -> Result<(), String> {
+    db.execute("UPDATE files SET seed=0 WHERE infohash=? AND seed", [hash]).map_err(err)?;
+    Ok(())
+}
+
+pub(super) fn retire(base: &Path, hash: &[u8]) -> Result<(), String> {
+    retire_in(&open(base)?, hash)
+}
+
+/// Withdraw a selection together so the seeder never reloads a half-edited folder.
+pub(super) fn release(base: &Path, infohash: &[u8], selection: Option<&[u64]>) -> Result<Vec<(Hash, u64)>, String> {
     if !path(base).is_file() {
         return Ok(vec![]);
     }
-    let db = open(base)?;
-    let mut stmt = db
-        .prepare("DELETE FROM files WHERE infohash=?1 AND (?2 IS NULL OR file=?2) RETURNING root,size")
-        .map_err(err)?;
-    let rows = stmt
-        .query_map(params![infohash, file.map(|n| n as i64)], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))
-        .map_err(err)?;
-    let files = rows.collect::<Result<_, _>>().map_err(err)?;
-    db.execute("DELETE FROM torrents WHERE infohash NOT IN (SELECT infohash FROM files)", []).map_err(err)?;
+    let mut db = open(base)?;
+    let tx = db.transaction().map_err(err)?;
+    let mut files = Vec::new();
+    {
+        let sql = if selection.is_some() {
+            "DELETE FROM files WHERE infohash=?1 AND file=?2 RETURNING root,size"
+        } else {
+            "DELETE FROM files WHERE infohash=?1 RETURNING root,size"
+        };
+        let mut stmt = tx.prepare(sql).map_err(err)?;
+        stmt.raw_bind_parameter(1, infohash).map_err(err)?;
+        let mut remove = |number: Option<u64>| -> Result<(), String> {
+            if let Some(n) = number {
+                stmt.raw_bind_parameter(2, n as i64).map_err(err)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next().map_err(err)? {
+                files.push((row.get(0).map_err(err)?, row.get::<_, i64>(1).map_err(err)? as u64));
+            }
+            Ok(())
+        };
+        if let Some(numbers) = selection {
+            for &n in numbers {
+                remove(Some(n))?;
+            }
+        } else {
+            remove(None)?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM torrents WHERE infohash=?1 AND NOT EXISTS(SELECT 1 FROM files WHERE infohash=?1)",
+        [infohash],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)?;
     Ok(files)
 }
 
-/// Whether a stored file still belongs to a torrent.
-pub(crate) fn uses(base: &Path, root: &Hash) -> Result<bool, String> {
-    open(base)?.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE root=?)", [root], |r| r.get(0)).map_err(err)
+/// Check all released files with a single connection, including shared folder contents.
+pub(super) fn unused(base: &Path, files: &[(Hash, u64)]) -> Result<HashSet<Hash>, String> {
+    let db = open(base)?;
+    let mut check = db.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE root=?)").map_err(err)?;
+    let mut unused = HashSet::new();
+    for (root, _) in files {
+        if !check.query_row([root], |r| r.get::<_, bool>(0)).map_err(err)? {
+            unused.insert(*root);
+        }
+    }
+    Ok(unused)
 }
 
 #[cfg(test)]
@@ -277,10 +351,12 @@ mod tests {
         let other = TorrentSource { infohash: vec![8; 20].into(), trackers: vec![], ..t.clone() };
         assert_eq!(with_trackers(base, &other).trackers.len(), 2);
 
-        hold(base, &t, 3, &[3; 32], 30, true).unwrap();
-        hold(base, &t, 1, &[1; 32], 10, true).unwrap();
-        hold(base, &t, 2, &[2; 32], 20, false).unwrap();
-        hold(base, &other, 0, &[1; 32], 10, true).unwrap();
+        hold(base, &t, 2, &[2; 32], 20).unwrap();
+        retire(base, &t.infohash).unwrap();
+        assert!(seeds(base).unwrap().is_empty());
+        hold(base, &t, 3, &[3; 32], 30).unwrap();
+        hold(base, &t, 1, &[1; 32], 10).unwrap();
+        hold(base, &other, 0, &[1; 32], 10).unwrap();
         assert_eq!(held(base, &[7; 20], Some(2)), HashMap::from([(2, ([2; 32], 20))]));
         assert_eq!(held(base, &[7; 20], None).len(), 3);
         assert!(held(base, &[8; 20], Some(2)).is_empty());
@@ -288,11 +364,11 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].source, TorrentSource { file: None, ..t.clone() });
         assert_eq!(all[0].files, BTreeMap::from([(1, ([1; 32], 10)), (3, ([3; 32], 30))]));
-        // Another download without seeding does not end it.
-        hold(base, &t, 3, &[3; 32], 30, false).unwrap();
+        // Downloading the same file again is idempotent.
+        hold(base, &t, 3, &[3; 32], 30).unwrap();
         assert_eq!(seeds(base).unwrap(), all);
-        assert_eq!(release(base, &[7; 20], Some(1)).unwrap(), [([1; 32], 10)]);
-        assert!(uses(base, &[1; 32]).unwrap() && !uses(base, &[9; 32]).unwrap());
+        assert_eq!(release(base, &[7; 20], Some(&[1])).unwrap(), [([1; 32], 10)]);
+        assert_eq!(unused(base, &[([1; 32], 10), ([9; 32], 9)]).unwrap(), HashSet::from([[9; 32]]));
         assert_eq!(seeds(base).unwrap()[0].files.len(), 1);
         assert_eq!(release(base, &[7; 20], None).unwrap(), [([2; 32], 20), ([3; 32], 30)]);
         assert_eq!(seeds(base).unwrap().len(), 1);

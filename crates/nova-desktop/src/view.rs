@@ -1,3 +1,5 @@
+mod selection;
+mod sort;
 use crate::graph::Chart;
 use crate::history::{count, date, number};
 use crate::preview;
@@ -6,6 +8,8 @@ use nova_core::{
     BlockMap, ChangeKind, DownloadLocation, ExtensionState, FolderProgress, Hit, IndexSummary, KeyInfo, KeyKind,
     KnownIndex, ListedIndex, Nova, Past, PastFolder, SearchMode, StoredKey, Transfer, BITTORRENT,
 };
+pub use selection::TransferSelection;
+pub use sort::{ProgressOrder, Sort};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -30,6 +34,10 @@ pub enum Page {
 }
 
 impl Page {
+    pub fn show_empty_state(&self, rows_empty: bool) -> bool {
+        rows_empty && *self != Self::Peers
+    }
+
     /// Whether it shows a form instead of a list.
     pub fn has_form(&self) -> bool {
         matches!(self, Self::Create | Self::Follow)
@@ -94,6 +102,8 @@ pub enum Action {
     AddFolder,
     AddIndex,
     Import,
+    CreateTorrent,
+    SeedExisting,
     Publish,
     Manage,
     CopyIndexId,
@@ -114,6 +124,8 @@ pub enum Action {
     Priority(Priority),
     FilePriority(Priority),
     Cancel,
+    SetLocation,
+    DeleteTransfer,
     StopSeeding,
     Remove,
     Unfollow,
@@ -121,7 +133,6 @@ pub enum Action {
     Copy,
     Reveal,
     Clear,
-    Refresh,
     About,
 }
 
@@ -162,6 +173,8 @@ impl Action {
             AddFolder => "Add folder",
             AddIndex => "Add index",
             Import => "Import torrents",
+            CreateTorrent => "Create torrent…",
+            SeedExisting => "Seed existing data…",
             Publish => "Publish",
             Manage => "Index details",
             Unfollow => "Unfollow…",
@@ -180,13 +193,14 @@ impl Action {
             Priority(_) => "Download priority",
             FilePriority(_) => "File priority",
             Cancel => "Cancel download",
+            SetLocation => "Set location…",
+            DeleteTransfer => "Delete…",
             StopSeeding => "Stop seeding",
             Remove => "Remove",
             Keygen => "Generate key",
             Copy => "Copy",
             Reveal => "Open folder",
             Clear => "Clear history",
-            Refresh => "Refresh",
             About => "About Nova",
         }
     }
@@ -390,24 +404,94 @@ pub struct Group {
 }
 
 pub const PROGRESS: usize = 4;
-pub type Headers = [&'static str; 8];
-pub const FILE_HEADERS: Headers = ["Name", "Index", "Size", "Source", "Progress", "", "", ""];
+pub type Headers = [&'static str; 9];
+pub const FILE_HEADERS: Headers = ["Name", "Index", "Size", "Source", "Progress", "", "", "", ""];
 
-/// The share in a progress cell.
-pub fn percent(cell: &str) -> Option<u8> {
-    cell.strip_suffix('%')?.parse().ok().filter(|n| *n <= 100)
+/// Transfer progress in tenths of a percent. Round once, before sorting or drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Percent(u16);
+
+impl Percent {
+    pub const FULL: Self = Self(1000);
+
+    pub fn of(done: u64, total: u64) -> Self {
+        if done >= total {
+            return Self::FULL;
+        }
+        let total = u128::from(total);
+        Self(((u128::from(done) * 1000 + total / 2) / total) as u16)
+    }
+
+    pub fn whole(value: u8) -> Self {
+        Self::from_parts(value, 0)
+    }
+
+    pub fn from_parts(whole: u8, decimal: u8) -> Self {
+        Self((u16::from(whole) * 10 + u16::from(decimal.min(9))).min(1000))
+    }
+
+    pub fn tenths(self) -> u16 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Percent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}%", self.0 / 10, self.0 % 10)
+    }
+}
+
+pub fn percent(cell: &str) -> Option<Percent> {
+    let value = cell.strip_suffix('%')?;
+    let (whole, decimal) = value.split_once('.').unwrap_or((value, "0"));
+    let [digit @ b'0'..=b'9'] = decimal.as_bytes() else { return None };
+    let n = u16::from(whole.parse::<u8>().ok()?) * 10 + u16::from(digit - b'0');
+    (n <= 1000).then_some(Percent(n))
 }
 
 pub fn share(done: u64, total: u64) -> String {
-    let n = if total == 0 { 100 } else { u128::from(done.min(total)) * 100 / u128::from(total) };
-    format!("{n}%")
+    Percent::of(done, total).to_string()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkStatus {
+    pub peers: usize,
+    pub down: u64,
+    pub up: u64,
+}
+
+impl NetworkStatus {
+    pub fn from_peers(peers: &[nova_core::Peer]) -> Self {
+        let mut status = Self { peers: peers.len(), ..Self::default() };
+        for peer in peers {
+            status.down = status.down.saturating_add(peer.download_rate);
+            status.up = status.up.saturating_add(peer.upload_rate);
+        }
+        status
+    }
+
+    pub fn online(self) -> String {
+        format!("{} {} online", self.peers, if self.peers == 1 { "peer" } else { "peers" })
+    }
+
+    pub fn tooltip(self) -> String {
+        format!("Nova · {}\nDownload: {}/s   Upload: {}/s", self.online(), size(self.down), size(self.up))
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Row {
     pub cells: [String; 5],
-    /// Additional cells for active transfers, in header order.
+    /// Additional cells for transfers and peers, in header order.
     pub metrics: Vec<String>,
+    /// Transfer values before rounding and formatting.
+    pub amount: u64,
+    pub total: Option<u64>,
+    pub rate: u64,
+    pub eta: Option<u64>,
+    pub preservation: Option<(u64, u64)>,
+    pub history_id: Option<i64>,
+    pub external: Option<nova_core::live::Snapshot>,
     pub kind: Kind,
     pub group: Option<Group>,
     /// Belongs to the folder above it.
@@ -456,10 +540,11 @@ impl Tone {
 }
 
 /// What a row stands for. A menu opened on it can outlive the list it was in.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowKey {
     Job(u64, Option<String>),
     Folder(i64),
+    History(i64),
     Entry(String, i64),
     Other(String),
 }
@@ -481,7 +566,8 @@ impl Row {
 
     /// Whether both rows look and act alike.
     pub fn same(&self, other: &Self) -> bool {
-        self.cells == other.cells
+        self.external == other.external
+            && self.cells == other.cells
             && self.metrics == other.metrics
             && self.kind == other.kind
             && self.child == other.child
@@ -505,6 +591,22 @@ impl Row {
         (self.chart, self.facts, self.held) = (running.chart, running.facts, running.held);
     }
 
+    pub fn observes(&self, hit: &Hit) -> bool {
+        self.entry.as_ref().is_some_and(|e| {
+            e.index_id == hit.index_id
+                && e.file.id == hit.file.id
+                && e.file.download_key(&e.index_id) == hit.file.download_key(&hit.index_id)
+        })
+    }
+
+    pub fn observe(&mut self, live: &Row) {
+        self.external.clone_from(&live.external);
+        self.cells[PROGRESS].clone_from(&live.cells[PROGRESS]);
+        self.chart.clone_from(&live.chart);
+        self.facts.clone_from(&live.facts);
+        self.actions.retain(|a| *a != Action::Download);
+    }
+
     pub fn progress_bar(&self) -> Option<crate::graph::Bar> {
         let chart = self.chart.clone().filter(|map| {
             self.kind == Kind::File
@@ -518,8 +620,7 @@ impl Row {
             }
             // Only what a download left behind has a bar.
             let counts = chart.as_ref()?.counts();
-            let percent = u128::from(counts.downloaded) * 100 / u128::from(counts.total.max(1));
-            (counts.downloaded > 0).then_some(percent as u8)
+            (counts.downloaded > 0).then(|| Percent::of(counts.downloaded, counts.total.max(1)))
         })?;
         Some(crate::graph::Bar { percent, chart, held: self.held, state: self.download_state() })
     }
@@ -536,7 +637,15 @@ impl Row {
             if self.job.is_some() {
                 return matches!(a, Action::Pause | Action::Resume | Action::Cancel | Action::Reveal);
             }
-            !matches!(a, Action::Expand | Action::Download | Action::CopyUrl | Action::CopyVersionUrl)
+            !matches!(
+                a,
+                Action::Expand
+                    | Action::Download
+                    | Action::CopyUrl
+                    | Action::CopyVersionUrl
+                    | Action::SetLocation
+                    | Action::DeleteTransfer
+            )
         })
     }
 
@@ -545,7 +654,8 @@ impl Row {
             (Some(hit), ..) => RowKey::Entry(hit.index_id.clone(), hit.file.id as i64),
             (_, Some(job), _) => RowKey::Job(job, self.child.then(|| self.cells[0].clone())),
             (.., Some(group)) => RowKey::Folder(group.id),
-            _ => RowKey::Other(self.details.clone()),
+            _ if self.kind == Kind::Peer => RowKey::Other(format!("{} {}", self.cells[0], self.copy)),
+            _ => self.history_id.map(RowKey::History).unwrap_or_else(|| RowKey::Other(self.details.clone())),
         }
     }
 
@@ -561,16 +671,23 @@ impl Row {
     }
 
     pub fn download_state(&self) -> Option<DownloadState> {
-        if self.job.is_some() {
+        if self.job.is_some() || self.external.is_some() {
             Some(DownloadState::InProgress)
         } else {
-            let done = self.page.is_some() || percent(&self.cells[PROGRESS]) == Some(100);
+            // A partial transfer can round to 100.0%.
+            let done = self.page.is_some()
+                || (percent(&self.cells[PROGRESS]) == Some(Percent::FULL)
+                    && self.total.is_none_or(|total| self.amount >= total));
             done.then_some(DownloadState::Complete)
         }
     }
 
     /// Offer to end seeding, after what is done with the file itself.
     fn seed(&mut self) {
+        // A partially seeded folder can still have more files to add.
+        if self.kind == Kind::File {
+            self.actions.retain(|a| *a != Action::SeedExisting);
+        }
         let own = |a: &Action| matches!(a, Action::Reveal | Action::Download | Action::Preview);
         let at = self.actions.iter().take_while(|a| own(a)).count();
         self.actions.insert(at, Action::StopSeeding);
@@ -591,9 +708,9 @@ impl Row {
             self.seed();
         }
         self.cells[PROGRESS] = match (job, &saved) {
-            (Some(_), _) if progress.is_empty() => "0%".into(),
+            (Some(_), _) if progress.is_empty() => Percent::default().to_string(),
             (Some(_), _) => progress.into(),
-            (None, Some(_)) => "100%".into(),
+            (None, Some(_)) => Percent::FULL.to_string(),
             (None, None) => String::new(),
         };
         self.held = None;
@@ -610,8 +727,11 @@ fn file_actions(hit: &Hit, own: bool, downloading: bool, saved: bool, published:
     }
     if downloading {
         actions.push(Cancel);
-    } else if hit.file.is_folder() || hit.file.root.is_some() || torrent_kind(&hit.file).is_some() {
+    } else if !saved && (hit.file.is_folder() || hit.file.root.is_some() || torrent_kind(&hit.file).is_some()) {
         actions.push(Download);
+    }
+    if !downloading && torrent_kind(&hit.file).is_some() && hit.file.path.is_none() {
+        actions.push(SeedExisting);
     }
     if preview {
         actions.push(Preview);
@@ -629,7 +749,7 @@ fn file_actions(hit: &Hit, own: bool, downloading: bool, saved: bool, published:
 /// Indexes open once they are in the library.
 pub fn default_action(files: bool, actions: &[Action]) -> Option<Action> {
     actions.iter().copied().find(|&a| {
-        !matches!(a, Action::CopyUrl | Action::CopyVersionUrl)
+        !matches!(a, Action::CopyUrl | Action::CopyVersionUrl | Action::SetLocation | Action::DeleteTransfer)
             && (!files || matches!(a, Action::Expand | Action::Reveal | Action::Open))
     })
 }
@@ -639,6 +759,7 @@ pub struct Location {
     pub page: Page,
     pub query: String,
     pub remote: Option<SearchMode>,
+    pub sort: Option<Sort>,
 }
 
 impl Location {
@@ -668,6 +789,7 @@ pub struct Screen {
     pub rows: Rows,
     /// Finished transfers, in order.
     pub past: Vec<Past>,
+    history_keys: std::collections::HashMap<Past, sort::Value>,
     pub empty: (&'static str, &'static str),
     /// More matches are still to be found.
     pub more: bool,
@@ -692,15 +814,31 @@ pub fn size(n: u64) -> String {
     format!("{value:.1} PiB")
 }
 
+pub fn downloaded(via: &str, done: u64, total: u64) -> String {
+    match via {
+        "Index" => format!("{done} / {}", files(total)),
+        "Preservation" if total == 0 => format!("{} used", size(done)),
+        _ => format!("{} / {}", size(done), size(total)),
+    }
+}
+
 fn files(n: u64) -> String {
     format!("{n} {}", if n == 1 { "file" } else { "files" })
+}
+
+pub fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min {} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+    }
 }
 
 pub fn short(s: &str) -> &str {
     s.get(..12).unwrap_or(s)
 }
 
-fn torrent_kind(file: &nova_core::FileEntry) -> Option<&str> {
+pub(crate) fn torrent_kind(file: &nova_core::FileEntry) -> Option<&str> {
     let source = file.source.as_ref()?;
     if source["kind"] == "usenet" || source["kind"] == "mirrors" {
         let infohash = source["mirrors"]["torrent"]["infohash"].as_array()?;
@@ -757,8 +895,40 @@ fn file_row(hit: Hit, own: bool, cat: &Catalog, saved: Option<PathBuf>) -> Row {
         let published = cat.version(&hit.index_id).is_some();
         return index_row(hit, index, own, page, published);
     }
-    let bridge = cat.bridge();
+    let source = file_source(&hit.file, cat);
     let f = &hit.file;
+    let copy = f
+        .root
+        .clone()
+        .or_else(|| f.source.as_ref()?.get("infohash")?.as_str().map(String::from))
+        .unwrap_or_else(|| f.name.clone());
+    Row {
+        cells: [
+            f.name.clone(),
+            hit.index_name.clone(),
+            size(f.size),
+            source,
+            if saved.is_some() { Percent::FULL.to_string() } else { String::new() },
+        ],
+        kind: if f.is_folder() { Kind::Folder } else { Kind::File },
+        details: entry_details(&hit),
+        copy,
+        actions: file_actions(
+            &hit,
+            own,
+            false,
+            saved.is_some(),
+            cat.index_id(&hit.index_id).is_some(),
+            !f.is_folder() || cat.folder_previews,
+        ),
+        file: Some(hit),
+        saved,
+        ..Default::default()
+    }
+}
+
+fn file_source(f: &nova_core::FileEntry, cat: &Catalog) -> String {
+    let bridge = cat.bridge();
     let kind = torrent_kind(f);
     let torrent = kind.is_some();
     let mut sources = Vec::new();
@@ -788,34 +958,7 @@ fn file_row(hit: Hit, own: bool, cat: &Catalog, saved: Option<PathBuf>) -> Row {
     if sources.is_empty() {
         sources.push("Unknown");
     }
-    let copy = f
-        .root
-        .clone()
-        .or_else(|| f.source.as_ref()?.get("infohash")?.as_str().map(String::from))
-        .unwrap_or_else(|| f.name.clone());
-    Row {
-        cells: [
-            f.name.clone(),
-            hit.index_name.clone(),
-            size(f.size),
-            sources.join(" + "),
-            if saved.is_some() { "100%".into() } else { String::new() },
-        ],
-        kind: if f.is_folder() { Kind::Folder } else { Kind::File },
-        details: entry_details(&hit),
-        copy,
-        actions: file_actions(
-            &hit,
-            own,
-            false,
-            saved.is_some(),
-            cat.index_id(&hit.index_id).is_some(),
-            !f.is_folder() || cat.folder_previews,
-        ),
-        file: Some(hit),
-        saved,
-        ..Default::default()
-    }
+    sources.join(" + ")
 }
 
 /// The rows of these entries. One that is gone is blank.
@@ -847,19 +990,33 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
             vec![]
         })
         .into_iter();
+    let external = external_rows(node.directory());
     let mut saved = saved.into_iter();
     let row = |hit: Option<Hit>| {
         let Some(hit) = hit else { return Row::default() };
         let (id, added) = (hit.file.id, hit.file.added_at);
+        let live = external.iter().find(|r| r.observes(&hit));
         let mut row = file_row(hit, own.is_some(), cat, saved.next().flatten());
         if let Some(past) = past.next().flatten() {
             let past = past_row(past, Slot::Folder(0, false));
+            if row.kind == Kind::Folder
+                && row.saved.is_none()
+                && past.amount > 0
+                && past.total.is_some_and(|size| past.amount < size)
+            {
+                row.cells[PROGRESS].clone_from(&past.cells[PROGRESS]);
+                row.amount = past.amount;
+                row.total = past.total;
+            }
             (row.chart, row.facts) = (past.chart, past.facts);
         } else if let Some((path, hit)) = row.saved.as_ref().zip(row.file.as_ref()) {
             // The history was cleared, or this device had the files already.
             let (id, size) = (hit.file.id as i64, hit.file.size);
             row.facts = facts(&[("Status", "Complete"), ("Destination", &path.display().to_string())]);
             row.chart = whole_chart(id, size, size);
+        }
+        if let Some(live) = live {
+            row.observe(live);
         }
         if seeded.next() == Some(true) {
             row.seed();
@@ -886,6 +1043,31 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
     hits.into_iter().map(row).map(Arc::new).collect()
 }
 
+/// CLI transfers are observable but their controls belong to the initiating process.
+pub fn external_rows(dir: &std::path::Path) -> Vec<Row> {
+    nova_core::live::downloads(dir)
+        .into_iter()
+        .map(|(hit, p)| {
+            let active = Active {
+                name: hit.file.name.clone(),
+                status: "Downloading".into(),
+                via: p.via.clone(),
+                amount: p.done,
+                total: Some(p.total),
+                percent: Some(Percent::of(p.done, p.total)),
+                kind: if p.folder.is_some() { Kind::Folder } else { Kind::File },
+                folder: p.folder.clone(),
+                ..Default::default()
+            };
+            let mut row = active.row(0, false);
+            row.job = None;
+            row.entry = Some(hit);
+            row.external = Some(p);
+            row
+        })
+        .collect()
+}
+
 /// How many files of a running folder Transfers lists.
 const BESIDE: usize = 100;
 
@@ -895,13 +1077,16 @@ pub struct Active {
     pub index_id: Option<String>,
     pub status: String,
     pub speed: String,
-    /// Records and chunks that are preserved.
+    pub rate: u64,
+    pub amount: u64,
+    pub eta: Option<u64>,
+    /// Metadata entries and file chunks that are preserved.
     pub preservation: Option<(u64, u64)>,
     pub via: String,
     /// Shown in the status bar.
     pub note: String,
-    pub size: String,
-    pub percent: Option<u8>,
+    pub total: Option<u64>,
+    pub percent: Option<Percent>,
     pub kind: Kind,
     pub folder: Option<FolderProgress>,
     pub chart: Chart,
@@ -910,39 +1095,52 @@ pub struct Active {
 }
 
 impl Active {
+    pub fn progress_value(&self) -> Option<Percent> {
+        self.folder.as_ref().map(|f| Percent::of(f.done, f.total)).or(self.percent)
+    }
+
     pub fn progress(&self) -> String {
-        match &self.folder {
-            Some(f) => share(f.done, f.total),
-            None => self.percent.map(|n| format!("{n}%")).unwrap_or_default(),
-        }
+        self.progress_value().map(|p| p.to_string()).unwrap_or_default()
+    }
+
+    pub fn received(&self) -> u64 {
+        self.folder.as_ref().map_or(self.amount, |f| f.done)
     }
 
     pub fn row(&self, job: u64, download: bool) -> Row {
-        let (name, size, chart) = match &self.folder {
-            None => (self.name.clone(), self.size.clone(), self.chart.clone()),
-            Some(f) => (f.name.clone(), size(f.total), whole_chart(f.id, f.total, f.done)),
+        let (name, total, chart) = match &self.folder {
+            None => (self.name.clone(), self.total, self.chart.clone()),
+            Some(f) => (f.name.clone(), Some(f.total), whole_chart(f.id, f.total, f.done)),
         };
+        let size = total.map(|n| downloaded(&self.via, self.received(), n)).unwrap_or_default();
         let actions = if download {
-            vec![Action::Reveal, Action::Cancel]
+            vec![Action::Reveal, Action::SetLocation, Action::Cancel, Action::DeleteTransfer]
         } else if self.index_id.is_some() {
             vec![Action::CopyUrl]
         } else {
             vec![]
         };
         let place = self.entry.as_ref().and_then(|(_, place)| place.get()?.as_ref().ok());
+        let eta = self.eta.map(duration).unwrap_or_default();
         let facts = facts(&[
             ("Status", &self.status),
             ("Speed", &self.speed),
+            ("Time left", &eta),
             ("Via", &self.via),
             ("Destination", &place.map(|p| p.display().to_string()).unwrap_or_default()),
         ]);
-        let mut metrics = vec![self.speed.clone()];
-        if let Some((records, chunks)) = self.preservation {
-            metrics.extend([records.to_string(), chunks.to_string()]);
+        let mut metrics = vec![self.speed.clone(), eta];
+        if let Some((entries, chunks)) = self.preservation {
+            metrics.extend([number(entries), number(chunks)]);
         }
         Row {
             cells: [name.clone(), self.status.clone(), size, self.via.clone(), self.progress()],
             metrics,
+            amount: self.received(),
+            total,
+            rate: self.rate,
+            eta: self.eta,
+            preservation: self.preservation,
             kind: self.kind,
             details: self.status.clone(),
             copy: self.index_id.clone().unwrap_or(name),
@@ -976,12 +1174,14 @@ impl Active {
         };
         if file == folder.file {
             (alone.speed, alone.chart) = (self.speed.clone(), self.chart.clone());
-            (alone.size, alone.percent) = (self.size.clone(), self.percent);
+            (alone.amount, alone.total, alone.percent) = (self.amount, self.total, self.percent);
         } else {
             let (_, done, total) = folder.beside.iter().find(|(path, ..)| path == file)?;
-            (alone.size, alone.percent) = (size(*total), percent(&share(*done, *total)));
+            (alone.amount, alone.total, alone.percent) = (*done, Some(*total), Some(Percent::of(*done, *total)));
         }
-        Some(Row { child: true, ..alone.row(job, download) })
+        let mut child = Row { child: true, ..alone.row(job, download) };
+        child.actions.retain(|a| !matches!(a, Action::SetLocation | Action::DeleteTransfer));
+        Some(child)
     }
 }
 
@@ -1001,7 +1201,13 @@ fn whole_chart(id: i64, size: u64, done: u64) -> Chart {
 
 pub fn past_row(past: Result<Transfer, PastFolder>, slot: Slot) -> Row {
     match past {
-        Ok(transfer) => transfer_row(transfer),
+        Ok(transfer) => {
+            let mut row = transfer_row(transfer);
+            if let Slot::File(id) | Slot::Member(id) = slot {
+                row.history_id = Some(id);
+            }
+            row
+        }
         Err(folder) => folder_row(folder, matches!(slot, Slot::Folder(_, true))),
     }
 }
@@ -1018,16 +1224,18 @@ fn folder_row(past: PastFolder, open: bool) -> Row {
         "Complete".into()
     };
     let path = folder.path.display().to_string();
-    let (amount, via) = (size(folder.size), via.join(" + "));
+    let (amount, via) = (downloaded("", done, folder.size), via.join(" + "));
     let facts = facts(&[("Status", &status), ("Via", &via), ("Finished", &date(finished)), ("Destination", &path)]);
     Row {
         cells: [folder.name.clone(), status, amount, via, share(done, folder.size)],
+        amount: done,
+        total: Some(folder.size),
         kind: Kind::Folder,
         details: transfer_details(&folder.name, &facts),
         copy: path,
         facts,
         entry,
-        actions: vec![Action::Expand, Action::Reveal],
+        actions: vec![Action::Expand, Action::Reveal, Action::SetLocation, Action::DeleteTransfer],
         chart: whole_chart(folder.id, folder.size, done),
         saved: Some(folder.path),
         group: Some(Group { id: folder.id, open }),
@@ -1037,7 +1245,7 @@ fn folder_row(past: PastFolder, open: bool) -> Row {
 
 fn transfer_row(t: Transfer) -> Row {
     let index = t.via == "Index";
-    let amount = if index { files(t.size) } else { size(t.size) };
+    let total = if index { files(t.size) } else { size(t.size) };
     let mut actions = vec![];
     let status = match t.error.as_deref() {
         Some(nova_core::DOWNLOAD_CANCELLED) => "Cancelled",
@@ -1053,10 +1261,20 @@ fn transfer_row(t: Transfer) -> Row {
     } else {
         t.error.clone().unwrap_or_else(|| t.name.clone())
     };
-    let done = t.blocks.as_ref().map(|map| map.counts().downloaded.saturating_mul(map.block_bytes()).min(t.size));
-    let progress = if t.error.is_none() { "100%".into() } else { share(done.unwrap_or(0), t.size.max(1)) };
+    if t.folder.is_none() {
+        if t.path.is_some() {
+            actions.push(Action::SetLocation);
+        }
+        actions.push(Action::DeleteTransfer);
+    }
+    let done = if t.error.is_none() {
+        t.size
+    } else {
+        t.blocks.as_ref().map_or(0, |map| map.counts().downloaded.saturating_mul(map.block_bytes()).min(t.size))
+    };
+    let progress = if t.error.is_none() { Percent::FULL.to_string() } else { share(done, t.size.max(1)) };
     let name = t.folder.as_ref().map_or(&t.name, |f| &f.file).clone();
-    let size = if t.blocks.is_none() && t.size > 0 { amount.as_str() } else { "" };
+    let size = if t.blocks.is_none() && t.size > 0 { total.as_str() } else { "" };
     let path = t.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let error = t.error.as_deref().filter(|e| *e != nova_core::DOWNLOAD_CANCELLED).unwrap_or_default();
     let facts = facts(&[
@@ -1068,7 +1286,9 @@ fn transfer_row(t: Transfer) -> Row {
         ("Error", error),
     ]);
     Row {
-        cells: [name, status.into(), amount, t.via.clone(), progress],
+        cells: [name, status.into(), downloaded(&t.via, done, t.size), t.via.clone(), progress],
+        amount: done,
+        total: Some(t.size),
         kind: if index { Kind::Index } else { Kind::File },
         child: t.folder.is_some(),
         details: transfer_details(&t.name, &facts),
@@ -1101,6 +1321,10 @@ impl Screen {
             && self.more == other.more
             && self.capped == other.capped
             && self.rows.same(&other.rows)
+    }
+
+    pub fn show_empty_state(&self) -> bool {
+        self.location.page.show_empty_state(self.rows.is_empty())
     }
 
     /// Whether the selected entry shows below the list.
@@ -1144,10 +1368,19 @@ impl Screen {
         catalog: &Arc<Catalog>,
         at: usize,
         stop: &dyn Fn() -> bool,
+        live: &ProgressOrder,
     ) -> Result<Option<All>, String> {
         let scope = if let Page::Index(id) = &location.page { Some(id.clone()) } else { None };
         let mode = location.remote.unwrap_or(SearchMode::Local);
-        let Some(mut list) = node.listing(scope.as_deref(), &location.query, mode, stop)? else { return Ok(None) };
+        let Some(mut list) = node.listing(scope.as_deref(), &location.ranked_query(), mode, stop)? else {
+            return Ok(None);
+        };
+        if let Some(sort) = location.sort {
+            sort.files(&mut list, node, catalog, scope.is_none(), live, stop)?;
+            if stop() {
+                return Ok(None);
+            }
+        }
         let capped = list.capped();
         let (warnings, coverage) = (std::mem::take(&mut list.warnings), std::mem::take(&mut list.coverage));
         let feed = Feed::Files { node: node.clone(), catalog: catalog.clone(), scope, list };
@@ -1158,21 +1391,28 @@ impl Screen {
     pub fn arrange(
         &mut self,
         node: &Arc<Nova>,
-        active: Vec<crate::rows::Running>,
+        mut active: Vec<crate::rows::Running>,
         open: &HashSet<i64>,
     ) -> Result<(), String> {
-        self.columns = ["Name", "Status", "Size", "Source", "Progress", "Speed", "", ""];
+        self.columns = ["Name", "Status", "Downloaded", "Source", "Progress", "Speed", "ETA", "", ""];
         if active.iter().any(|(row, _)| row.cells[3] == "Preservation") {
-            self.columns[6..].copy_from_slice(&["Records", "Chunks"]);
+            self.columns[7..].copy_from_slice(&["Metadata entries", "File chunks"]);
         }
-        let (slots, running) = transfer_slots(node, &self.past, active, open)?;
+        active.extend(external_rows(node.directory()).into_iter().map(|row| {
+            let folder = row.external.as_ref().and_then(|p| p.folder.as_ref()).map(|f| (f.id, vec![]));
+            (row, folder)
+        }));
+        let (mut slots, running) = transfer_slots(node, &self.past, active, open)?;
+        if let Some(sort) = self.location.sort {
+            sort.transfers(&mut slots, &running, &self.history_keys);
+        }
         self.rows = Rows::of(Feed::Transfers { node: node.clone(), slots, running }, self.rows.middle())?;
         Ok(())
     }
 
     /// Read a page, with only the first rows of a file list.
     pub fn load(node: &Arc<Nova>, location: Location, cached: Option<Arc<Catalog>>) -> Result<Self, String> {
-        Ok(Self::read(node, location, cached, None)?.expect("nothing stops it"))
+        Ok(Self::read(node, location, cached, None, &ProgressOrder::default())?.expect("nothing stops it"))
     }
 
     /// Read a page with its whole list, as [`Self::list`] does.
@@ -1182,8 +1422,9 @@ impl Screen {
         cached: Option<Arc<Catalog>>,
         at: usize,
         stop: &dyn Fn() -> bool,
+        live: &ProgressOrder,
     ) -> Result<Option<Self>, String> {
-        Self::read(node, location, cached, Some((at, stop)))
+        Self::read(node, location, cached, Some((at, stop)), live)
     }
 
     fn read(
@@ -1191,6 +1432,7 @@ impl Screen {
         mut location: Location,
         cached: Option<Arc<Catalog>>,
         whole: Option<(usize, &dyn Fn() -> bool)>,
+        live: &ProgressOrder,
     ) -> Result<Option<Self>, String> {
         use Action::*;
         let cat = match cached {
@@ -1212,6 +1454,7 @@ impl Screen {
             columns: FILE_HEADERS,
             rows: Rows::default(),
             past: vec![],
+            history_keys: Default::default(),
             empty: ("", ""),
             more: false,
             capped: false,
@@ -1244,6 +1487,9 @@ impl Screen {
                         s.adding = vec![AddFiles, AddFolder, AddIndex];
                         if cat.bridge() && kind.is_empty() {
                             s.adding.push(Import);
+                        }
+                        if kind.is_empty() {
+                            s.adding.push(CreateTorrent);
                         }
                     } else if let Some(i) = cat.followed(id) {
                         s.title = i.name.clone();
@@ -1326,8 +1572,9 @@ impl Screen {
                     return Ok(Some(s));
                 }
                 let remote = location.remote == Some(SearchMode::Distributed);
-                let list = if let Some((at, stop)) = whole {
-                    let Some(list) = Self::list(node, &location, &cat, at, stop)? else { return Ok(None) };
+                let list = if whole.is_some() || location.sort.is_some() {
+                    let (at, stop) = whole.unwrap_or((0, &|| false));
+                    let Some(list) = Self::list(node, &location, &cat, at, stop, live)? else { return Ok(None) };
                     list
                 } else {
                     let mode = location.remote.unwrap_or(SearchMode::Local);
@@ -1344,10 +1591,7 @@ impl Screen {
                     s.buttons.push(SearchDetails);
                     if missing > 0 {
                         s.subtitle = format!("Partial · {missing} unavailable");
-                        s.empty = (
-                            "Incomplete results",
-                            "Use Peer search to check available replicas, or refresh when peers return.",
-                        );
+                        s.empty = ("Incomplete results", "Use Peer search to check available replicas.");
                     } else if list.coverage.iter().any(|c| c.peer_evaluated > 0) {
                         s.subtitle = "Peers · omissions possible".into();
                         s.empty = ("No matches reported", "Choose Verify in Peer search to check every record.");
@@ -1382,11 +1626,21 @@ impl Screen {
                         format!("~{} recently active, including this device", count.active)
                     };
                 }
-                s.columns = ["Peer ID", "Address", "Ping", "Last seen", "Speed", "", "", ""];
-                s.empty = ("Looking for peers", "Leave Nova open while it looks for other devices.");
+                s.columns = ["Address", "Client", "Peer ID", "Ping", "Last seen", "Speed", "", "", ""];
+                let other = node.other_libp2p_peers();
+                if other > 0 {
+                    let noun = if other == 1 { "peer" } else { "peers" };
+                    s.subtitle = format!("{other} other libp2p {noun} connected  ·  {}", s.subtitle);
+                }
                 let mut rows = vec![];
-                for p in node.peers() {
-                    let transport = if p.block_port != 0 {
+                let mut peers = node.peers();
+                if let Some(sort) = location.sort {
+                    sort.peers(&mut peers);
+                }
+                for p in peers {
+                    let transport = if p.bridge.is_some() {
+                        p.id.clone()
+                    } else if p.block_port != 0 {
                         format!("TCP port {}", p.block_port)
                     } else if p.addr.contains("/p2p-circuit") {
                         "libp2p via relay".to_owned()
@@ -1396,15 +1650,20 @@ impl Screen {
                     let ping = p.rtt_ms.map_or_else(|| "—".into(), |t| format!("{t:.1} ms"));
                     rows.push(Row {
                         cells: [
-                            format!("{}…", &p.id[..16]),
                             p.addr.clone(),
+                            p.client.clone(),
+                            if p.bridge.is_some() { p.id.clone() } else { format!("{}…", &p.id[..16]) },
                             ping.clone(),
-                            format!("{} s ago", p.last_seen_secs),
-                            format!("↓ {}/s   ↑ {}/s", size(p.download_rate), size(p.upload_rate)),
+                            if p.bridge.is_some() { "Connected".into() } else { format!("{} s ago", p.last_seen_secs) },
                         ],
+                        metrics: vec![format!("↓ {}/s   ↑ {}/s", size(p.download_rate), size(p.upload_rate))],
                         kind: Kind::Peer,
-                        details: format!("Peer ID\n{}\n\n{}\n{transport}\n{ping}", p.id, p.addr),
-                        copy: p.id,
+                        details: if p.bridge.is_some() {
+                            format!("Bridge\n{transport}\n\nAddress\n{}", p.addr)
+                        } else {
+                            format!("Peer ID\n{}\n\n{}\n{transport}\n{ping}", p.id, p.addr)
+                        },
+                        copy: if p.bridge.is_some() { p.addr } else { p.id },
                         actions: vec![Info, Copy],
                         ..Default::default()
                     });
@@ -1425,6 +1684,13 @@ impl Screen {
                 s.buttons = vec![PauseAll, Clear];
                 s.empty = ("No transfers", "Files and indexes you download will appear here.");
                 s.past = node.history_order()?;
+                if let Some(sort) = location.sort {
+                    let (_, stop) = whole.unwrap_or((0, &|| false));
+                    s.history_keys = sort.history(node, &s.past, stop)?;
+                    if stop() {
+                        return Ok(None);
+                    }
+                }
                 s.arrange(node, vec![], &HashSet::new())?;
             }
         }

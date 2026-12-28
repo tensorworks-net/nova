@@ -13,16 +13,16 @@ pub enum Command {
     Peers,
     Create,
     Follow,
-    Refresh,
     Settings,
     About,
+    OpenLink,
 }
 
 use Command::*;
 
 pub const BAR: &[(&str, &[Command])] = &[
-    ("&File", &[Settings, Separator, Hide, Quit]),
-    ("&View", &[Library, Transfers, Peers, Create, Follow, Separator, Refresh]),
+    ("&File", &[OpenLink, Separator, Settings, Separator, Hide, Quit]),
+    ("&View", &[Library, Transfers, Peers, Create, Follow]),
     ("&Help", &[About]),
 ];
 pub const TRAY: &[Command] = &[Open, Separator, Transfers, Peers, Separator, Settings, Separator, Quit];
@@ -32,6 +32,7 @@ impl Command {
         match self {
             Separator => "",
             Open => "&Open Nova",
+            OpenLink => "&Open link…",
             Hide if cfg!(target_os = "macos") => "Hide to menu bar",
             Hide => "&Minimize to tray",
             Quit => "&Quit",
@@ -40,7 +41,6 @@ impl Command {
             Peers => "&Peers",
             Create => "&Create index",
             Follow => "&Follow index",
-            Refresh => "&Refresh",
             Settings => "&Settings…",
             About => "&About Nova",
         }
@@ -48,10 +48,10 @@ impl Command {
 
     pub fn shortcut(self) -> Option<&'static str> {
         Some(match self {
+            OpenLink => "Ctrl+O",
             Create => "Ctrl+N",
             Follow => "Ctrl+F",
             Peers => "Ctrl+P",
-            Refresh => "F5",
             Settings => "Ctrl+,",
             About => "F1",
             Quit => "Ctrl+Q",
@@ -73,7 +73,7 @@ impl Command {
 
     pub fn event(self) -> Option<Event> {
         Some(match self {
-            Refresh => Event::Run(Action::Refresh, None),
+            OpenLink => Event::OpenLink,
             Settings => Event::Run(Action::Settings, None),
             About => Event::Run(Action::About, None),
             Quit => Event::Quit,

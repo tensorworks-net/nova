@@ -4,7 +4,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tensorworks_nova::{Nova, BITTORRENT, SEED};
+use tensorworks_nova::{Nova, BITTORRENT, FORWARD};
 
 fn connect(profile: &Path) -> Nova {
     let mut node = Nova::open(profile).unwrap();
@@ -31,7 +31,7 @@ fn persistent_by_default_and_rotation_is_independent_of_publishing() {
     let publisher = node.generate_key("publisher", None).unwrap();
     let index = node.create_index("Preserved").unwrap();
     let published = node.publish(&index.id, "publisher", None).unwrap();
-    node.set_option(BITTORRENT, SEED, true).unwrap();
+    node.set_option(BITTORRENT, FORWARD, false).unwrap();
     let a = connect(dir.path());
     let id = a.peer_id().unwrap();
     assert_eq!(identity.peer_id, id);
@@ -46,7 +46,7 @@ fn persistent_by_default_and_rotation_is_independent_of_publishing() {
     node.set_new_peer_id_on_start(true).unwrap();
     assert_eq!(node.keys().unwrap()[0].public_key, publisher.public_key);
     assert_eq!(node.indexes().unwrap()[0].published.as_ref().unwrap().id, published.id);
-    assert!(node.extensions().unwrap()[0].options[0].value);
+    assert!(!node.extensions().unwrap()[0].options[0].value);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -17,7 +17,7 @@ const PITCH: i32 = 33;
 const PAD: i32 = 8;
 
 const HEADER: i32 = 30;
-const FILTER: i32 = 40;
+const FILTER: i32 = 32;
 const FOOTER: i32 = 44;
 const VISIBLE: usize = 5;
 
@@ -44,11 +44,14 @@ struct Line {
     kinds: RefCell<Vec<usize>>,
     /// The option whose values can be picked.
     field: Cell<Option<usize>>,
+    suggesting: Cell<bool>,
+    suggestions: RefCell<Vec<usize>>,
 }
 
 struct Rows {
     table: Table,
     picks: Picks,
+    names: Option<filters::FieldNames>,
     fonts: FormFonts,
     scale: Scale,
     /// Without the frame and the scroll bar.
@@ -139,22 +142,50 @@ impl Line {
     }
 }
 
+unsafe fn combo_list(combo: HWND) -> HWND {
+    let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+    GetComboBoxInfo(combo, &mut info);
+    info.hwndList
+}
+
+// Typing in EDIT can clear the cursor. The popup captures the mouse, so
+// Windows no longer sends the normal WM_SETCURSOR when a suggestion is hovered.
+unsafe fn suggestion_cursor(list: HWND) {
+    if GetCapture() == list && GetCursor().is_null() {
+        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+    }
+}
+
+unsafe extern "system" fn suggestions_proc(list: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_MOUSEMOVE {
+        suggestion_cursor(list);
+    }
+    DefSubclassProc(list, msg, w, l)
+}
+
 impl Rows {
     unsafe fn line(&self, panel: HWND, entry: &Entry) -> Line {
         let s = self.scale;
         let search = self.table == Table::Filters;
         let edit = |id, text: &str| {
-            let edit = child(panel, w!("EDIT"), id, ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
+            let edit = edit_box(panel, id, ES_AUTOHSCROLL as u32);
             SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
             SetWindowTextW(edit, wide(text).as_ptr());
             edit
         };
         let combo = |id, items: &[&str], selected: usize| {
             // Values can be typed as well.
-            let style = if id == PICK { CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS } else { CBS_DROPDOWNLIST };
+            let style = if id == PICK {
+                CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_HASSTRINGS
+            } else {
+                CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED
+            };
             let combo = child(panel, w!("COMBOBOX"), id, WS_VSCROLL | style as u32, 0);
             set_font(combo, if search || id == PICK { self.fonts.compact } else { self.fonts.normal });
             SendMessageW(combo, CB_SETITEMHEIGHT, usize::MAX, s.px(19) as isize);
+            if id != PICK {
+                SendMessageW(combo, CB_SETITEMHEIGHT, 0, s.px(23) as isize);
+            }
             for item in items {
                 SendMessageW(combo, CB_ADDSTRING, 0, wide(item).as_ptr() as isize);
             }
@@ -172,11 +203,17 @@ impl Rows {
         set_font(name, self.fonts.compact);
         SendMessageW(name, CB_SETITEMHEIGHT, usize::MAX, s.px(19) as isize);
         SendMessageW(name, CB_SETDROPPEDWIDTH, s.px(245) as usize, 0);
-        for option in self.picks.options() {
-            SendMessageW(name, CB_ADDSTRING, 0, wide(&option.label).as_ptr() as isize);
+        // A filter menu is filled on demand, so adding a row never has to
+        // copy the entire field catalogue into another native control.
+        if search {
+            SetWindowSubclass(combo_list(name), Some(suggestions_proc), 0, 0);
+        } else {
+            for option in self.picks.options() {
+                SendMessageW(name, CB_ADDSTRING, 0, wide(&option.label).as_ptr() as isize);
+            }
         }
-        // Select by key, never by a case-insensitive prefix match against the visible name.
-        if let Some(i) = self.picks.options().iter().position(|p| p.key == entry.name) {
+        let field = self.picks.options().iter().position(|p| p.key == entry.name);
+        if let Some(i) = field.filter(|_| !search) {
             SendMessageW(name, CB_SETCURSEL, i, 0);
         } else if !entry.name.is_empty() {
             let input = FindWindowExW(name, null_mut(), w!("Edit"), null());
@@ -191,15 +228,17 @@ impl Rows {
             remove: button(panel, REMOVE, "×", (BS_PUSHBUTTON | BS_NOTIFY) as u32),
             kinds: RefCell::default(),
             field: Cell::default(),
+            suggesting: Cell::default(),
+            suggestions: RefCell::default(),
         };
-        if search {
-            for (combo, hint) in [(name, self.table.name_hint()), (line.pick, filters::VALUE_HINT)] {
-                let input = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+        for (combo, hint) in [(name, self.table.name_hint()), (line.pick, filters::VALUE_HINT)] {
+            let input = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+            buffer_edit(input);
+            if search {
                 SendMessageW(input, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
             }
         }
         line.offer(self.table, entry.kind);
-        let field = self.picks.options().iter().position(|p| p.key == entry.name);
         line.set_field(&self.picks, field, Some(&entry.value));
         set_font(line.value, self.fonts.compact);
         set_font(line.remove, if search { self.fonts.input } else { self.fonts.normal });
@@ -214,7 +253,7 @@ impl Rows {
     fn columns(&self) -> [(i32, i32); 3] {
         let end = self.width - PAD - 30;
         let (name, kind, gap) = match self.table {
-            Table::Filters => (184, 120, PAD * 2),
+            Table::Filters => return [(0, 200), (200, 136), (336, self.width - 336 - 32)],
             Table::Values => (172, 96, 6),
             Table::Types => (end - PAD - 156, 150, 6),
         };
@@ -275,28 +314,37 @@ impl Rows {
         SetScrollInfo(panel, SB_VERT, &info, 1);
         GetClientRect(panel, &mut area);
         let [name, kind, (value, _)] = self.columns();
-        let remove = area.right - s.px(PAD + 26);
+        let remove = area.right - s.px(32);
         SendMessageW(panel, WM_SETREDRAW, 0, 0);
         for (i, line) in lines.iter().enumerate() {
             let row = i as i32 - first;
             // Offscreen controls remain in the tab order. Focus brings them back.
             let top = if (0..VISIBLE as i32).contains(&row) { HEADER + row * FILTER } else { -FILTER };
-            let y = s.px(top + 7);
-            let width = remove - s.px(value + PAD);
+            let y = s.px(top);
+            let width = remove - s.px(value);
             for (control, x, w) in [
                 (line.name, s.px(name.0), s.px(name.1)),
                 (line.kind, s.px(kind.0), s.px(kind.1)),
                 (line.pick, s.px(value), width),
                 (line.answer, s.px(value), width),
             ] {
+                // The closed height includes a theme-dependent border. Windows
+                // reports it only after the combo has been sized at least once.
                 MoveWindow(control, x, y, w, s.px(230), 0);
+                let mut bounds = RECT::default();
+                GetWindowRect(control, &mut bounds);
+                let delta = s.px(top + FILTER) - y - 1 - (bounds.bottom - bounds.top);
+                if delta != 0 {
+                    let inner = SendMessageW(control, CB_GETITEMHEIGHT, usize::MAX, 0);
+                    SendMessageW(control, CB_SETITEMHEIGHT, usize::MAX, inner + delta as isize);
+                }
             }
             // A combo sizes its closed portion from its font, theme and DPI.
             let mut closed = RECT::default();
             GetWindowRect(line.name, &mut closed);
             let h = closed.bottom - closed.top;
             MoveWindow(line.value, s.px(value), y, width, h, 0);
-            MoveWindow(line.remove, remove, y, s.px(26), h, 0);
+            MoveWindow(line.remove, remove, y, area.right - remove, h, 0);
         }
         s.place(self.add, PAD, height - FOOTER + 8, 110, 28);
         SendMessageW(panel, WM_SETREDRAW, 1, 0);
@@ -313,10 +361,10 @@ impl Rows {
         fill(dc, header, rgb(232, 238, 247));
         fill(dc, footer, PAGE_BG);
         for ((x, w), name) in self.columns().into_iter().zip(self.table.headings()) {
-            let cell = RECT { left: s.px(x), right: s.px(x + w), ..header };
+            let cell = RECT { left: s.px(x + PAD), right: s.px(x + w), ..header };
             draw_text(dc, self.fonts.header, INK, cell, name, false);
             if x > PAD {
-                let left = s.px(x - PAD);
+                let left = s.px(x);
                 fill(dc, RECT { left, right: left + 1, bottom: footer.top, ..area }, rgb(216, 225, 237));
             }
         }
@@ -395,6 +443,26 @@ impl Rows {
         }
     }
 
+    /// Update only the list portion. CB_RESETCONTENT would erase the text,
+    /// selection and undo history of the edit while the user is typing.
+    unsafe fn choices(&self, list: HWND, indices: impl ExactSizeIterator<Item = usize>) {
+        let visible = IsWindowVisible(list) != 0;
+        if visible {
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+        }
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        SendMessageW(list, LB_INITSTORAGE, indices.len(), (indices.len() * 40) as isize);
+        for i in indices {
+            let label = wide(&self.picks.options()[i].label);
+            let row = SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+            SendMessageW(list, LB_SETITEMDATA, row as usize, i as isize);
+        }
+        if visible {
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(list, null(), 1);
+        }
+    }
+
     unsafe fn command(&self, panel: HWND, id: usize, code: u32, control: HWND) {
         match (id, code) {
             (ADD, BN_CLICKED) => {
@@ -407,10 +475,27 @@ impl Rows {
             }
             // The button is still handling its press.
             (REMOVE, BN_CLICKED) => _ = PostMessageW(panel, REMOVED, 0, control as isize),
+            (NAME, CBN_DROPDOWN) if self.table == Table::Filters => {
+                let lines = self.lines.borrow();
+                let Some(line) = lines.iter().find(|l| l.name == control) else { return };
+                if !line.suggesting.get() {
+                    line.suggestions.borrow_mut().clear();
+                    let list = combo_list(control);
+                    self.choices(list, 0..self.picks.options().len());
+                    if let Some(i) = line.field.get() {
+                        SendMessageW(list, LB_SETCURSEL, i, 0);
+                    }
+                }
+            }
             (NAME, CBN_SELCHANGE) => {
                 let lines = self.lines.borrow();
                 let Some(line) = lines.iter().find(|l| l.name == control) else { return };
-                let i = SendMessageW(control, CB_GETCURSEL, 0, 0) as usize;
+                let row = SendMessageW(control, CB_GETCURSEL, 0, 0) as usize;
+                let i = if self.table == Table::Filters {
+                    SendMessageW(control, CB_GETITEMDATA, row, 0) as usize
+                } else {
+                    row
+                };
                 if self.table == Table::Filters && line.field.get() == Some(i) {
                     return;
                 }
@@ -424,7 +509,32 @@ impl Rows {
             (NAME, CBN_EDITCHANGE) if self.table == Table::Filters => {
                 let lines = self.lines.borrow();
                 let Some(line) = lines.iter().find(|l| l.name == control) else { return };
-                let i = filters::typed_field(&self.picks, &text(control));
+                let typed = text(control);
+                let i = filters::typed_field(&self.picks, &typed);
+                let mut hits = self
+                    .names
+                    .as_ref()
+                    .filter(|_| !typed.trim().is_empty() && i.is_none())
+                    .map(|names| names.matches(&typed))
+                    .unwrap_or_default();
+                hits.truncate(12);
+                let show = !hits.is_empty();
+                let list = combo_list(control);
+                if show && *line.suggestions.borrow() != hits {
+                    self.choices(list, hits.iter().copied());
+                    line.suggestions.replace(hits);
+                }
+                if (SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0) != show {
+                    let selection = SendMessageW(control, CB_GETEDITSEL, 0, 0);
+                    line.suggesting.set(show);
+                    SendMessageW(control, CB_SHOWDROPDOWN, show as usize, 0);
+                    line.suggesting.set(false);
+                    SendMessageW(control, CB_SETEDITSEL, 0, selection);
+                }
+                if show {
+                    SendMessageW(list, LB_SETCURSEL, 0, 0);
+                    suggestion_cursor(list);
+                }
                 if i != line.field.get() {
                     line.offer(self.table, i.map_or(0, |i| self.picks.options()[i].kind));
                     line.set_field(&self.picks, i, None);
@@ -459,7 +569,39 @@ impl Rows {
     }
 }
 
+/// The fixed-height dropdowns in a table otherwise draw their labels at
+/// the top of the cell. Keep Windows' selection colors and focus cue.
+unsafe fn draw_choice(item: &DRAWITEMSTRUCT) {
+    let (dc, combo) = (item.hDC, item.hwndItem);
+    let mut r = item.rcItem;
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let ink = if selected { COLOR_HIGHLIGHTTEXT } else { COLOR_WINDOWTEXT };
+    if selected || item.itemState & ODS_COMBOBOXEDIT == 0 {
+        FillRect(dc, &r, GetSysColorBrush(if selected { COLOR_HIGHLIGHT } else { COLOR_WINDOW }));
+    }
+    let at = item.itemID as usize;
+    let len = SendMessageW(combo, CB_GETLBTEXTLEN, at, 0);
+    if len > 0 {
+        let mut value = vec![0u16; len as usize + 1];
+        SendMessageW(combo, CB_GETLBTEXT, at, value.as_mut_ptr() as isize);
+        let saved = SaveDC(dc);
+        SelectObject(dc, SendMessageW(combo, WM_GETFONT, 0, 0) as HFONT);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, GetSysColor(ink));
+        r.left += 2;
+        DrawTextW(dc, value.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RestoreDC(dc, saved);
+    }
+    if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+        DrawFocusRect(dc, &item.rcItem);
+    }
+}
+
 unsafe extern "system" fn rows_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_DRAWITEM && matches!(w, KIND | ANSWER) {
+        draw_choice(&*(l as *const DRAWITEMSTRUCT));
+        return 1;
+    }
     let owned = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Rows;
     let Some(rows) = owned.as_ref() else { return DefWindowProcW(hwnd, msg, w, l) };
     let step = if rows.table == Table::Filters { 1 } else { rows.scale.px(PITCH) };
@@ -552,7 +694,8 @@ pub(super) unsafe fn add_table(
     let add = button(panel, ADD, table.add_label(), WS_VISIBLE | (BS_PUSHBUTTON | BS_NOTIFY) as u32);
     set_font(add, fonts.normal);
     let width = area.right * 96 / s.0;
-    let rows = Rows { table, picks, fonts, scale: s, width, add, top: Cell::new(0), lines: RefCell::default() };
+    let names = search.then(|| filters::FieldNames::new(&picks));
+    let rows = Rows { table, picks, names, fonts, scale: s, width, add, top: Cell::new(0), lines: RefCell::default() };
     for ((x, w), name) in rows.columns().into_iter().zip(table.headings()) {
         if !search && (name != "Value" || table.has_values()) {
             labels.push(static_text(dlg, s, fonts.normal, name, (left + 2 + x, y, w, 20)));
@@ -574,6 +717,23 @@ pub(super) unsafe fn add_table(
     }
     SetWindowLongPtrW(panel, GWLP_USERDATA, Box::into_raw(Box::new(rows)) as isize);
     panel
+}
+
+/// The focus of an editable combo is its child edit. Enter accepts the
+/// highlighted suggestion before the dialog can treat it as Search.
+pub(super) unsafe fn accept_field(edit: HWND) -> bool {
+    let combo = GetParent(edit);
+    if GetDlgCtrlID(combo) != NAME as i32 || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) == 0 {
+        return false;
+    }
+    let at = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    if at < 0 {
+        return false;
+    }
+    SendMessageW(combo, CB_SETCURSEL, at as usize, 0);
+    SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+    SendMessageW(GetParent(combo), WM_COMMAND, NAME | ((CBN_SELCHANGE as usize) << 16), combo as isize);
+    true
 }
 
 pub(super) unsafe fn read_table(panel: HWND) -> String {
@@ -663,6 +823,7 @@ fn filters_offer_the_conditions_and_values_of_their_field() {
         let shows = || [value, pick, answer].map(|h| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0);
         let conditions = || SendMessageW(kind, CB_GETCOUNT, 0, 0);
         let choose = |label: &str| {
+            rows.command(panel, NAME, CBN_DROPDOWN, name);
             let i = rows.picks.options().iter().position(|p| p.label == label).unwrap();
             SendMessageW(name, CB_SETCURSEL, i, 0);
             rows.command(panel, NAME, CBN_SELCHANGE, name);
@@ -670,7 +831,22 @@ fn filters_offer_the_conditions_and_values_of_their_field() {
         let read = || decode(&read_table(panel))[0].clone();
         assert_eq!(text(rows.lines.borrow()[1].pick), "The Oscillators");
         assert_eq!((conditions(), shows()), (3, [true, false, false]));
-        choose("Creator");
+        let edit = FindWindowExW(name, null_mut(), w!("Edit"), null());
+        for ch in "dct:cr".encode_utf16() {
+            SendMessageW(edit, WM_CHAR, ch as usize, 1);
+        }
+        assert_eq!(text(edit), "dct:cr");
+        let list = combo_list(name);
+        assert_eq!(GetCapture(), list);
+        assert!(!GetCursor().is_null());
+        let old = SetCursor(null_mut());
+        SendMessageW(list, WM_MOUSEMOVE, 0, (5 << 16) | 5);
+        let pointer = GetCursor();
+        SetCursor(old);
+        assert_eq!(pointer, LoadCursorW(null_mut(), IDC_ARROW));
+        assert_eq!(SendMessageW(name, CB_GETCOUNT, 0, 0), 1);
+        assert!(accept_field(edit));
+        assert_eq!(text(edit), "Creator");
         assert_eq!((conditions(), shows()), (1, [false, true, false]));
         assert_eq!(SendMessageW(pick, CB_GETCOUNT, 0, 0), 2);
         SendMessageW(pick, CB_SETCURSEL, 0, 0);
@@ -712,6 +888,15 @@ fn filter_editors_line_up_and_the_header_and_add_button_stay_in_view() {
             };
             for line in rows.lines.borrow().iter() {
                 let field = bounds(line.name);
+                let condition = bounds(line.kind);
+                assert_eq!(field.right, condition.left);
+                assert_eq!(condition.right, bounds(line.value).left);
+                assert_eq!(bounds(line.value).right, bounds(line.remove).left);
+                assert!(
+                    (field.bottom - field.top - s.px(FILTER)).abs() <= 2,
+                    "cell height {} at {dpi} dpi",
+                    field.bottom - field.top
+                );
                 for edit in line.windows() {
                     let r = bounds(edit);
                     assert_eq!((r.top, r.bottom), (field.top, field.bottom), "at {dpi} dpi");
@@ -750,4 +935,95 @@ unsafe fn child_free_form() -> HWND {
     SetLayeredWindowAttributes(form, 0, 0, LWA_ALPHA);
     ShowWindow(form, SW_SHOWNOACTIVATE);
     form
+}
+
+#[test]
+fn editing_words_in_plain_and_combo_inputs() {
+    unsafe {
+        register_form();
+        let form = child_free_form();
+        let plain = edit_box(form, 55, ES_AUTOHSCROLL as u32);
+        let combo = child(form, w!("COMBOBOX"), 56, (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0);
+        let inner = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+        buffer_edit(inner);
+        for input in [plain, inner] {
+            SetWindowTextW(input, w!("one two"));
+            SendMessageW(input, EM_SETSEL, 7, 7);
+            SendMessageW(input, WM_CHAR, 0x7f, 1);
+            assert_eq!(text(input), "one ");
+            SendMessageW(input, EM_UNDO, 0, 0);
+            assert_eq!(text(input), "one two");
+            let mut saved = [0u8; 256];
+            assert_ne!(GetKeyboardState(saved.as_mut_ptr()), 0);
+            let mut keys = saved;
+            keys[VK_MENU as usize] = 0x80;
+            SetKeyboardState(keys.as_ptr());
+            SendMessageW(input, EM_SETSEL, 7, 7);
+            SendMessageW(input, WM_SYSKEYDOWN, VK_LEFT as usize, 1);
+            let moved = SendMessageW(input, EM_GETSEL, 0, 0);
+            keys[VK_SHIFT as usize] = 0x80;
+            SetKeyboardState(keys.as_ptr());
+            SendMessageW(input, WM_SYSKEYDOWN, VK_RIGHT as usize, 1);
+            let selected = SendMessageW(input, EM_GETSEL, 0, 0);
+            SetKeyboardState(saved.as_ptr());
+            assert_eq!(moved, 4 | (4 << 16));
+            assert_eq!(selected, 4 | (7 << 16));
+            SendMessageW(input, EM_SETSEL, 1, 5);
+            SendMessageW(input, WM_CHAR, 0x7f, 1);
+            assert_eq!(text(input), "owo");
+            SendMessageW(input, EM_SETSEL, 0, 0);
+            SendMessageW(input, WM_CHAR, 0x7f, 1);
+            assert_eq!(text(input), "owo");
+            SendMessageW(input, EM_SETREADONLY, 1, 0);
+            SendMessageW(input, EM_SETSEL, 0, 3);
+            SendMessageW(input, WM_CHAR, 0x7f, 1);
+            assert_eq!(text(input), "owo");
+        }
+        DestroyWindow(form);
+    }
+}
+
+#[test]
+#[ignore = "native field typeahead benchmark, run with --ignored --nocapture"]
+fn benchmark_field_suggestions() {
+    unsafe {
+        register_form();
+        for size in [100, 1_000, 10_000] {
+            let source = (0..size)
+                .map(|i| nova_core::SearchField {
+                    label: format!("Property {i}"),
+                    key: format!("schema:field_{i}"),
+                    kind: nova_core::query::FieldType::Text,
+                    iri: String::new(),
+                    values: vec![],
+                })
+                .collect();
+            let form = child_free_form();
+            let fonts = Fonts::new(Scale(96));
+            let start = Instant::now();
+            let table = (Table::Filters, &*encode(&[Entry::default()]), filters::picks(source));
+            let panel = add_table(form, Scale(96), fonts.form(), 10, (0, 0, 636), table, &mut vec![]);
+            let rows = &*(GetWindowLongPtrW(panel, GWLP_USERDATA) as *const Rows);
+            let combo = rows.lines.borrow()[0].name;
+            let edit = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+            let setup = start.elapsed();
+            let mut timings = Vec::new();
+            for i in 0..210 {
+                let input =
+                    ["p", "pr", "prop", "schema:f", "field_9", "y 4", "missing", "property 85", "size", "_123"][i % 10];
+                SetWindowTextW(edit, wide(input).as_ptr());
+                let start = Instant::now();
+                rows.command(panel, NAME, CBN_EDITCHANGE, combo);
+                if i >= 10 {
+                    timings.push(start.elapsed());
+                }
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "{size} fields: setup {setup:?}, match + Windows update median {:?}, p95 {:?}",
+                timings[100], timings[189]
+            );
+            DestroyWindow(form);
+        }
+    }
 }

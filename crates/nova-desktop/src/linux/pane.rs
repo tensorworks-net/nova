@@ -11,6 +11,7 @@ const FIELD_WIDTHS: [i32; 2] = [190, 350];
 const UPPER: i32 = 100;
 const LOWER: i32 = 130;
 const HEAD: i32 = 32;
+const GAP: i32 = 4;
 
 pub(super) fn icon(folder: bool) -> &'static str {
     if folder {
@@ -53,7 +54,6 @@ impl Pane {
     pub fn new(
         bus: &Bus,
         list: &gtk::Stack,
-        search: &gtk::SearchEntry,
         selected: impl Fn() -> Option<usize> + 'static,
         options: DownloadOptions,
         preview: &Rc<super::preview::Preview>,
@@ -64,9 +64,10 @@ impl Pane {
         let panel = Panel::new(Vertical, 0);
         panel.set_widget_name("pane");
         panel.set_size_request(-1, LOWER);
-        let head = Panel::new(Horizontal, 4);
+        let head = gtk::Grid::new();
         head.set_widget_name("pane-head");
-        head.set_height_request(HEAD);
+        head.set_column_spacing(GAP as u32);
+        head.set_row_spacing(GAP as u32);
         // The pages are empty because the body below also shows notes.
         let tabs = gtk::Notebook::new();
         tabs.set_widget_name("pane-tabs");
@@ -74,14 +75,19 @@ impl Pane {
             tabs.append_page(&Panel::new(Horizontal, 0), Some(&gtk::Label::new(Some(name))));
         }
         tabs.set_valign(gtk::Align::End);
-        head.pack_start(&tabs, false, false, 0);
-        let buttons = Panel::new(Horizontal, 4);
+        let strip = Panel::new(Horizontal, 0);
+        strip.set_hexpand(true);
+        strip.set_height_request(HEAD);
+        strip.pack_start(&tabs, false, false, 0);
+        head.attach(&strip, 0, 0, 1, 1);
+        let buttons = Panel::new(Horizontal, GAP);
         buttons.set_valign(gtk::Align::Center);
-        head.pack_end(&buttons, false, false, 0);
+        head.attach(&buttons, 2, 0, 1, 1);
         let filter = gtk::SearchEntry::new();
         filter.set_placeholder_text(Some("Filter files"));
         filter.set_width_chars(20);
-        head.pack_end(&filter, false, false, 0);
+        filter.set_valign(gtk::Align::Center);
+        head.attach(&filter, 1, 0, 1, 1);
 
         let tree = gtk::TreeView::new();
         tree.set_enable_search(false);
@@ -114,6 +120,35 @@ impl Pane {
         stack.add(&frame);
         head.set_valign(gtk::Align::Start);
         stack.add_overlay(&head);
+        // Measure the pane itself. The overlay can be wider than the space
+        // available to it, especially when a selection adds action buttons.
+        let (entry, actions, content) = (filter.clone(), buttons.clone(), body.clone());
+        stack.connect_size_allocate(move |stack, area| {
+            // The inset on the second row must not change the threshold for moving back.
+            let field = entry.preferred_width().1 - entry.margin_start() - entry.margin_end();
+            let needed = strip.preferred_width().1 + field + actions.preferred_width().1 + 2 * GAP;
+            let below = WidgetExt::is_visible(&entry) && needed > area.width();
+            let first = strip.preferred_height().1.max(actions.preferred_height().1);
+            let height = entry.preferred_height().1;
+            let (top, extra) = if below { (first, GAP + height) } else { (first.max(height), 0) };
+            if frame.margin_top() == top - 1 && content.margin_top() == extra {
+                return;
+            }
+            if below != (head.cell_top_attach(&entry) == 1) {
+                // Keep the same entry and parent to preserve focus and the query.
+                head.set_cell_top_attach(&entry, i32::from(below));
+                head.set_cell_left_attach(&entry, i32::from(!below));
+                head.set_cell_width(&entry, if below { 3 } else { 1 });
+                let inset = if below { GAP + 1 } else { 0 };
+                entry.set_margin_start(inset);
+                entry.set_margin_end(inset);
+            }
+            frame.set_margin_top(top - 1);
+            content.set_margin_top(extra);
+            // GTK ignores resize requests made during size allocation.
+            let stack = stack.clone();
+            glib::idle_add_local_once(move || stack.queue_resize());
+        });
         panel.pack_start(&stack, true, true, 0);
         split.pack2(&panel, false, false);
         panel.show_all();
@@ -163,13 +198,8 @@ impl Pane {
             tint,
         });
         pane.columns();
-        let weak = Rc::downgrade(&pane);
-        cell_tips(&pane.tree, move |model, iter, col| {
-            let (pane, n) = (weak.upgrade()?, node(model, iter));
-            pane.with_tree(|tree| (col == 0 && n != PENDING as usize).then(|| tree.name(n).to_owned())).flatten()
-        });
         pane.connect(bus, options);
-        pane.connect_fields(bus, search);
+        pane.connect_fields(bus);
         pane.changed();
         pane.layout();
         pane
@@ -390,7 +420,7 @@ impl Pane {
     }
 
     /// The table of the metadata tab.
-    fn connect_fields(self: &Rc<Self>, bus: &Bus, search: &gtk::SearchEntry) {
+    fn connect_fields(self: &Rc<Self>, bus: &Bus) {
         for (i, title) in FIELD_COLUMNS.into_iter().enumerate() {
             let col = gtk::TreeViewColumn::new();
             col.set_title(title);
@@ -409,25 +439,15 @@ impl Pane {
             self.fields.append_column(&col);
         }
         keep_widths(&self.fields, 1, || FIELD_WIDTHS.to_vec());
-        let weak = Rc::downgrade(self);
-        cell_tips(&self.fields, move |model, iter, col| {
-            let row = usize::try_from(model.path(iter)?.indices().first().copied()?).ok()?;
-            let shown = weak.upgrade()?.field(row)?.0;
-            match col {
-                0 if !shown.property.is_empty() => Some(format!("{}\n{}", shown.name, shown.property)),
-                0 => Some(shown.name),
-                _ => Some(shown.value),
-            }
-        });
         let run = {
-            let (weak, bus, search) = (Rc::downgrade(self), bus.clone(), search.clone());
+            let (weak, bus) = (Rc::downgrade(self), bus.clone());
             move |shown: &Shown, act: Act| match act {
                 Act::Open => bus.send(Event::Open(shown.link().unwrap_or_default().into())),
                 Act::Copy => gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&shown.value),
-                Act::Relationship(id) => bus.send(Event::CopyMetadata(id, shown.key.clone())),
-                Act::FullMetadata(id) => bus.send(Event::CopyMetadata(id, None)),
+                Act::Relationship(id) => bus.send(shown.relationship(id)),
+                Act::FullMetadata(id) => bus.send(Event::CopyMetadata(id, crate::metadata::Export::Full)),
                 Act::CopyUrl => gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&shown.urls.join("\n")),
-                Act::Search => search.set_text(shown.query.as_deref().unwrap_or_default()),
+                Act::Search => bus.send(Event::SearchValue(shown.query.clone().unwrap_or_default())),
                 Act::Edit => {
                     if let Some(pane) = weak.upgrade() {
                         bus.send(Event::Run(Action::Fields, (pane.selected)()));
@@ -695,9 +715,15 @@ impl Pane {
 pub(super) fn check_files() {
     use crate::detail::{Detail, Files};
     use nova_core::{FileEntry, Hit};
+    // Apply the app theme before GTK measures the tabs for the first time.
+    let css = gtk::CssProvider::new();
+    css.load_from_data(include_bytes!("../linux.css")).unwrap();
+    let screen = gdk::Screen::default().unwrap();
+    gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     let bus = Bus(Arc::new(|_| {}));
     let preview = super::preview::Preview::new(&gtk::Paned::new(Horizontal), &Panel::new(Vertical, 0));
-    let pane = Pane::new(&bus, &gtk::Stack::new(), &gtk::SearchEntry::new(), || None, Default::default(), &preview);
+    let pane = Pane::new(&bus, &gtk::Stack::new(), || None, Default::default(), &preview);
+    pane.split.set_widget_name("nova");
     let window = gtk::OffscreenWindow::new();
     window.set_default_size(800, 440);
     window.add(&pane.split);
@@ -728,7 +754,7 @@ pub(super) fn check_files() {
     assert_eq!(pane.body.visible_child_name().as_deref(), Some("files"));
     assert!(!WidgetExt::is_visible(&pane.filter));
     assert_eq!(pane.tree.columns().len(), 4);
-    assert_eq!(pane.with_tree(|tree| tree.bar(0).map(|b| b.percent)), Some(Some(25)));
+    assert_eq!(pane.with_tree(|tree| tree.bar(0).map(|b| b.percent)), Some(Some(Percent::whole(25))));
     pane.tabs.set_current_page(Some(Tab::Related as u32));
     assert_eq!(pane.body.visible_child_name().as_deref(), Some("metadata"));
     assert_eq!(pane.field(0).unwrap().0.name, "Links");
@@ -750,5 +776,79 @@ pub(super) fn check_files() {
     pane.tabs.set_current_page(Some(Tab::Files as u32));
     assert_eq!(pane.body.visible_child_name().as_deref(), Some("files"));
     assert!(window.pixbuf().is_some());
+    check_filter_layout(&pane, &window, &selected);
     window.hide();
+    gtk::StyleContext::remove_provider_for_screen(&screen, &css);
+}
+
+#[cfg(test)]
+fn check_filter_layout(pane: &Pane, window: &gtk::OffscreenWindow, selected: &Shared) {
+    use crate::detail::Files;
+    {
+        let mut detail = selected.borrow_mut();
+        detail.hit.as_mut().unwrap().file.files =
+            Some(nova_core::Folder { count: 1, size: 0, root: String::new(), plain: None, words: String::new() });
+        detail.files = Files::Tree(Box::new(Tree::new(
+            "Album".into(),
+            vec![nova_core::FolderFile::new("Track", 100)],
+            vec![None],
+        )));
+    }
+    pane.set(Some(selected.clone()));
+    let action = gtk::Button::with_label("Open folder");
+    pane.buttons.add(&action);
+    action.show();
+    pane.filter.set_text("Track");
+    pane.filter.grab_focus();
+    let resize = |width| {
+        window.set_default_size(width, 440);
+        for _ in 0..3 {
+            window.check_resize();
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+        }
+    };
+    resize(960);
+    let threshold = || {
+        let field = pane.filter.preferred_width().1;
+        pane.tabs.preferred_width().1 + field + pane.buttons.preferred_width().1 + 2 * GAP
+    };
+    let needed = threshold();
+    let check = |width, wrapped| {
+        resize(width);
+        let (x, y) = pane.filter.translate_coordinates(&pane.panel, 0, 0).unwrap();
+        let (tx, ty) = pane.tabs.translate_coordinates(&pane.panel, 0, 0).unwrap();
+        let (bx, by) = pane.buttons.translate_coordinates(&pane.panel, 0, 0).unwrap();
+        let (_, list) = pane.body.translate_coordinates(&pane.panel, 0, 0).unwrap();
+        assert_eq!(pane.panel.allocated_width(), width);
+        if wrapped {
+            assert!(y >= ty + pane.tabs.allocated_height());
+            assert!(y >= by + pane.buttons.allocated_height());
+        } else {
+            assert!(x >= tx + pane.tabs.allocated_width());
+            assert!(x + pane.filter.allocated_width() <= bx);
+        }
+        assert!(y + pane.filter.allocated_height() <= list);
+        assert_eq!(pane.filter.text().as_str(), "Track");
+        assert!(pane.filter.is_focus());
+    };
+    check(needed, false);
+    check(needed - 1, true);
+    action.hide();
+    check(needed - 1, false);
+    action.show();
+    check(needed - 1, true);
+    pane.tabs.set_current_page(Some(Tab::Details as u32));
+    resize(needed - 1);
+    assert!(!WidgetExt::is_visible(&pane.filter));
+    assert_eq!(pane.body.margin_top(), 0);
+    pane.tabs.set_current_page(Some(Tab::Files as u32));
+    pane.filter.grab_focus();
+    // GTK can change the notebook's preferred width when switching tabs.
+    resize(960);
+    let needed = threshold();
+    check(needed - 1, true);
+    check(needed, false);
+    check(needed + 100, false);
 }

@@ -24,6 +24,23 @@ pub(crate) fn download_reader<'a>(path: &Path, cancel: &'a crate::DownloadCancel
     Ok(DownloadReader(fs::File::open(path)?, cancel))
 }
 
+/// An editable download must never be a hard link into the verified store.
+/// Share disk extents where the filesystem supports copy-on-write.
+pub(crate) fn copy_download(path: &Path, out: &mut fs::File, cancel: &crate::DownloadCancel) -> io::Result<()> {
+    let input = fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both descriptors stay open and FICLONE takes the source fd by value.
+        if unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        out.set_len(0)?;
+    }
+    io::copy(&mut DownloadReader(input, cancel), out)?;
+    Ok(())
+}
+
 pub fn hash_bytes(bytes: &[u8]) -> Hash {
     *blake3::hash(bytes).as_bytes()
 }
@@ -100,6 +117,85 @@ pub struct FileStore {
     dir: PathBuf,
 }
 
+/// A preserved range is always payload. The regular store also holds metadata.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Store,
+    Preserved(u64),
+}
+
+// Keep user-owned files separate from managed objects. Only read paths may
+// resolve a reference. Store cleanup must never unlink the referenced file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Location {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+impl Location {
+    fn read(path: &Path) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self { path, size: meta.len(), modified: meta.modified()? })
+    }
+
+    fn valid(&self) -> bool {
+        Self::read(&self.path).is_ok_and(|now| now.size == self.size && now.modified == self.modified)
+    }
+}
+
+fn locations(object: &Path) -> Vec<Location> {
+    fs::read(object.with_extension("locations"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn resolve(object: PathBuf) -> PathBuf {
+    if object.is_file() {
+        return object;
+    }
+    locations(&object).into_iter().find(Location::valid).map_or(object, |l| l.path)
+}
+
+/// BitTorrent and pinned block requests can start inside a Bao chunk.
+/// Authenticate the surrounding chunks before returning any editable bytes.
+pub(crate) fn read_slice(base: &Path, root: &Hash, mut start: u64, mut bytes: &mut [u8]) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let object = base.join("files").join(hex::encode(root));
+    let path = resolve(object.clone());
+    let mut data = fs::File::open(&path)?;
+    if path == object {
+        data.seek(SeekFrom::Start(start))?;
+        return data.read_exact(bytes);
+    }
+    let size = data.metadata()?.len();
+    let proof = if needs_outboard(size) { fs::File::open(object.with_extension("obao"))? } else { data.try_clone()? };
+    let outboard = PreOrderOutboard { root: (*root).into(), tree: tree_for(size), data: proof };
+    while !bytes.is_empty() {
+        let first = start / CHUNK * CHUNK;
+        let end = (start + bytes.len() as u64).div_ceil(CHUNK) * CHUNK;
+        let end = end.min(first + RANGE_BYTES).min(size);
+        if end <= start {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let mut encoded = Vec::new();
+        encode_ranges_validated(&data, &outboard, &ranges_for(first, end - first), &mut encoded)
+            .map_err(io::Error::other)?;
+        let part = verified_part(root, size, first, end - first, &encoded).map_err(io::Error::other)?;
+        let n = bytes.len().min((end - start) as usize);
+        let offset = (start - first) as usize;
+        bytes[..n].copy_from_slice(&part[offset..offset + n]);
+        bytes = &mut bytes[n..];
+        start += n as u64;
+    }
+    Ok(())
+}
+
 impl FileStore {
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
@@ -129,6 +225,10 @@ impl FileStore {
         self.dir.parent().unwrap_or(&self.dir)
     }
     pub fn path(&self, hash: &Hash) -> PathBuf {
+        resolve(self.object(hash))
+    }
+
+    pub(crate) fn object(&self, hash: &Hash) -> PathBuf {
         self.dir.join(hex::encode(hash))
     }
 
@@ -157,21 +257,61 @@ impl FileStore {
         if !self.has(hash) {
             return Ok(None);
         }
-        Ok(Some(fs::read(self.path(hash))?))
+        let path = self.path(hash);
+        let data = fs::read(&path)?;
+        if path != self.object(hash) && hash_bytes(&data) != *hash {
+            return Ok(None);
+        }
+        Ok(Some(data))
     }
 
     pub fn import_path(&self, source: &Path) -> io::Result<(Hash, u64)> {
-        let tmp = self.dir.join(format!("import-{}-{}", std::process::id(), rand::random::<u64>()));
-        fs::copy(source, &tmp)?;
-        let result = self.adopt(&tmp, None, None);
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+        // Publishing normally takes a stable snapshot. Files already in a
+        // download location are served there, like other completed downloads.
+        let settings = crate::extensions::load(crate::access::profile(self.base())).map_err(io::Error::other)?;
+        let source = &std::path::absolute(source)?;
+        let primary = settings.download_folder.or_else(dirs::download_dir);
+        if primary.is_some_and(|dir| source.starts_with(dir))
+            || settings.other_download_locations.iter().any(|dir| source.starts_with(&dir.path))
+        {
+            let (root, size) = self.verify(source, None, None)?;
+            self.track(&root, source)?;
+            return Ok((root, size));
         }
-        result
+        let mut tmp = tempfile::NamedTempFile::new_in(self.publication_dir()?)?;
+        io::copy(&mut fs::File::open(source)?, &mut tmp)?;
+        self.adopt(&tmp.into_temp_path(), None, None)
+    }
+
+    /// Encrypted publications and imported mirrors need their own stable bytes.
+    pub(crate) fn publication_dir(&self) -> io::Result<PathBuf> {
+        let profile = crate::access::profile(self.base());
+        let settings = crate::extensions::load(profile).map_err(io::Error::other)?;
+        let Some(dir) = settings.download_folder.or_else(|| {
+            crate::profile::root()
+                .ok()
+                .filter(|r| profile.starts_with(r))
+                .and_then(|_| dirs::download_dir().or_else(|| dirs::home_dir().map(|p| p.join("Downloads"))))
+        }) else {
+            return Ok(self.dir.clone());
+        };
+        Self::published_in(&dir)
+    }
+
+    pub(crate) fn published_in(dir: &Path) -> io::Result<PathBuf> {
+        if !dir.is_absolute() {
+            return Err(io::Error::other("Choose an absolute download location."));
+        }
+        let dir = dir.join(".nova-published");
+        fs::create_dir_all(&dir)?;
+        if dir.is_symlink() {
+            return Err(io::Error::other("Symlink in publication storage"));
+        }
+        Ok(dir)
     }
 
     pub(crate) fn import_sealed(&self, source: &Path, cipher: &crate::access::Cipher) -> io::Result<(Hash, u64, Hash)> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(self.publication_dir()?)?;
         let plain = cipher.seal_file(source, &mut tmp)?;
         let (root, size) = self.adopt(&tmp.into_temp_path(), None, None)?;
         Ok((root, size, plain))
@@ -187,7 +327,7 @@ impl FileStore {
         result
     }
 
-    fn adopt(
+    pub(crate) fn verify(
         &self,
         tmp: &Path,
         expected: Option<&Hash>,
@@ -204,19 +344,91 @@ impl FileStore {
         }
         let root: Hash = outboard.root.into();
         if expected.is_some_and(|h| *h != root) {
-            fs::remove_file(tmp)?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Resumed file failed final verification. Retry to start over.",
             ));
         }
+        if needs_outboard(size) {
+            proof.persist(self.outboard_path(&root))?;
+        }
+        Ok((root, size))
+    }
+
+    pub(crate) fn track(&self, root: &Hash, path: &Path) -> io::Result<()> {
+        let object = self.object(root);
+        let location = Location::read(path)?;
+        let mut entries = locations(&object);
+        entries.retain(|other| other.path != location.path);
+        entries.insert(0, location);
+        entries.truncate(16);
+        self.save_locations(&object, &entries)
+    }
+
+    pub(crate) fn change_location(&self, root: &Hash, old: &Path, new: Option<&Path>) -> io::Result<()> {
+        let object = self.object(root);
+        let mut entries = locations(&object);
+        let Some(index) = entries.iter().position(|entry| entry.path == old) else { return Ok(()) };
+        if let Some(path) = new {
+            entries[index] = Location::read(path)?;
+        } else {
+            entries.remove(index);
+        }
+        if entries.is_empty() {
+            fs::remove_file(object.with_extension("locations"))?;
+            if !object.exists() {
+                let _ = fs::remove_file(self.outboard_path(root));
+            }
+            return Ok(());
+        }
+        self.save_locations(&object, &entries)
+    }
+
+    fn save_locations(&self, object: &Path, entries: &[Location]) -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(&mut tmp, &entries)?;
+        tmp.persist(object.with_extension("locations"))?;
+        Ok(())
+    }
+
+    /// An older download may have both an editable output and an internal
+    /// seed. Never discard the latter on the strength of history alone.
+    pub(crate) fn retire_copy(&self, root: &Hash, path: &Path) -> io::Result<()> {
+        let object = self.object(root);
+        if !object.is_file() || path.starts_with(self.base()) {
+            return Ok(());
+        }
+        let before = Location::read(path)?;
+        if before.size != object.metadata()?.len() || path.canonicalize()?.starts_with(self.base().canonicalize()?) {
+            return Ok(());
+        }
+        self.verify(path, Some(root), None)?;
+        self.track(root, path)?;
+        if before.valid() {
+            fs::remove_file(object)?;
+        }
+        Ok(())
+    }
+
+    fn adopt(
+        &self,
+        tmp: &Path,
+        expected: Option<&Hash>,
+        cancel: Option<&crate::DownloadCancel>,
+    ) -> io::Result<(Hash, u64)> {
+        let (root, size) = self.verify(tmp, expected, cancel)?;
         if self.has(&root) {
             fs::remove_file(tmp)?;
+        } else if tmp.parent() != Some(std::path::absolute(&self.dir)?.as_path())
+            && tmp.parent() != Some(self.dir.as_path())
+        {
+            let file = tempfile::Builder::new().prefix("seed-").tempfile_in(tmp.parent().unwrap())?;
+            let path = file.into_temp_path();
+            fs::rename(tmp, &path)?;
+            self.track(&root, &path)?;
+            path.keep().map_err(|e| e.error)?;
         } else {
-            fs::rename(tmp, self.path(&root))?;
-            if needs_outboard(size) {
-                proof.persist(self.outboard_path(&root))?;
-            }
+            fs::rename(tmp, self.object(&root))?;
             self.share(&root, size);
         }
         Ok((root, size))
@@ -238,7 +450,7 @@ impl FileStore {
                 .unwrap_or(false);
             let link = self.dir.join(format!("{name}.link-{}", rand::random::<u64>()));
             if intact && fs::hard_link(&other, &link).is_ok() {
-                if fs::rename(&link, self.path(root)).is_err() {
+                if fs::rename(&link, self.object(root)).is_err() {
                     let _ = fs::remove_file(&link);
                 }
                 return;
@@ -246,45 +458,10 @@ impl FileStore {
         }
     }
 
-    pub(crate) fn import_download(
-        &self,
-        source: &Path,
-        expected: Option<&Hash>,
-        size: u64,
-        cancel: &crate::DownloadCancel,
-    ) -> io::Result<(Hash, u64)> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        if io::copy(&mut download_reader(source, cancel)?, &mut tmp)? != size {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Torrent size differs from the signed file"));
-        }
-        self.adopt(&tmp.into_temp_path(), expected, Some(cancel))
-    }
-
-    /// Take over a finished file, without a second copy where its folder is on the same drive.
-    pub(crate) fn take(
-        &self,
-        source: &Path,
-        expected: Option<&Hash>,
-        size: u64,
-        cancel: &crate::DownloadCancel,
-    ) -> io::Result<Hash> {
-        if fs::metadata(source)?.len() != size {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Torrent size differs from the signed file"));
-        }
-        match self.adopt(source, expected, Some(cancel)) {
-            Ok((root, _)) => Ok(root),
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                let (root, _) = self.import_download(source, expected, size, cancel)?;
-                fs::remove_file(source)?;
-                Ok(root)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     /// Delete a file. Returns whether it was there.
     pub(crate) fn remove(&self, hash: &Hash) -> bool {
-        let removed = fs::remove_file(self.path(hash)).is_ok();
+        let removed = fs::remove_file(self.object(hash)).is_ok();
+        let _ = fs::remove_file(self.object(hash).with_extension("locations"));
         let _ = fs::remove_file(self.outboard_path(hash));
         removed
     }
@@ -299,7 +476,7 @@ impl FileStore {
         Ok(self.path(expected))
     }
     fn finish(&self, tmp: &Path, outboard: &[u8], root: &Hash) -> io::Result<()> {
-        let final_path = self.path(root);
+        let final_path = self.object(root);
         if self.has(root) {
             let _ = fs::remove_file(tmp);
             return Ok(());
@@ -316,31 +493,37 @@ impl FileStore {
     }
 
     pub fn encode_whole(&self, hash: &Hash) -> io::Result<Option<(u64, Vec<u8>)>> {
+        Ok(self.whole_payload(hash)?.map(|(_, data)| data))
+    }
+
+    pub(crate) fn whole_payload(&self, hash: &Hash) -> io::Result<Option<(Origin, (u64, Vec<u8>))>> {
         let Some(size) = self.size(hash)? else {
-            let Some(data) = self.whole(hash)? else { return Ok(None) };
-            return Ok(Some((data.len() as u64, encoded(&data)?)));
+            let Some((origin, data)) = self.whole(hash)? else { return Ok(None) };
+            return Ok(Some((origin, (data.len() as u64, encoded(&data)?))));
         };
         if size > MAX_WHOLE {
             return Ok(None);
         }
         if size == 0 {
-            return Ok(Some((0, Vec::new())));
+            return Ok(Some((Origin::Store, (0, Vec::new()))));
         }
-        Ok(self.encode_range(hash, 0, size)?.map(|encoded| (size, encoded)))
+        Ok(self.encode_range(hash, 0, size)?.map(|encoded| (Origin::Store, (size, encoded))))
     }
 
     /// The contents of a small object that is stored or preserved here.
-    pub(crate) fn whole(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn whole(&self, hash: &Hash) -> io::Result<Option<(Origin, Vec<u8>)>> {
         let fits = |data: &Vec<u8>| data.len() as u64 <= MAX_WHOLE && hash_bytes(data) == *hash;
         if let Some(size) = self.size(hash)? {
-            return Ok(if size > MAX_WHOLE { None } else { self.get(hash)?.filter(fits) });
+            return Ok(if size > MAX_WHOLE { None } else { self.get(hash)?.filter(fits).map(|v| (Origin::Store, v)) });
         }
         let kept = crate::replication::object(self.base(), &hex::encode(hash)).filter(fits);
-        Ok(kept.or_else(|| crate::replication::small(self.base(), hash)))
+        Ok(kept
+            .map(|v| (Origin::Store, v))
+            .or_else(|| crate::replication::small(self.base(), hash).map(|v| (Origin::Preserved(v.len() as u64), v))))
     }
 
     pub fn encode_range(&self, hash: &Hash, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.payload(hash, start, len, 0)?.map(|(_, encoded)| encoded))
+        Ok(self.payload(hash, start, len, 0)?.map(|(_, (_, encoded))| encoded))
     }
 
     /// A range for a reader that accepts these codecs. It is compressed only if this device keeps it that way.
@@ -350,9 +533,10 @@ impl FileStore {
         start: u64,
         len: u64,
         accepted: u8,
-    ) -> io::Result<Option<crate::replication::Payload>> {
+    ) -> io::Result<Option<(Origin, crate::replication::Payload)>> {
         let Some(size) = self.size(hash)? else {
-            return Ok(crate::replication::range(self.base(), hash, start, len, accepted));
+            return Ok(crate::replication::range(self.base(), hash, start, len, accepted)
+                .map(|(size, p)| (Origin::Preserved(size), p)));
         };
         if !start.is_multiple_of(CHUNK) || len == 0 || len > RANGE_BYTES || start.saturating_add(len) > size {
             return Ok(None);
@@ -364,7 +548,7 @@ impl FileStore {
         encode_ranges_validated(&data, &outboard, &ranges_for(start, len), &mut encoded).map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("stored file {} is damaged: {e}", hex::encode(hash)))
         })?;
-        Ok(Some((crate::compression::NONE, encoded)))
+        Ok(Some((Origin::Store, (crate::compression::NONE, encoded))))
     }
 
     pub fn fetch(
@@ -551,6 +735,34 @@ mod tests {
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn editable_downloads_use_verified_ranges_and_never_become_store_owned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profile/files");
+        let store = FileStore::open(&dir).unwrap();
+        let data = pattern(2_000_000);
+        let (root, _) = store.import_bytes(&data).unwrap();
+        let output = tmp.path().join("saved");
+        fs::write(&output, vec![0; data.len()]).unwrap();
+        assert!(store.retire_copy(&root, &output).is_err());
+        assert!(store.object(&root).exists());
+        fs::write(&output, &data).unwrap();
+        store.retire_copy(&root, &output).unwrap();
+        assert!(!store.object(&root).exists());
+        let store = FileStore::open(&dir).unwrap();
+        assert_eq!(store.path(&root), output);
+        let mut part = vec![0; 1_200_000];
+        read_slice(store.base(), &root, 717, &mut part).unwrap();
+        assert_eq!(part, data[717..717 + part.len()]);
+        let modified = output.metadata().unwrap().modified().unwrap();
+        fs::write(&output, vec![0; data.len()]).unwrap();
+        fs::File::options().write(true).open(&output).unwrap().set_modified(modified).unwrap();
+        assert!(read_slice(store.base(), &root, 717, &mut part).is_err());
+        assert!(store.get(&root).unwrap().is_none());
+        assert!(!store.remove(&root));
+        assert!(output.is_file());
     }
 
     #[test]

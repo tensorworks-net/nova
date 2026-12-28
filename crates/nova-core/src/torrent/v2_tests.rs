@@ -189,7 +189,6 @@ fn v2_download_rejects_bad_peer_then_serves_from_pins() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (node, id) = publisher(root);
-    node.set_option(BITTORRENT, crate::SEED, true).unwrap();
     let hit = node.file(&id, 1).unwrap();
     let only = |path: &str| [path.to_string()];
     let dest = root.join("out");
@@ -308,8 +307,12 @@ fn v2_disjoint_volunteers_restore_without_swarm_or_publisher() {
     assert!(!out.join("data/sub/c.dat").exists());
     drop(reader);
 
-    let source = hit.file.source.as_ref().unwrap();
-    let staging = root.join("reader/files").join(format!("{}-2.pieces", source["info_root"].as_str().unwrap()));
+    let staging = fs::read_dir(out.join("data/sub"))
+        .unwrap()
+        .flatten()
+        .find(|f| f.path().extension().is_some_and(|ext| ext == "nova-part"))
+        .unwrap()
+        .path();
     assert_eq!(fs::metadata(&staging).unwrap().len(), UNIT as u64);
     fs::write(staging, vec![0; UNIT]).unwrap();
     let mut reader = Nova::open(root.join("reader")).unwrap();

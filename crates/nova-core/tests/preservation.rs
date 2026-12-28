@@ -107,7 +107,13 @@ fn reconstruct_from_disjoint_volunteers_with_no_publisher() {
     let file = reader.file(&v.index_id, 1).unwrap();
     reader.set_peers(addresses[..3].to_vec());
     assert!(reader.download(&file, &[], Some(&base.join("out")), |_| {}).is_err());
-    let part = base.join("reader/files").join(format!("{}.download", hex::encode(hash)));
+    assert!(!base.join("reader/files").join(format!("{}.download", hex::encode(hash))).exists());
+    let part = fs::read_dir(base.join("out"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "nova-part"))
+        .unwrap();
     assert_eq!(fs::metadata(&part).unwrap().len(), 2097152);
     let interrupted = reader.history().unwrap().remove(0).blocks.unwrap();
     assert_eq!(interrupted.counts(), tensorworks_nova::BlockGroup { total: 7, downloaded: 2, downloading: 0 });
@@ -210,7 +216,7 @@ fn budgets_deduplication_updates_and_gc() {
     assert!(n.replication_limit(Some(1)).is_err());
     n.remove_replication(&v2.id).unwrap();
     assert_eq!(fs::read(&got[0]).unwrap(), data);
-    assert!(n.directory().join("files").join(hit.file.root.unwrap()).is_file());
+    assert!(!n.directory().join("files").join(hit.file.root.unwrap()).exists());
 }
 
 #[test]
@@ -564,4 +570,27 @@ fn copies_are_kept_and_passed_on_compressed() {
     // A repeat pass verifies compressed copies and does not write them again.
     let kept = a.replicate(&v.id, all).unwrap();
     assert_eq!((kept.used, kept.chunks_held, kept.failed), (packed.used, 7, 0));
+}
+
+#[test]
+fn initial_preservation_stays_on_the_chosen_drive_after_downloads_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let (owner, _, v, _) = dataset_of(base, noise(80_000));
+    let server = owner.serve_direct().unwrap();
+    let profile = base.join("reader");
+    let reader = light(&profile, server.port, &v);
+    let drive = base.join("downloads");
+    reader.set_downloads_dir(Some(&drive)).unwrap();
+    assert_eq!(reader.preservation_usage().unwrap()[0].location.path, drive);
+    let status = reader.replicate(&v.id, Policy::default()).unwrap();
+    assert!(status.chunks_held > 0);
+    let policy = profile.join("replicas").join(&v.id);
+    assert_eq!(fs::read_dir(policy).unwrap().count(), 1);
+    reader.set_downloads_dir(Some(&base.join("other"))).unwrap();
+    drop(reader);
+    let reader = Nova::open(profile).unwrap();
+    let usage = reader.preservation_usage().unwrap().remove(0);
+    assert_eq!(usage.location.path, drive);
+    assert!(usage.used.unwrap() > 0);
 }

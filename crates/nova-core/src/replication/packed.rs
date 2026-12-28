@@ -63,7 +63,7 @@ pub(super) fn unpack(key: &str, mut file: Vec<u8>) -> Option<Vec<u8>> {
     } else if key.starts_with('p') && file.starts_with(MARK) {
         let mut data = vec![];
         let mut file = io::Cursor::new(file);
-        while let Some((codec, payload)) = fragment(&mut file, data.len() as u64).ok()? {
+        while let Some((_, (codec, payload))) = fragment(&mut file, data.len() as u64).ok()? {
             data.extend(compression::unpack(codec, payload, RANGE_BYTES as usize).ok()?);
         }
         return Some(data);
@@ -86,7 +86,7 @@ pub(super) fn range(file: &[u8]) -> Option<(u64, u8, &[u8])> {
 }
 
 /// The part of a provider block at this offset. None after its end.
-pub(super) fn fragment(file: &mut (impl Read + Seek), start: u64) -> io::Result<Option<Payload>> {
+pub(super) fn fragment(file: &mut (impl Read + Seek), start: u64) -> io::Result<Option<(u64, Payload)>> {
     let damaged = || io::Error::from(io::ErrorKind::InvalidData);
     let total = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(0))?;
@@ -101,7 +101,7 @@ pub(super) fn fragment(file: &mut (impl Read + Seek), start: u64) -> io::Result<
             return Ok(None);
         }
         file.seek(SeekFrom::Start(start))?;
-        return Ok(Some((NONE, read(file, (total - start).min(RANGE_BYTES))?)));
+        return Ok(Some((total, (NONE, read(file, (total - start).min(RANGE_BYTES))?))));
     }
     let size = u64::from_be_bytes(head[8..].try_into().unwrap());
     if size > MAX_BLOCK {
@@ -119,7 +119,7 @@ pub(super) fn fragment(file: &mut (impl Read + Seek), start: u64) -> io::Result<
         return Err(damaged());
     }
     file.seek(SeekFrom::Start(16 + count * 4 + before))?;
-    Ok(Some(((entry(index) >> 24) as u8, read(file, len(index))?)))
+    Ok(Some((size, ((entry(index) >> 24) as u8, read(file, len(index))?))))
 }
 
 #[cfg(test)]
@@ -139,7 +139,8 @@ mod tests {
             let file = pack("p", &data, true).unwrap();
             assert_eq!(unpack("p", file.clone()).unwrap(), data);
             for (i, part) in data.chunks(mib).enumerate() {
-                let (codec, sent) = fragment(&mut io::Cursor::new(&file), (i * mib) as u64).unwrap().unwrap();
+                let (size, (codec, sent)) = fragment(&mut io::Cursor::new(&file), (i * mib) as u64).unwrap().unwrap();
+                assert_eq!(size, data.len() as u64);
                 assert_eq!(compression::unpack(codec, sent, mib).unwrap(), part);
             }
             assert!(fragment(&mut io::Cursor::new(&file), data.len() as u64 + RANGE_BYTES).unwrap().is_none());

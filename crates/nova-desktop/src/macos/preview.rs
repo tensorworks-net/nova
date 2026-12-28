@@ -315,7 +315,6 @@ impl Preview {
                     act(&this);
                 }
             });
-            button.setToolTip(Some(&ns(name)));
             button.setAccessibilityLabel(Some(&ns(name)));
             bar.addArrangedSubview(&button);
             button
@@ -339,7 +338,6 @@ impl Preview {
             let _ = self.gate.set(gate);
         }
         set_text(&self.title, session.title());
-        self.title.setToolTip(Some(&ns(session.title())));
         self.make_room();
         self.start(session);
         Ok(())

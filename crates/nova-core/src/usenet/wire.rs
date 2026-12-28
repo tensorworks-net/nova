@@ -7,7 +7,7 @@ use std::{
     env,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::TcpStream,
     path::Path,
     time::{Duration, Instant},
 };
@@ -102,21 +102,30 @@ fn refused(e: impl std::fmt::Display) -> Trouble {
 
 pub(super) struct Server {
     line: Option<Line>,
+    profile: std::path::PathBuf,
+    route: crate::ConnectionSettings,
     limits: std::sync::Arc<crate::throttle::Limits>,
 }
 
 impl Server {
     pub fn connect(base: &Path) -> Result<Self, String> {
-        let line = dial().map_err(|(Lost(e) | Refused(e))| e)?;
-        Ok(Self { line: Some(line), limits: crate::throttle::Limits::of(base) })
+        let route = crate::connection::load(base).map_err(|e| e.to_string())?;
+        let line = dial(&route).map_err(|(Lost(e) | Refused(e))| e)?;
+        Ok(Self { profile: base.into(), route, line: Some(line), limits: crate::throttle::Limits::of(base) })
     }
 
     fn article(&mut self, id: &str, cancel: &DownloadCancel) -> Result<Vec<u8>, Trouble> {
         // It only goes back once a reply has been read to its end.
+        let route = crate::connection::load(&self.profile).map_err(lost)?;
+        if route != self.route {
+            self.line = None;
+            self.route = route;
+        }
         let mut io = match self.line.take() {
             Some(line) => line,
-            None => dial()?,
+            None => dial(&self.route)?,
         };
+        let peer = self.limits.traffic.bridge(crate::USENET, env::var("NOVA_NNTP_HOST").map_err(lost)?);
         write!(io.get_mut(), "BODY <{id}>\r\n").map_err(lost)?;
         match code(&mut io).map_err(lost)? {
             222 => (),
@@ -136,6 +145,7 @@ impl Server {
             if buf == b"." {
                 break;
             }
+            peer.received(buf.len() + 2);
             body.extend_from_slice(buf.strip_prefix(b".").unwrap_or(&buf));
             body.extend_from_slice(b"\r\n");
             if body.len() > 2 * MAX_ARTICLE + 65536 {
@@ -152,18 +162,14 @@ impl Server {
     }
 }
 
-fn dial() -> Result<Line, Trouble> {
+fn dial(route: &crate::ConnectionSettings) -> Result<Line, Trouble> {
     let host =
         env::var("NOVA_NNTP_HOST").map_err(|_| refused("Set NOVA_NNTP_HOST to your Usenet provider hostname"))?;
     let port = env::var("NOVA_NNTP_PORT").unwrap_or_else(|_| "563".into()).parse::<u16>().map_err(refused)?;
     let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(refused)?;
     let config = rustls::ClientConfig::with_platform_verifier().map_err(refused)?;
     let conn = rustls::ClientConnection::new(config.into(), name).map_err(refused)?;
-    let socket = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(lost)?
-        .find_map(|addr| TcpStream::connect_timeout(&addr, TIMEOUT).ok())
-        .ok_or_else(|| lost("Cannot connect to Usenet provider"))?;
+    let socket = route.blocking(&host, port, TIMEOUT).map_err(lost)?;
     socket.set_read_timeout(Some(TIMEOUT)).map_err(lost)?;
     socket.set_write_timeout(Some(TIMEOUT)).map_err(lost)?;
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, socket));

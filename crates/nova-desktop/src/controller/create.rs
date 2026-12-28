@@ -5,7 +5,8 @@ use nova_core::{IndexKeys, KeyKind, PublishingPolicy, Quorum, Secret};
 use serde::{Deserialize, Serialize};
 
 pub const ADD: [&str; 3] = ["+ Signing key", "+ Peering key", "+ Encryption key"];
-pub const HEADINGS: [&str; 3] = ["Type", "Key", "Permissions"];
+pub const HEADINGS: [&str; 4] = ["Type", "Key", "Key ID", "Permissions"];
+pub const ID_COLUMN: usize = 2;
 pub const EMPTY: &str = "No keys added. You can choose a signing key when you first publish.";
 pub const ROLES_SHORT: [&str; 4] = ["Publish files", "Add publishers", "Remove publishers", "Root administrator"];
 pub const WARNINGS: [&str; 2] = [
@@ -41,18 +42,26 @@ impl Key {
         }
     }
 
-    pub fn cells(&self) -> [String; 3] {
+    fn short_id(&self) -> &str {
+        let public = match self {
+            Self::Signing { public, .. } => public.as_str(),
+            Self::Peering { id, .. } | Self::Encryption { id, .. } => id.split_once(':').map_or("", |(_, mark)| mark),
+        };
+        short(public)
+    }
+
+    pub fn cells(&self) -> [String; 4] {
         let (key, use_for) = match self {
-            Self::Signing { name, public, roles } => {
+            Self::Signing { name, roles, .. } => {
                 let names: Vec<_> =
                     ROLES_SHORT.into_iter().zip(roles).filter_map(|(name, on)| on.then_some(name)).collect();
                 let summary = if names.is_empty() { "Choose permissions".into() } else { names.join(", ") };
-                (format!("{name}  ·  {}", short(public)), summary)
+                (name.clone(), summary)
             }
             Self::Peering { label, .. } => (label.clone(), "Private peering".into()),
             Self::Encryption { label, .. } => (label.clone(), "Read encrypted files".into()),
         };
-        [self.kind().label().into(), key, use_for]
+        [self.kind().label().into(), key, self.short_id().into(), use_for]
     }
 }
 
@@ -79,37 +88,52 @@ pub enum Choice {
     Add(Key),
 }
 
-pub type Options = [Vec<(String, Choice)>; 3];
+/// Display columns are independent of the full key carried by the action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuLabel {
+    pub name: String,
+    pub id: String,
+}
 
-pub(super) fn key_label(id: &str, name: &str) -> String {
-    match id.split_once(':') {
-        Some((_, mark)) => format!("{name}  ·  {}", short(mark)),
-        None => name.to_owned(),
+impl MenuLabel {
+    fn action(name: String) -> Self {
+        Self { name, id: String::new() }
+    }
+
+    /// The native menu also needs a plain title for type-ahead and accessibility.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn title(&self) -> String {
+        if self.id.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}\t{}", self.name, self.id)
+        }
     }
 }
 
+pub type Options = [Vec<(MenuLabel, Choice)>; 3];
+
 pub fn options(catalog: &Catalog) -> Options {
     let mut signing = vec![
-        (format!("{GENERATE}…"), Choice::Type(Input::Generate)),
-        (format!("{EXTERNAL}…"), Choice::Type(Input::External)),
+        (MenuLabel::action(format!("{GENERATE}…")), Choice::Type(Input::Generate)),
+        (MenuLabel::action(format!("{EXTERNAL}…")), Choice::Type(Input::External)),
     ];
     for k in &catalog.keys {
         let key = Key::signer(&k.name, &k.public_key);
-        signing.push((key.cells()[1].clone(), Choice::Add(key)));
+        signing.push((MenuLabel { name: k.name.clone(), id: key.short_id().into() }, Choice::Add(key)));
     }
     let access = |kind| {
         catalog
             .key_options(kind)
             .into_iter()
             .map(|(id, name)| {
-                let label = key_label(&id, &name);
-                let shown = if id.is_empty() { "Generate on creation".into() } else { label.clone() };
+                let shown = if id.is_empty() { "Generate on creation".into() } else { name.clone() };
                 let key = if kind == KeyKind::Peering {
                     Key::Peering { label: shown, id }
                 } else {
                     Key::Encryption { label: shown, id }
                 };
-                (label, Choice::Add(key))
+                (MenuLabel { name, id: key.short_id().into() }, Choice::Add(key))
             })
             .collect()
     };

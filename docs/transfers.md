@@ -1,5 +1,77 @@
 # Transfers and peers
 
+In **All files**, **Transfers**, **Peers**, or an individual index, press a
+column heading to sort in ascending order. Press it again for descending
+order and a third time to restore the original order, including any sort
+in your search. A different column always starts in ascending order.
+Sorting keeps folders together and leaves download priority unchanged.
+
+In **All files** and in each index, **Download** disappears while a transfer
+is queued, running or paused, and while its saved copy is available. Use
+**Open folder** to find the copy. If you remove it outside Nova,
+reopen the list to check the saved location again.
+
+Folder progress is based on bytes, including the verified portions of
+unfinished files. Transfers, All files and individual indexes update as
+data arrives. Downloads started by `nova-cli` appear in the desktop app
+when both use the same profile. Control those downloads from the CLI.
+
+## Incomplete downloads and video preview
+
+Nova creates a file such as `movie.mkv.A1b2C3.nova-part` in the chosen
+download folder for native, BitTorrent and Usenet transfers. The random
+suffix keeps it separate from existing files.
+The file can show its full length while some pieces are missing. Use the
+progress bar to check how much has arrived. Leave the partial in place
+until Nova verifies the download and saves the finished file.
+
+Use **Set location…** to move partials as well as completed files. On a
+move between drives, Nova keeps the original until it has copied the data
+and saved the new location. When a transfer resumes, Nova moves old profile partials into
+the download location and checks the contents before finishing. Nova can
+serve the completed file from there. Leave it connected and unchanged to
+keep sharing it.
+
+Video preview can read verified pieces from the running BitTorrent download.
+Seeking asks the same swarm for the pieces at that position. Playback may
+wait if no connected peer has them. Playback also depends on the formats
+and codecs supported by the system web view. On Windows, if WebView2
+rejects an MKV or plays just its audio, the built-in player can use
+`ffmpeg.exe` and `ffprobe.exe` installed together on the system PATH.
+It converts the requested video locally to a preview up to 720p while
+you watch. It leaves the downloaded video at its original quality.
+
+## Move or delete a transfer
+
+In **Transfers**, Ctrl-click to add or remove individual rows and Shift-click
+to select a range. On macOS you can also Command-click. Right-click a selected
+row to pause, resume, change priority, cancel, move or delete the selection.
+Each action applies to the selected transfers that support it. For example,
+**Resume** leaves running transfers alone. A group move uses one destination
+and a group deletion asks for confirmation once.
+
+Right-click a download in **Transfers** and choose **Set location…**. Choose
+the destination directory. Nova moves the files it saved, keeps their names
+and subfolders, and sends the rest of an unfinished download there. Paused
+downloads stay paused. For a folder download, use the top-level row.
+
+Choose **Delete…** to remove the transfer and stop any unfinished download.
+The confirmation keeps downloaded files by default. Check **Also permanently
+delete all files downloaded by this transfer** to remove those copies too.
+Nova checks the files before moving or deleting them and leaves unrelated
+files alone. Deleting a transfer also stops BitTorrent seeding for the files
+that transfer saved and frees unneeded seed copies. A partial folder download
+leaves the other members alone. Moving a transfer or clearing the history
+does not change seeding. Index entries stay in place.
+
+The CLI uses the file or folder path shown by `nova-cli history`. For example,
+move a completed download to an existing directory with
+`nova-cli history --move "/downloads/Album" --to "/archive"`. To remove its
+history entry and keep the files, run `nova-cli history --delete "/archive/Album"`.
+Add `--delete-files` to permanently delete the downloaded copies as well.
+
+## Download details
+
 Select a download in **Transfers** or **All files** to see its **Files** tab.
 Each file has a progress bar. Green blocks are downloaded, blue blocks are
 downloading and gray blocks are still waiting. Files that you never downloaded
@@ -8,6 +80,9 @@ have no bar.
 **Details** lists the transfer status, date, destination and file properties
 in separate rows when available. Right-click a row and choose **Copy value**
 to copy just that value, such as a file hash or destination path.
+In **Transfers**, right-click a searchable metadata value and choose
+**Search for this value**. Nova opens **All files** with that field and
+value in the search box. The results include matching entries across indexes.
 
 Right-click **Transfers** in the left sidebar and choose **Pause all transfers**,
 or use the same button in the Transfers toolbar.
@@ -26,11 +101,16 @@ it before starting a download or while it runs. Files of a torrent with the same
 priority download together.
 
 **Peers** shows the current download and upload speed of each peer.
+Sorting by **Speed** uses the sum of both rates. Live bridge connections use
+the bridge name, such as **BitTorrent**, in the **Peer ID** column. In
+`nova-cli peers` these rows include a `bridge` field. Connections to the same
+BitTorrent endpoint across torrents share one row with combined speeds.
+External clients that only hand Nova a file do not report their remote peers.
 
-Everything peers send each other is encrypted with temporary keys, on the local
+Nova peers encrypt their traffic with temporary keys, on the local
 network too, and both sides prove their peer IDs. Announcements on the local
-network are not encrypted. Anyone with a public index ID can
-download the index.
+network are not encrypted. Anyone with a public index ID can download the
+index. Each bridge uses its own protocol.
 
 ## Compression
 
@@ -41,7 +121,7 @@ text and tables arrive two to six times as fast. Files that are compressed
 already, such as photos and video, go out as they are, and so does everything on a line
 that is faster than the compression.
 
-Records and small files travel by the hundred, so opening an index with
+Metadata entries and small files travel by the hundred, so opening an index with
 thousands of entries takes seconds even when its peers are far away.
 
 Speeds and limits count the bytes on the line, so a file can finish sooner than its

@@ -133,6 +133,7 @@ async fn public_discovery_circuit_upgrade_and_native_sync() {
     wait_for("DCUtR direct connection", || {
         reader.peers().iter().any(|p| p.id == target && !p.addr.contains("p2p-circuit"))
     });
+    assert_eq!(reader.other_libp2p_peers(), 1, "only the loopback hub is a non-Nova peer");
     let page = reader.search_mode(Some(&genesis.id), "input", 10, 0, crate::SearchMode::Distributed).unwrap();
     assert_eq!(page.hits.len(), 1);
     let hit = reader.file(&genesis.id, 1).unwrap();
@@ -146,6 +147,7 @@ async fn public_discovery_circuit_upgrade_and_native_sync() {
     wait_for("signed subscription update", || reader.followed().unwrap().iter().any(|k| k.version == updated.id));
     reader.set_private_peers_only(true).unwrap();
     assert!(reader.peers().is_empty());
+    assert_eq!(reader.other_libp2p_peers(), 0);
     assert!(internet.lookup(&hash(&version.id), &[], None).is_empty());
     assert!(internet.open(peers[0]).is_err());
     // Joining with no index or invite must also find an online Nova node.

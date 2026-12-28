@@ -42,9 +42,12 @@ impl Value {
     }
 }
 
+pub(crate) fn prefix(bytes: &[u8]) -> Result<(Value, usize), String> {
+    decode_at(bytes, 0, 0, &mut 1_000_000)
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Value, String> {
-    let mut remaining = 1_000_000;
-    let (value, end) = decode_at(bytes, 0, 0, &mut remaining)?;
+    let (value, end) = prefix(bytes)?;
     if end != bytes.len() {
         return Err("trailing bytes after the bencoded value".into());
     }

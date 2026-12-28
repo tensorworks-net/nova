@@ -20,7 +20,7 @@ pub(crate) enum Way {
 pub(crate) struct Meter(Mutex<VecDeque<(Instant, u64)>>);
 
 impl Meter {
-    fn add(&self, bytes: usize) {
+    pub(crate) fn add(&self, bytes: usize) {
         self.add_at(Instant::now(), bytes as u64);
     }
 
@@ -36,7 +36,7 @@ impl Meter {
     }
 
     /// Bytes per second.
-    fn rate_at(&self, now: Instant) -> u64 {
+    pub(crate) fn rate_at(&self, now: Instant) -> u64 {
         let steps = self.0.lock().unwrap();
         let recent = || steps.iter().filter(|(at, _)| now.saturating_duration_since(*at) < WINDOW);
         let Some((first, _)) = recent().next() else { return 0 };
@@ -48,9 +48,64 @@ impl Meter {
 
 /// The meters of all peers of a profile.
 #[derive(Default)]
-pub(crate) struct Traffic(Mutex<HashMap<(Id, Way), Arc<Meter>>>);
+pub(crate) struct Traffic(Mutex<HashMap<(Id, Way), Arc<Meter>>>, Mutex<Vec<std::sync::Weak<BridgePeer>>>);
+
+pub(crate) struct BridgePeer {
+    bridge: &'static str,
+    address: String,
+    down: Meter,
+}
+
+impl BridgePeer {
+    pub fn received(&self, n: usize) {
+        self.down.add(n);
+    }
+}
+
+/// Keep untrusted user agents short and on a single line in reports and native controls.
+pub(crate) fn client_name(agent: &str) -> Option<String> {
+    let name: String = agent.chars().take(80).filter(|c| !c.is_control()).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+impl Peer {
+    pub(crate) fn from_bridge(bridge: &'static str, addr: String) -> Self {
+        Self {
+            bridge: Some(bridge),
+            client: "Unknown".into(),
+            id: crate::extensions::info(bridge).map_or(bridge, |b| b.name.trim_end_matches(" bridge")).to_owned(),
+            addr,
+            block_port: 0,
+            last_seen_secs: 0,
+            rtt_ms: None,
+            download_rate: 0,
+            upload_rate: 0,
+        }
+    }
+}
 
 impl Traffic {
+    // Dropping the connection also drops its registration, including on errors.
+    pub fn bridge(&self, bridge: &'static str, address: String) -> Arc<BridgePeer> {
+        let peer = Arc::new(BridgePeer { bridge, address, down: Default::default() });
+        let mut live = self.1.lock().unwrap();
+        live.retain(|p| p.strong_count() > 0);
+        live.push(Arc::downgrade(&peer));
+        peer
+    }
+
+    fn bridge_peers(&self) -> Vec<Peer> {
+        let mut peers = std::collections::BTreeMap::new();
+        for p in self.1.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade) {
+            let peer = peers
+                .entry((p.bridge, p.address.clone()))
+                .or_insert_with(|| Peer::from_bridge(p.bridge, p.address.clone()));
+            peer.download_rate += p.down.rate_at(Instant::now());
+        }
+        peers.into_values().collect()
+    }
+
     pub fn meter(&self, peer: Id, way: Way) -> Arc<Meter> {
         let mut all = self.0.lock().unwrap();
         if all.len() >= 256 && !all.contains_key(&(peer, way)) {
@@ -100,14 +155,16 @@ impl Flow<'_> {
 impl Nova {
     /// Whether the first peers were heard but not checked yet, as happens at first on a line with a long delay.
     pub fn is_meeting_peers(&self) -> bool {
-        self.network.as_ref().is_some_and(|n| n.discovery.meeting()) && self.peers().is_empty()
+        self.network.as_ref().is_some_and(|n| n.discovery.meeting() && n.discovery.peers().is_empty())
     }
 
     /// The peers that are online, with what moves to and from each of them.
     pub fn peers(&self) -> Vec<Peer> {
-        let Some(network) = &self.network else { return vec![] };
-        let mut peers = network.discovery.peers();
-        Limits::of(&self.profile).traffic.measure(&mut peers);
+        let mut peers = self.network.as_ref().map(|n| n.discovery.peers()).unwrap_or_default();
+        let limits = Limits::of(&self.profile);
+        limits.traffic.measure(&mut peers);
+        peers.extend(limits.traffic.bridge_peers());
+        peers.extend(crate::torrent::activity::connected(&self.profile).unwrap_or_default());
         peers
     }
 }
@@ -136,6 +193,8 @@ mod tests {
     fn every_peer_has_its_own_rates() {
         let traffic = Traffic::default();
         let peer = |n: u8| Peer {
+            bridge: None,
+            client: "Nova".into(),
             id: hex::encode([n; 32]),
             addr: "10.0.0.1:5".into(),
             block_port: 1,

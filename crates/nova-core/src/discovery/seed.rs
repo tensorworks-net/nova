@@ -10,6 +10,8 @@ pub struct DiscoveryConfig {
     pub no_internet: bool,
     #[cfg(test)]
     pub(crate) test_network: Option<libp2p::Multiaddr>,
+    #[cfg(test)]
+    pub(crate) test_router: Option<SocketAddr>,
     pub seed_port: u16,
     pub bootstrap: Vec<SocketAddrV4>,
 }

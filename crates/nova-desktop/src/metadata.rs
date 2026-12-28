@@ -358,11 +358,31 @@ pub fn types(rows: &[Entry]) -> Result<Schema, String> {
 
 pub const FIELD_COLUMNS: [&str; 2] = ["Property", "Value"];
 
+/// The exact RDF statement stays independent of the display label and any version notes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Export {
+    Full,
+    Key(String),
+    Link { subject: String, predicate: String, object: String },
+}
+
+impl Export {
+    pub fn jsonld(&self, node: &nova_core::Nova, hit: &nova_core::Hit) -> Result<String, String> {
+        match self {
+            Self::Full => node.entry_jsonld(hit, None),
+            Self::Key(key) => node.entry_jsonld(hit, Some(key)),
+            Self::Link { subject, predicate, object } => {
+                let value = serde_json::json!([{"@id":subject,(predicate):[{"@id":object}]}]);
+                serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
 /// A row of the table that shows metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
-    /// Original top-level key before display names or nested paths are applied.
-    pub key: Option<String>,
+    pub export: Option<Export>,
     pub name: String,
     pub property: String,
     pub value: String,
@@ -399,7 +419,14 @@ impl Act {
 
 impl Shown {
     pub fn field(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { key: None, name: name.into(), value: value.into(), property: String::new(), query: None, urls: vec![] }
+        Self {
+            export: None,
+            name: name.into(),
+            value: value.into(),
+            property: String::new(),
+            query: None,
+            urls: vec![],
+        }
     }
 
     /// The one Nova address that this value is.
@@ -416,14 +443,24 @@ impl Shown {
         let open = self.link().map(|_| Act::Open);
         let url = (!self.urls.is_empty()).then_some(Act::CopyUrl);
         let search = self.query.is_some().then_some(Act::Search);
-        let json = self.key.as_ref().map(|_| [Act::Relationship(selection), Act::FullMetadata(selection)]);
+        let relationship =
+            matches!(self.export, Some(Export::Link { .. } | Export::Key(_))).then_some(Act::Relationship(selection));
+        let full = self.export.is_some().then_some(Act::FullMetadata(selection));
         open.into_iter()
             .chain(search)
             .chain([Act::Copy])
             .chain(url)
-            .chain(json.into_iter().flatten())
+            .chain(relationship)
+            .chain(full)
             .chain(own.then_some(Act::Edit))
             .collect()
+    }
+
+    pub fn relationship(&self, selection: u64) -> crate::controller::Event {
+        crate::controller::Event::CopyMetadata(
+            selection,
+            self.export.clone().expect("relationship menu requires a property"),
+        )
     }
 
     /// What a double click does.
@@ -482,7 +519,7 @@ pub fn shown(file: &FileEntry) -> Vec<Shown> {
         let texts = items.iter().map(|v| plain(v)).collect::<Option<Vec<_>>>().filter(|t| !t.is_empty());
         let query = texts.as_ref().and_then(|_| query(file, &name, &items));
         out.push(Shown {
-            key: Some(root.into()),
+            export: Some(Export::Key(root.into())),
             name,
             property: String::new(),
             value: texts.map_or_else(|| value.to_string(), |t| t.join(", ")),
@@ -550,26 +587,48 @@ fn name_references(file: &FileEntry, labels: &BTreeMap<String, String>, fields: 
     }
 }
 
-fn related_rows(links: nova_core::semantic::Relations) -> Vec<Shown> {
-    let mut rows = vec![Shown::field("Subject", links.subject)];
-    for (predicate, value) in links.outgoing {
-        let mut row = Shown::field(format!("→ {predicate}"), value);
-        if let Some(label) = links.labels.get(&row.value) {
-            let note = links
-                .snapshots
-                .get(&row.value)
-                .map(|s| match s.removed_in {
-                    Some(n) => format!("  ·  Removed in version {n}  ·  Last seen in version {}", s.seq),
-                    None => format!("  ·  Version {}", s.seq),
-                })
-                .unwrap_or_default();
-            row.urls.push(std::mem::replace(&mut row.value, format!("{label}{note}")));
-        }
+fn reference_title(url: &str) -> String {
+    if let Some((id, entry)) = nova_core::parse_url(url) {
+        let index = format!("Index {}…", &id[..8]);
+        return entry.map_or_else(|| index.clone(), |n| format!("Entry {n}  ·  {index}"));
+    }
+    if let Some((version, n)) = nova_core::parse_version_url(url) {
+        return format!("Entry {n}  ·  Version {}…", &version[..8]);
+    }
+    if let Some(id) =
+        url.strip_prefix("nova:version:").filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return format!("Version {}…", &id[..8]);
+    }
+    url.to_string()
+}
+
+fn related_rows(links: semantic::Relations<semantic::Property>, title: &str) -> Vec<Shown> {
+    let mut subject = Shown::field("This entry", title);
+    subject.urls.push(links.subject.clone());
+    subject.export = Some(Export::Full);
+    let mut rows = vec![subject];
+    for (predicate, target) in links.outgoing {
+        let name = links.labels.get(&target).cloned().unwrap_or_else(|| reference_title(&target));
+        let note = links
+            .snapshots
+            .get(&target)
+            .map(|s| match s.removed_in {
+                Some(n) => format!("  ·  Removed in version {n}  ·  Last seen in version {}", s.seq),
+                None => format!("  ·  Version {}", s.seq),
+            })
+            .unwrap_or_default();
+        let mut row = Shown::field(predicate.display_name(), format!("{name}{note}"));
+        row.property = predicate.iri.clone();
+        row.urls.push(target.clone());
+        row.export = Some(Export::Link { subject: links.subject.clone(), predicate: predicate.iri, object: target });
         rows.push(row);
     }
     for (predicate, name, from) in links.incoming {
-        let mut row = Shown::field(format!("← {predicate}"), name);
-        row.urls.push(from);
+        let mut row = Shown::field("Referenced by", format!("{name}  ·  {}", predicate.display_name()));
+        row.property = predicate.iri.clone();
+        row.urls.push(from.clone());
+        row.export = Some(Export::Link { subject: from, predicate: predicate.iri, object: links.subject.clone() });
         rows.push(row);
     }
     if rows.len() == 1 {
@@ -603,11 +662,18 @@ pub fn reader(
             // The table does not wait for the links to this entry, which take longer to find.
             let mut labels = node.reference_labels(hit.file.fields.values().flat_map(texts)).unwrap_or_default();
             bus.send(Event::Relationships(id, None, named(&labels)));
-            let rows = match node.related(&hit) {
+            let rows = match node.related_named(&hit) {
                 Err(e) => vec![Shown::field("Error", e)],
-                Ok(links) => {
+                Ok(mut links) => {
                     labels.extend(links.labels.clone());
-                    related_rows(links)
+                    links.labels = labels.clone();
+                    if let Some(index) = hit.file.index() {
+                        links
+                            .labels
+                            .entry(nova_core::url(&index.index_id, None))
+                            .or_insert_with(|| hit.file.name.clone());
+                    }
+                    related_rows(links, &format!("{}  ·  {}", hit.file.name, hit.index_name))
                 }
             };
             bus.send(Event::Relationships(id, Some(rows), named(&labels)));
@@ -639,20 +705,31 @@ mod tests {
             snapshots: BTreeMap::new(),
             partial: false,
         };
-        assert_eq!(related_rows(links.clone())[1].value, "No local links found");
-        links.outgoing = vec![("author".into(), url(2)), ("collection".into(), url(3))];
-        links.incoming = vec![("track".into(), "Album".into(), url(4))];
+        assert_eq!(related_rows(links.clone(), "Song")[1].value, "No local links found");
+        let property = |iri: &str| semantic::Property { iri: semantic::expand(iri), ..Default::default() };
+        links.outgoing = vec![(property("schema:author"), url(2)), (property("schema:inAlbum"), url(3))];
+        links.incoming = vec![(property("schema:track"), "Album".into(), url(4))];
         links.labels.insert(url(2), "Mara".into());
         links.snapshots.insert(url(2), ReferenceVersion { url: url(2), seq: 5, removed_in: Some(6) });
         links.partial = true;
-        let rows = related_rows(links);
-        assert_eq!(rows[0].value, url(1));
-        assert_eq!(rows[1].name, "→ author");
+        let rows = related_rows(links, "Song");
+        assert_eq!(rows[0].value, "Song");
+        assert_eq!(rows[0].link(), Some(url(1).as_str()));
+        assert_eq!(rows[1].name, "Author");
         assert_eq!(rows[1].value, "Mara  ·  Removed in version 6  ·  Last seen in version 5");
         assert_eq!(rows[1].link(), Some(url(2).as_str()));
-        assert_eq!(rows[1].acts(false, 5), [Act::Open, Act::Copy, Act::CopyUrl]);
-        assert_eq!(rows[2].value, url(3));
-        assert_eq!(rows[3].name, "← track");
+        assert_eq!(
+            rows[1].acts(false, 5),
+            [Act::Open, Act::Copy, Act::CopyUrl, Act::Relationship(5), Act::FullMetadata(5)]
+        );
+        assert_eq!(rows[2].name, "In Album");
+        assert_eq!(rows[2].value, "Entry 3  ·  Index abababab…");
+        assert_eq!(rows[3].name, "Referenced by");
+        assert_eq!(rows[3].value, "Album  ·  Track");
+        assert_eq!(
+            rows[3].export,
+            Some(Export::Link { subject: url(4), predicate: "https://schema.org/track".into(), object: url(1) })
+        );
         assert_eq!(rows[3].link(), Some(url(4).as_str()));
         assert!(rows[4].value.contains("100 backlinks"));
     }
@@ -812,7 +889,7 @@ mod tests {
         ] {
             assert_eq!((of(name).value.as_str(), of(name).query.as_deref()), (value, query), "{name}");
         }
-        assert_eq!(of("cover.artist").key.as_deref(), Some("cover"));
+        assert_eq!(of("cover.artist").export, Some(Export::Key("cover".into())));
         assert_eq!(of("quote").query, None);
         assert_eq!(of("lines").line(), "a b");
         assert_eq!(of("none").acts(true, 5), [Act::Copy, Act::Relationship(5), Act::FullMetadata(5), Act::Edit]);

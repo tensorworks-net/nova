@@ -18,6 +18,8 @@
           </Component>
           <Component Id="CommandLine">
             <File Source="$(Payload)\nova-cli.exe" KeyPath="yes" />
+            <Environment Id="NovaCliPath" Name="Path" Value="[INSTALLFOLDER]"
+                         Action="set" Part="last" System="yes" Permanent="no" />
           </Component>
           <Component Id="License">
             <File Source="$(Payload)\LICENSE" KeyPath="yes" />

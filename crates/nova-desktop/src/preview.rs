@@ -4,6 +4,8 @@ mod gate;
 mod library;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(windows)]
+mod video;
 
 use flow::Flow;
 pub use gate::Gate;
@@ -133,6 +135,8 @@ impl Reply {
 
 /// One file or folder that is open in a preview.
 pub struct Session {
+    #[cfg(windows)]
+    decoder: video::Decoder,
     handler: Handler,
     node: Arc<Nova>,
     hit: Hit,
@@ -186,6 +190,8 @@ impl Session {
         }
         let access = if handler.is_built_in() { Access::FullScreen.bit() } else { 0 };
         let session = Session {
+            #[cfg(windows)]
+            decoder: Default::default(),
             handler,
             node,
             hit,
@@ -258,6 +264,8 @@ impl Session {
     /// End all reads. The page is gone.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        #[cfg(windows)]
+        self.decoder.close();
         for contents in self.open.lock().unwrap().values() {
             contents.close();
         }

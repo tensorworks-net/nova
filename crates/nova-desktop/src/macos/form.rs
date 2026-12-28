@@ -1,7 +1,7 @@
 //! The controls of a form, in a window or on a page.
 use super::kit::*;
 use super::table::{Cell, Hooks, Key, Lead, Look, Table, LIST};
-use crate::controller::{read_height, Field, Grid};
+use crate::controller::{read_height, Editor, Field, Grid};
 use crate::detail::Check;
 use crate::limit::Limit;
 use crate::view::Action;
@@ -117,7 +117,6 @@ fn fixed_box(text: &str) -> Retained<NSTextField> {
     field.setSelectable(true);
     field.setDrawsBackground(true);
     field.setBackgroundColor(Some(&color(PAGE)));
-    field.setToolTip(Some(&ns(text)));
     field
 }
 
@@ -412,8 +411,12 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                 }
                 read.push(value);
             }
-            Field::Check(name, on) => {
-                let check = check_box(name, *on);
+            Field::Check(name, active) | Field::Toggle(name, active) => {
+                let check = check_box(name, *active);
+                if matches!(field, Field::Toggle(..)) {
+                    let pressed = pressed.clone();
+                    on(&check, move || pressed());
+                }
                 area.addArrangedSubview(&check);
                 read.push(Box::new(move || is_on(&check).to_string()));
             }
@@ -430,13 +433,12 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                     let track = Area::new(None, None);
                     height(&track, crate::graph::METER_HEIGHT.into());
                     let segments = meter.segments(500);
-                    for ((_, end, ink), (name, _, count)) in segments.into_iter().zip(meter.0).rev() {
+                    for ((_, end, ink), (_, _, count)) in segments.into_iter().zip(meter.0).rev() {
                         if count == 0 {
                             continue;
                         }
                         let bar = Area::new(Some(rgb(ink)), None);
                         bar.setTranslatesAutoresizingMaskIntoConstraints(false);
-                        bar.setToolTip(Some(&ns(&format!("{name}: {count}"))));
                         track.addSubview(&bar);
                         for limit in [
                             bar.topAnchor().constraintEqualToAnchor(&track.topAnchor()),
@@ -536,6 +538,35 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                     first = Some(view_of(&field));
                 }
                 read.push(Box::new(move || field.stringValue().to_string()));
+            }
+            Field::Heading(name) => {
+                add_wide(area, &label(name, 16., INK));
+                read.push(Box::new(String::new));
+            }
+            Field::Row(name, value, editor) => {
+                let row = line(8.);
+                let title = label(name, TEXT, INK);
+                width(&title, 295.);
+                row.addArrangedSubview(&title);
+                if let Editor::Choice(items) = editor {
+                    let popup = popup(items.iter().cloned(), items.iter().position(|s| s == value).unwrap_or_default());
+                    row.addArrangedSubview(&popup);
+                    let items = items.clone();
+                    read.push(Box::new(move || items.get(chosen(&popup)).cloned().unwrap_or_default()));
+                } else {
+                    let field = if matches!(editor, Editor::Password) {
+                        let secret = NSSecureTextField::new(main());
+                        dress(&secret);
+                        secret.setStringValue(&ns(value));
+                        Retained::into_super(secret)
+                    } else {
+                        text_box(value)
+                    };
+                    field.setAccessibilityLabel(Some(&ns(name)));
+                    row.addArrangedSubview(&field);
+                    read.push(Box::new(move || field.stringValue().to_string()));
+                }
+                add_wide(area, &row);
             }
             Field::Text(name, _) | Field::Secret(name) => {
                 name_of(name);

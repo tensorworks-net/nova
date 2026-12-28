@@ -98,17 +98,22 @@ combobox.values { -GtkComboBox-appears-as-list: 1; }
 #form .filter-header { background: #e8eef7; color: #283e5b; border-bottom: 1px solid #bfccde; }
 #form .filter-header label { padding: 6px 10px; }
 #form .filter-header label:not(:last-child) { border-right: 1px solid #cbd7e6; }
-#form .filter-row { background: white; border-bottom: 1px solid #d8e1ed; }
-#form .filter-row combobox:first-child, #form .filter-row .condition { border-right: 1px solid #d8e1ed; }
-#form .filter-row entry:not(.fixed), #form .filter-row button {
+#form .filter-grid { background: white; }
+#form .filter-grid > * { border-bottom: 1px solid #d8e1ed; }
+#form .filter-grid > button.remove { border-left: 1px solid #d8e1ed; border-bottom: 1px solid #d8e1ed; }
+#form .filter-grid > entry.field-name:not(.fixed) { border-right: 1px solid #d8e1ed; border-bottom: 1px solid #d8e1ed; }
+#form .field-choices button, popover.field-choices button { border: none; border-radius: 0; }
+#form .field-choices button.current, popover.field-choices button.current { background: #dceaff; color: #12357f; }
+#form .filter-grid .condition { border-right: 1px solid #d8e1ed; }
+#form .filter-grid entry:not(.fixed), #form .filter-grid button {
     border: none; border-radius: 0; background: transparent; min-height: 35px; padding: 0 10px;
 }
-#form .filter-row combobox entry:not(.fixed) { padding-right: 0; }
-#form .filter-row button arrow { min-width: 12px; min-height: 12px; color: #586a82; }
-#form .filter-row button.remove { min-width: 16px; color: #586a82; font-size: 13pt; }
-#form .filter-row entry:hover, #form .filter-row button:hover { background: #f2f6fe; }
-#form .filter-row entry:focus, #form .filter-row button:focus { background: #f2f6fe; box-shadow: inset 0 0 0 1px #285ad4; }
-#form .filter-row button.remove:hover { color: #ad253a; background: #fff1f2; }
+#form .filter-grid combobox entry:not(.fixed) { padding-right: 0; }
+#form .filter-grid button arrow { min-width: 12px; min-height: 12px; color: #586a82; }
+#form .filter-grid button.remove { min-width: 16px; color: #586a82; font-size: 13pt; }
+#form .filter-grid entry:hover, #form .filter-grid button:hover { background: #f2f6fe; }
+#form .filter-grid entry:focus, #form .filter-grid button:focus { background: #f2f6fe; box-shadow: inset 0 0 0 1px #285ad4; }
+#form .filter-grid button.remove:hover { color: #ad253a; background: #fff1f2; }
 #form .filter-footer { padding: 7px 10px; background: #f5f7fb; }
 #form .filter-footer button { color: #2051bd; min-height: 21px; }
 
@@ -117,3 +122,11 @@ combobox.values { -GtkComboBox-appears-as-list: 1; }
 #index-keys .key-actions { padding: 8px; background: #f5f7fb; border-top: 1px solid #d8e1ed; }
 #index-keys .key-actions combobox button:not(:disabled) { color: #2051bd; }
 #nova .key-warning { color: #b42332; }
+
+@binding-set nova-word-navigation {
+    bind "<Alt>Left" { "move-cursor" (words, -1, 0) };
+    bind "<Alt>Right" { "move-cursor" (words, 1, 0) };
+    bind "<Alt><Shift>Left" { "move-cursor" (words, -1, 1) };
+    bind "<Alt><Shift>Right" { "move-cursor" (words, 1, 1) };
+}
+entry, textview { -gtk-key-bindings: nova-word-navigation; }

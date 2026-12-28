@@ -3,11 +3,47 @@ use crate::metadata::{Entry, Pick, Picks, ANSWERS};
 use nova_core::query::{bytes, is_date, tokens, FieldType, Query, Schema};
 use nova_core::semantic::{expand, is_iri, PREFIXES};
 use nova_core::SearchField;
+use std::collections::HashSet;
 
 pub const KEYWORDS_HINT: &str = "Enter keywords or a query (optional)";
 pub const FIELD_HINT: &str = "Choose or type a field";
 pub const VALUE_HINT: &str = "Choose or type a value";
 pub const NOTE: &str = "All filters must match. Blank values are ignored.";
+
+/// Fold the catalogue once per dialog, keeping original indices for selection.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct FieldNames {
+    names: Vec<(String, String)>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl FieldNames {
+    pub fn new(picks: &Picks) -> Self {
+        Self { names: picks.options().iter().map(|p| (p.label.to_lowercase(), p.key.to_lowercase())).collect() }
+    }
+
+    pub fn matches(&self, text: &str) -> Vec<usize> {
+        let query = text.trim().to_lowercase();
+        if query.is_empty() {
+            return (0..self.names.len()).collect();
+        }
+        let mut hits = Vec::new();
+        let mut prefixes = Vec::new();
+        let mut others = Vec::new();
+        for (i, (label, key)) in self.names.iter().enumerate() {
+            if *label == query || *key == query {
+                hits.push(i);
+            } else if label.starts_with(&query) || key.starts_with(&query) {
+                prefixes.push(i);
+            } else if label.contains(&query) || key.contains(&query) {
+                others.push(i);
+            }
+        }
+        hits.append(&mut prefixes);
+        hits.append(&mut others);
+        hits
+    }
+}
 
 /// Typing a field's query key offers the same choices as picking its display name.
 pub fn typed_field(picks: &Picks, text: &str) -> Option<usize> {
@@ -81,6 +117,7 @@ pub fn picks(fields: Vec<SearchField>) -> Picks {
     };
     let mut all =
         vec![of("Name", "name", Takes::Text), of("Size", "size", Takes::Size), of("Added", "added_at", Takes::Date)];
+    let mut labels: HashSet<_> = all.iter().map(|p| p.label.to_lowercase()).collect();
     for field in fields {
         let takes = match field.kind {
             FieldType::Text | FieldType::Keyword => Takes::Text,
@@ -90,12 +127,18 @@ pub fn picks(fields: Vec<SearchField>) -> Picks {
             FieldType::Boolean => Takes::Answer,
         };
         // What is picked is known by its label.
-        let twin = |label: &str| all.iter().any(|p: &Pick| p.label.to_lowercase() == label.to_lowercase());
-        let label = if twin(&field.label) { format!("{} ({})", field.label, field.key) } else { field.label };
-        let mut values: Vec<(String, String)> = vec![];
-        for (value, label) in field.values {
-            let twin = value != label && values.iter().any(|(_, l)| *l == label);
-            let label = if twin { format!("{label} ({value})") } else { label };
+        let mut label = field.label;
+        if !labels.insert(label.to_lowercase()) {
+            label = format!("{} ({})", label, field.key);
+            labels.insert(label.to_lowercase());
+        }
+        let mut values = Vec::with_capacity(field.values.len());
+        let mut seen = HashSet::new();
+        for (value, mut label) in field.values {
+            if value != label && seen.contains(&label) {
+                label = format!("{label} ({value})");
+            }
+            seen.insert(label.clone());
             values.push((value, label));
         }
         // A value from the list is a whole one.

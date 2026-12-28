@@ -190,7 +190,7 @@ impl Preview {
             let button = gtk::Button::with_label(text);
             press_button(&button);
             button.set_valign(gtk::Align::Start);
-            button.set_tooltip_text(Some(name));
+            accessible_name(&button, name);
             button
         };
         let (options, close) = (button("⋯", "Preview options"), button("×", "Close preview"));
@@ -420,7 +420,6 @@ impl Preview {
     fn head(&self) {
         if let Some(session) = self.gate.get().and_then(Gate::session) {
             self.title.set_text(session.title());
-            self.title.set_tooltip_text(Some(session.title()));
             self.status.set_text(&session.status());
         }
     }

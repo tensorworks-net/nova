@@ -1,3 +1,7 @@
+mod edit;
+pub(crate) use edit::migrate_partial;
+pub use edit::{TransferChange, TransferTarget};
+
 use crate::{
     access::Reader,
     entry::Source,
@@ -7,7 +11,7 @@ use crate::{
     lanes::{Event, Lanes},
     parse_hash,
     queue::{Patience, Queued},
-    torrent, BlockMap, DownloadLocation, FetchOutcome, FileEntry, Hit, Nova, BITTORRENT, SEED,
+    torrent, BlockMap, DownloadLocation, FetchOutcome, FileEntry, Hit, Nova, BITTORRENT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -77,7 +81,7 @@ pub struct Transfer {
 }
 
 /// A finished transfer by its row, or a folder download by its ID.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Past {
     File(i64),
     Folder(i64),
@@ -95,7 +99,7 @@ pub struct PastFolder {
     pub entry: Option<Hit>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FolderProgress {
     pub id: i64,
     pub name: String,
@@ -132,6 +136,12 @@ pub struct Progress {
     pub count: usize,
     pub folder: Option<FolderProgress>,
     pub blocks: Option<BlockMap>,
+}
+
+struct Retrieved {
+    root: Hash,
+    path: PathBuf,
+    partial: bool,
 }
 
 impl Nova {
@@ -243,8 +253,8 @@ impl Nova {
         // Take the write lock before reading the schema for any DDL.
         let initialized = db
             .query_row(
-                "SELECT count(*) = 6 FROM sqlite_master WHERE name IN
-                 ('history','download_blocks','saved_files','forget_blocks','folders','queue')",
+                "SELECT count(*) = 8 FROM sqlite_master WHERE name IN
+                 ('history','download_blocks','saved_files','forget_blocks','folders','queue','transfer_outputs','torrent_partials')",
                 [],
                 |r| r.get::<_, bool>(0),
             )
@@ -264,9 +274,21 @@ impl Nova {
                 CREATE TRIGGER IF NOT EXISTS forget_blocks AFTER DELETE ON history BEGIN
                     DELETE FROM download_blocks WHERE transfer = OLD.rowid;
                 END;
+                CREATE TABLE IF NOT EXISTS transfer_outputs (
+                    transfer INTEGER PRIMARY KEY, job INTEGER NOT NULL, digest TEXT
+                );
+                CREATE INDEX IF NOT EXISTS output_job ON transfer_outputs(job);
+                CREATE TRIGGER IF NOT EXISTS forget_output AFTER DELETE ON history BEGIN
+                    DELETE FROM transfer_outputs WHERE transfer = OLD.rowid;
+                END;
                 CREATE TABLE IF NOT EXISTS folders (
                     id INTEGER PRIMARY KEY, name TEXT, path TEXT, size INTEGER, kept INTEGER, last INTEGER
                 );
+                CREATE TABLE IF NOT EXISTS torrent_partials (
+                    hash BLOB NOT NULL, number INTEGER NOT NULL, job INTEGER NOT NULL,
+                    base TEXT NOT NULL, relative TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(hash,number)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS partial_job ON torrent_partials(job);
                 CREATE TABLE IF NOT EXISTS queue (
                     id INTEGER NOT NULL UNIQUE, entry TEXT NOT NULL, paths TEXT NOT NULL, folder TEXT, state TEXT NOT NULL
                 );
@@ -287,13 +309,13 @@ impl Nova {
         via: &str,
         size: u64,
         saved: Result<Option<&Path>, &String>,
-        from: Option<(&FileEntry, &Hit)>,
+        from: Option<(&FileEntry, &Hit, i64, Option<Hash>)>,
         folder: Option<&FolderTransfer>,
         blocks: Option<&BlockMap>,
     ) {
         let (saved_file, error) = (saved.ok().flatten(), saved.err());
-        let key = from.map(|(file, hit)| file.download_key(&hit.index_id));
-        let entry = from.and_then(|(_, hit)| serde_json::to_string(hit).ok());
+        let key = from.map(|(file, hit, ..)| file.download_key(&hit.index_id));
+        let entry = from.and_then(|(_, hit, ..)| serde_json::to_string(hit).ok());
         // A history error must not trigger a second transfer.
         if let Err(e) = self.history_db().and_then(|mut db| {
             let tx = db.transaction().map_err(crate::protocol::err)?;
@@ -320,6 +342,15 @@ impl Nova {
             )
             .map_err(|e| e.to_string())?;
             let row = tx.last_insert_rowid();
+            // A cancellation can race the final save. Identify the exact attempt, even
+            // when the same entry was downloaded before or to a different directory.
+            if let Some((_, _, job, digest)) = from {
+                tx.execute(
+                    "INSERT INTO transfer_outputs(transfer,job,digest) VALUES (?,?,?)",
+                    params![row, job, digest.map(hex::encode)],
+                )
+                .map_err(crate::protocol::err)?;
+            }
             if let Some(f) = folder {
                 let path = std::path::absolute(&f.path).unwrap_or_else(|_| f.path.clone());
                 tx.execute(
@@ -332,7 +363,7 @@ impl Nova {
                         f.size as i64,
                         f.kept as i64,
                         row,
-                        from.map(|(_, hit)| hit.file.download_key(&hit.index_id)),
+                        from.map(|(_, hit, ..)| hit.file.download_key(&hit.index_id)),
                         entry
                     ],
                 )
@@ -763,9 +794,19 @@ impl Nova {
                     blocks,
                 });
             };
-            small.fetch(i, &rows, &kept, &pending, &attempt);
             let version = hit.version.as_deref().and_then(parse_hash);
-            let party = Party { shoal: &shoal, row: i, rows: &rows, kept: &kept, pending: &pending, beside };
+            let party = Party {
+                destination: &dir,
+                root: &root,
+                job: item.id,
+                shoal: &shoal,
+                row: i,
+                rows: &rows,
+                kept: &kept,
+                pending: &pending,
+                beside,
+            };
+            small.fetch(&party, &attempt);
             let stored = match node.retrieve(file, version, &mut batch, &party, &attempt, &mut report) {
                 Ok(None) => {
                     pending.insert(i);
@@ -782,8 +823,37 @@ impl Nova {
                 }
                 Err(e) => Err(e),
             };
+            let mut digest = None;
             let result = stored
-                .and_then(|stored| place_download(&dir, &folder, file, &reader, &stored, &attempt))
+                .and_then(|stored| {
+                    let hash = stored.root;
+                    digest = Some(file.plain.as_deref().and_then(parse_hash).unwrap_or(hash));
+                    crate::seeding::remember(&node.dir, [(hash, file.size)])?;
+                    let path = place_download(&dir, &folder, file, &reader, &stored, &attempt)?;
+                    if file.plain.is_none() {
+                        node.files.track(&hash, &path).map_err(crate::protocol::err)?;
+                        node.keep_torrent_file(file, &hash, &batch);
+                    } else if stored.partial {
+                        // Only ciphertext may back this root. Retain it on the
+                        // selected volume, separate from the decrypted output.
+                        use crate::protocol::err;
+                        let base = std::path::absolute(&dir).map_err(err)?;
+                        let seeds = crate::files::FileStore::published_in(&base).map_err(err)?;
+                        let seed = tempfile::Builder::new()
+                            .prefix("sealed-")
+                            .tempfile_in(seeds)
+                            .map_err(err)?
+                            .into_temp_path();
+                        fs::rename(&stored.path, &seed).map_err(err)?;
+                        node.files.track(&hash, &seed).map_err(err)?;
+                        seed.keep().map_err(err)?;
+                    }
+                    if file.root.is_some() {
+                        node.finish_reserved(&hash, -1);
+                        node.finish_reserved(&hash, -2);
+                    }
+                    Ok::<_, String>(path)
+                })
                 .map_err(|e| if cancel.is_cancelled() { DOWNLOAD_CANCELLED.into() } else { e });
             if result.is_err() && attempt.is_cancelled() && !cancel.is_cancelled() {
                 // Only committed ranges survive interruption.
@@ -807,7 +877,7 @@ impl Nova {
                 via,
                 file.size,
                 result.as_deref().map(Some),
-                Some((file, hit)),
+                Some((file, hit, item.id, digest)),
                 group.as_ref(),
                 last.as_ref(),
             );
@@ -847,14 +917,19 @@ impl Nova {
         Ok(crate::access::reader(&self.dir, mark.as_ref()))
     }
 
+    pub(crate) fn native_file(&self, hash: &Hash, number: i64) -> Option<PathBuf> {
+        edit::owned_partial(&self.history_db().ok()?, hash, number)
+    }
+
     fn retrieve_ranges(
         &self,
+        party: &Party,
         version: Option<crate::files::Hash>,
         root: &crate::files::Hash,
         size: u64,
         cancel: &DownloadCancel,
         mut progress: impl FnMut(u64, BlockMap) + Send,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Retrieved, String> {
         use crate::{files::RANGE_BYTES, protocol::err};
         use std::io::{Seek, Write};
         if size > crate::protocol::MAX_FILE_SIZE {
@@ -873,9 +948,9 @@ impl Nova {
                 return Err(DAMAGED.into());
             }
             progress(size, BlockMap::native(size, size));
-            return Ok(stored);
+            return Ok(Retrieved { root: *root, path: stored, partial: false });
         }
-        let tmp = stored.with_extension("download");
+        let tmp = party.native_partial(self, root, -1)?;
         let mut file =
             fs::File::options().read(true).write(true).create(true).truncate(false).open(&tmp).map_err(err)?;
         file.try_lock().map_err(|_| "Another download of this file is running")?;
@@ -914,10 +989,19 @@ impl Nova {
         lanes.run(start, |bytes| file.write_all(bytes).map_err(err))?;
         file.sync_all().map_err(err)?;
         drop(file);
-        self.files.finish_download(&tmp, root, cancel)
+        if self.native_file(root, -1).as_ref() != Some(&tmp) {
+            return Err("The partial file was replaced. Nova left it untouched.".into());
+        }
+        if let Err(error) = self.files.verify(&tmp, Some(root), Some(cancel)) {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                self.finish_reserved(root, -1);
+            }
+            return Err(err(error));
+        }
+        Ok(Retrieved { root: *root, path: tmp, partial: true })
     }
 
-    /// Get a file into the store. Returns none if others of this download are ready before it.
+    /// Verify a local file or destination partial. Other files may finish first.
     fn retrieve(
         &self,
         file: &FileEntry,
@@ -926,18 +1010,17 @@ impl Nova {
         party: &Party,
         cancel: &DownloadCancel,
         progress: &mut (dyn FnMut(&'static str, u64, Option<BlockMap>) + Send),
-    ) -> Result<Option<PathBuf>, String> {
+    ) -> Result<Option<Retrieved>, String> {
         let mut native_error = None;
         // The client may have most of it already.
         let begun = file.source.is_some() && batch.as_ref().is_some_and(|b| b.has_begun(file));
         let copy = self.torrent_copy(file);
         if let Some(hash) = file.root.as_ref().map(|r| parse_hash(r).ok_or("Invalid file root")).transpose()?.or(copy) {
             if !begun || self.files.has(&hash) {
-                match self.retrieve_ranges(version, &hash, file.size, cancel, |n, map| progress("Nova", n, Some(map))) {
-                    Ok(path) => {
-                        self.keep_torrent_file(file, &hash, batch);
-                        return Ok(Some(path));
-                    }
+                match self
+                    .retrieve_ranges(party, version, &hash, file.size, cancel, |n, map| progress("Nova", n, Some(map)))
+                {
+                    Ok(path) => return Ok(Some(path)),
                     // The torrent can replace a copy that was damaged.
                     Err(e) if copy.is_some() && e == DAMAGED => {
                         self.files.remove(&hash);
@@ -958,18 +1041,16 @@ impl Nova {
         if let Some(t) = source.torrent() {
             match self.retrieve_torrent(t, file, batch, party, cancel, progress) {
                 Ok(None) => return Ok(None),
-                Ok(Some(root)) => {
-                    self.keep_torrent_file(file, &root, batch);
-                    return Ok(Some(self.files.path(&root)));
-                }
+                Ok(Some(file)) => return Ok(Some(file)),
                 Err(e) => native_error = Some(e),
             }
         }
         check_cancel(cancel)?;
         if let Source::Usenet(m) | Source::Mirrors(m) = &source {
+            let root = file.root.as_deref().and_then(parse_hash).ok_or("Missing mirror root")?;
             if !m.links.is_empty() {
-                match self.restore_links(file, m, cancel, |label, n| progress(label, n, None)) {
-                    Ok(path) => return Ok(Some(path)),
+                match self.restore_links(file, m, party, cancel, |label, n| progress(label, n, None)) {
+                    Ok(path) => return Ok(Some(Retrieved { root, path, partial: true })),
                     Err(e) => native_error = Some(e),
                 }
                 check_cancel(cancel)?;
@@ -979,7 +1060,9 @@ impl Nova {
             }
             if extensions::is_enabled(self.directory(), source.extension()) {
                 progress("Usenet", 0, None);
-                return self.retrieve_usenet(file, m, version, cancel, |n| progress("Usenet", n, None)).map(Some);
+                return self
+                    .retrieve_usenet(file, m, version, party, cancel, |n| progress("Usenet", n, None))
+                    .map(|path| Some(Retrieved { root, path, partial: true }));
             }
             return Err(format!(
                 "{}. Enable the Usenet bridge to try the verified mirror.",
@@ -998,7 +1081,7 @@ impl Nova {
         party: &Party,
         cancel: &DownloadCancel,
         progress: &mut (dyn FnMut(&'static str, u64, Option<BlockMap>) + Send),
-    ) -> Result<Option<Hash>, String> {
+    ) -> Result<Option<Retrieved>, String> {
         let number = t.file()?;
         check_cancel(cancel)?;
         if !batch.as_ref().is_some_and(|b| b.has_begun(file)) {
@@ -1006,9 +1089,8 @@ impl Nova {
         }
         let download = torrent::pieces::Download::get(batch, self, t, cancel)?;
         if !download.has_begun(file) {
-            let next = || party.members(self, t).unwrap_or_default();
-            if let Some(root) = torrent::pieces::restore(self, download, t, file, &next, cancel, progress)? {
-                return Ok(Some(root));
+            if let Some((root, path)) = torrent::pieces::restore(self, download, t, file, party, cancel, progress)? {
+                return Ok(Some(Retrieved { root, path, partial: true }));
             }
         }
         if !extensions::is_enabled(&self.dir, BITTORRENT) {
@@ -1027,13 +1109,20 @@ impl Nova {
             None => {
                 progress("BitTorrent", 0, None);
                 let files = party.members(self, t)?;
-                let managed = runtime.block_on(self.bridge.join(&download.info, &download.full, files))?;
+                let managed = runtime.block_on(self.bridge.join(&download.info, &download.full, files, || {
+                    party.partials(self, t, &download.layout, Some(&download.info))
+                }))?;
                 party.shoal.selected(party.beside.clone());
                 managed
             }
         };
         let managed = &*download.managed.insert(managed);
+        let mut last_received = 0;
         let received = runtime.block_on(managed.receive(number, file.size, cancel, &mut |n, map, all| {
+            if let Some(slot) = &download.permit {
+                slot.received(n.saturating_sub(last_received));
+                last_received = n;
+            }
             party.shoal.update(&managed.selected(), all);
             progress("BitTorrent", n, map)
         }));
@@ -1052,15 +1141,20 @@ impl Nova {
             }
         };
         let expected = file.root.as_deref().and_then(parse_hash);
-        let root = match self.files.take(&fetched, expected.as_ref(), file.size, cancel) {
-            Ok(root) => root,
+        if managed.is_partial_path(number) && fetched.exists() && self.partial_file(t).as_ref() != Some(&fetched) {
+            return Err("The torrent partial was replaced. Nova left it untouched.".into());
+        }
+        let root = match self.files.verify(&fetched, expected.as_ref(), Some(cancel)) {
+            Ok((root, size)) if size == file.size => root,
+            Ok(_) => return Err("Torrent size differs from the signed file".into()),
             // Another download of the same torrent was faster.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let copy = || {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     self.torrent_copy(file)
                 };
-                std::iter::repeat_with(copy).take(50).flatten().next().ok_or_else(|| e.to_string())?
+                let root = std::iter::repeat_with(copy).take(50).flatten().next().ok_or_else(|| e.to_string())?;
+                return Ok(Some(Retrieved { root, path: self.files.path(&root), partial: false }));
             }
             Err(e) => return Err(e.to_string()),
         };
@@ -1068,7 +1162,7 @@ impl Nova {
             download.layout.remember(&self.dir, [(root, download.layout.interval(number, file.size)?)]);
         }
         let _ = fs::remove_file(torrent::pieces::staged(self, t, number));
-        Ok(Some(root))
+        Ok(Some(Retrieved { root, path: fetched, partial: true }))
     }
 
     /// Note which stored file belongs to a torrent, so that it can be seeded and is not downloaded again.
@@ -1077,6 +1171,7 @@ impl Nova {
         let Some((t, number)) = source.as_ref().and_then(Source::torrent).and_then(|t| Some((t, t.file?))) else {
             return;
         };
+        self.finish_partial(t, number);
         if let Some(managed) = batch.as_ref().and_then(|b| b.managed.as_ref()) {
             managed.took(number);
         }
@@ -1084,8 +1179,7 @@ impl Nova {
         if self.dir != self.profile || !on {
             return;
         }
-        let seed = extensions::option(&self.profile, BITTORRENT, SEED);
-        if let Err(e) = torrent::ledger::hold(&self.profile, t, number, root, file.size, seed) {
+        if let Err(e) = torrent::ledger::hold(&self.profile, t, number, root, file.size) {
             eprintln!("Seeding {}: {e}", file.name);
         }
     }
@@ -1172,7 +1266,10 @@ impl Shoal {
 const BESIDE: usize = 500;
 
 /// One file among those of its download.
-struct Party<'a> {
+pub(crate) struct Party<'a> {
+    pub(crate) destination: &'a Path,
+    root: &'a Path,
+    job: i64,
     shoal: &'a Shoal,
     row: usize,
     rows: &'a [FileEntry],
@@ -1183,7 +1280,7 @@ struct Party<'a> {
 
 impl Party<'_> {
     /// The files of a torrent that can be downloaded together with this one, which is the first.
-    fn members(&self, node: &Nova, t: &crate::entry::TorrentSource) -> Result<Vec<torrent::Member>, String> {
+    pub(crate) fn members(&self, node: &Nova, t: &crate::entry::TorrentSource) -> Result<Vec<torrent::Member>, String> {
         let held = torrent::ledger::held(&node.profile, &t.infohash, None);
         let has = |hash: &Hash, size: u64| node.files.size(hash).is_ok_and(|n| n == Some(size));
         let member = |&row: &usize| {
@@ -1216,21 +1313,27 @@ impl<'a> SmallFiles<'a> {
     }
 
     /// Store a file if it is small and preserved here or at a peer. Any failure is left to the download itself.
-    fn fetch(
-        &mut self,
-        i: usize,
-        rows: &[FileEntry],
-        kept: &[Option<PathBuf>],
-        pending: &BTreeSet<usize>,
-        cancel: &DownloadCancel,
-    ) {
+    fn fetch(&mut self, party: &Party, cancel: &DownloadCancel) {
+        let (i, rows, kept, pending) = (party.row, party.rows, party.kept, party.pending);
         let small = |i: usize| {
             let file = rows.get(i).filter(|f| f.size <= crate::net::SMALL && kept[i].is_none())?;
             Some((parse_hash(file.root.as_deref()?)?, file.size))
         };
         let Some((root, _)) = small(i).filter(|(root, _)| rows.len() > 1 && !self.node.files.has(root)) else { return };
-        if let Ok(Some(bytes)) = self.node.files.whole(&root) {
-            let _ = self.node.files.import_bytes(&bytes);
+        let save = |bytes: &[u8]| -> Result<(), String> {
+            use crate::protocol::err;
+            use std::io::Write;
+            if crate::files::hash_bytes(bytes) != root {
+                return Err(DAMAGED.into());
+            }
+            let path = party.native_partial(self.node, &root, -1)?;
+            let mut file = fs::File::options().write(true).open(path).map_err(err)?;
+            file.try_lock().map_err(err)?;
+            file.write_all(bytes).map_err(err)?;
+            file.set_len(bytes.len() as u64).map_err(err)
+        };
+        if let Ok(Some((_, bytes))) = self.node.files.whole(&root) {
+            let _ = save(&bytes);
             return;
         }
         if !self.source.expects(&root) {
@@ -1240,7 +1343,7 @@ impl<'a> SmallFiles<'a> {
         }
         self.source.cancel_with(cancel);
         if let Some(bytes) = self.source.ahead(&root) {
-            let _ = self.node.files.import_bytes(&bytes);
+            let _ = save(&bytes);
         }
     }
 }
@@ -1250,7 +1353,7 @@ fn place_download(
     folder: &Path,
     file: &FileEntry,
     reader: &Reader,
-    stored: &Path,
+    retrieved: &Retrieved,
     cancel: &DownloadCancel,
 ) -> Result<PathBuf, String> {
     check_cancel(cancel)?;
@@ -1264,20 +1367,31 @@ fn place_download(
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
     }
+    let stored = &retrieved.path;
+    let name = safe_file_name(&file.name);
+    if retrieved.partial && file.plain.is_none() && matches!(reader, Reader::Plain) {
+        let dest = unique_path(&dir, &name);
+        check_cancel(cancel)?;
+        edit::stage(stored, &dest)?;
+        if let Err(error) = fs::remove_file(stored) {
+            let _ = fs::remove_file(&dest);
+            return Err(error.to_string());
+        }
+        return Ok(dest);
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-    let mut source = crate::files::download_reader(stored, cancel).map_err(crate::protocol::err)?;
     // Decrypt only the destination copy.
     match (&file.plain, reader) {
         (None, Reader::Plain) => {
-            std::io::copy(&mut source, &mut tmp).map_err(|e| e.to_string())?;
+            crate::files::copy_download(stored, tmp.as_file_mut(), cancel).map_err(crate::protocol::err)?;
         }
         (Some(plain), Reader::Key(cipher)) => {
+            let source = crate::files::download_reader(stored, cancel).map_err(crate::protocol::err)?;
             cipher.open_file(&parse_hash(plain).ok_or("Bad file hash")?, source, &mut tmp)?;
         }
         (Some(_), Reader::Sealed) => return Err(crate::access::NO_KEY.into()),
         _ => return Err("File record does not match the index's encryption setting".into()),
     }
-    let name = safe_file_name(&file.name);
     loop {
         let dest = unique_path(&dir, &name);
         check_cancel(cancel)?;

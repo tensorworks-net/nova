@@ -76,9 +76,14 @@ impl Feed {
     fn position(&self, key: &RowKey) -> Option<usize> {
         match (self, key) {
             (Feed::Files { list, .. }, RowKey::Entry(index, id)) => list.position(index, *id as u64),
-            (Feed::Transfers { slots, .. }, RowKey::Folder(id)) => {
-                slots.iter().position(|s| matches!(s, Slot::Folder(other, _) if other == id))
+            (Feed::Transfers { slots, .. }, RowKey::History(id)) => {
+                slots.iter().position(|s| matches!(s, Slot::File(other) | Slot::Member(other) if other == id))
             }
+            (Feed::Transfers { slots, running, .. }, RowKey::Folder(id)) => slots.iter().position(|s| match s {
+                Slot::Folder(other, _) => other == id,
+                Slot::Running(i) => running[*i as usize].group.as_ref().is_some_and(|g| g.id == *id),
+                _ => false,
+            }),
             (Feed::Transfers { slots, running, .. }, key @ RowKey::Job(..)) => {
                 slots.iter().position(|s| matches!(s, Slot::Running(i) if running[*i as usize].key() == *key))
             }
@@ -176,6 +181,26 @@ impl Rows {
         self.held.source().is_some()
     }
 
+    /// Apply live progress to a list already held in full, without repeating a search.
+    pub fn order_progress(&mut self, descending: bool) -> bool {
+        debug_assert!(!self.is_long());
+        let key = |row: &Row| {
+            let value = row.progress_bar().map_or(0, |bar| bar.percent.tenths());
+            if descending {
+                1000 - value
+            } else {
+                value
+            }
+        };
+        if self.iter().map(key).is_sorted() {
+            return false;
+        }
+        let mut items: Vec<_> = self.held.items().cloned().collect();
+        items.sort_by_cached_key(|row| key(row));
+        *self = items.into();
+        true
+    }
+
     /// The middle of the rows in view, or of a short list.
     pub fn middle(&self) -> usize {
         self.held.middle().unwrap_or(self.total / 2)
@@ -196,7 +221,6 @@ impl Rows {
     }
 
     /// The rows that are held.
-    #[cfg(test)]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Row> {
         self.held.items().map(|row| &**row)
     }
@@ -211,6 +235,44 @@ impl Rows {
         let pinned = self.pinned.as_mut().filter(|(at, _)| self.held.get(*at).is_none());
         let pinned = pinned.map(|(at, row)| (*at, row));
         self.held.iter_mut().chain(pinned)
+    }
+
+    /// A range can span unloaded pages. Slot IDs let selection follow a sort
+    /// without reading all the file metadata or pinning it in the view.
+    pub fn transfer_key(&self, i: usize) -> Option<RowKey> {
+        if let Some(row) = self.get(i) {
+            return Some(row.key());
+        }
+        let Feed::Transfers { slots, running, .. } = &self.held.source()?.feed else { return None };
+        Some(match *slots.get(i)? {
+            Slot::File(id) | Slot::Member(id) => RowKey::History(id),
+            Slot::Running(i) => running[i as usize].key(),
+            Slot::Folder(id, _) => RowKey::Folder(id),
+        })
+    }
+
+    pub fn selected_rows(&self, indices: &[usize]) -> Result<Vec<Arc<Row>>, String> {
+        let mut out = Vec::with_capacity(indices.len());
+        let mut i = 0;
+        while let Some(&at) = indices.get(i) {
+            if let Some(r) = self.arc(at) {
+                out.push(r.clone());
+                i += 1;
+                continue;
+            }
+            let source = self.held.source().ok_or("Row is no longer available.")?;
+            if at >= self.len() {
+                return Err("Row is no longer available.".into());
+            }
+            let mut end = at + 1;
+            i += 1;
+            while indices.get(i) == Some(&end) && end < self.len() && end - at < 256 {
+                i += 1;
+                end += 1;
+            }
+            out.extend(paging::Feed::load(&source.feed, at..end)?);
+        }
+        Ok(out)
     }
 
     pub fn position(&self, key: &RowKey) -> Option<usize> {

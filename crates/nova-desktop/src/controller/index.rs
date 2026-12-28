@@ -1,6 +1,6 @@
 //! The Index details window.
 mod vocabulary;
-use super::{keys, metadata, Action, Controller, Field, Nova, Outcome, Page, Pages, Target, Ui};
+use super::{keys, metadata, publishing, Action, Controller, Field, Nova, Outcome, Page, Pages, Ui};
 use crate::history::{self, count, date, Line, Lines, Mark, Reader, Told, View};
 use crate::paging::Held;
 use nova_core::{Diff, IndexAccess, Version};
@@ -17,17 +17,16 @@ const OVERVIEW: usize = 0;
 const HISTORY: usize = 1;
 const SCHEMA: usize = 2;
 const EXPORT_GRAPH: &str = "Export JSON-LD…";
-const QUERY_GRAPH: &str = "Query graph…";
+const QUERY_GRAPH: &str = "Query graph";
 const ID_COPIED: &str = "Index ID copied";
 const COPY_INVITE: &str = "Copy invite";
 const COPY_STORAGE: &str = "Copy storage invite";
 const COPY_KEYS: &str = "Copy keys";
-const PERMISSIONS: &str = "Publishing keys…";
+const PERMISSIONS: &str = "Publishing keys";
 const CHECKOUT: &str = "Create working copy";
 const UPDATE: &str = "Update working copy";
 const DELETE: &str = "Delete index…";
 const UNFOLLOW: &str = Action::Unfollow.label();
-const COMPLETE: &str = "Fetch complete metadata";
 const LIGHT: &str = "Lightweight follow";
 
 /// What to do once the window is closed.
@@ -35,8 +34,6 @@ const LIGHT: &str = "Lightweight follow";
 enum Then {
     Delete,
     Unfollow,
-    Fetch(bool),
-    Permissions,
     Checkout,
 }
 
@@ -268,12 +265,138 @@ impl History {
     }
 }
 
+const GRAPH: usize = 5;
+const KEYS: usize = 6;
+const RUN: &str = "Run query";
+const COPY_RESULTS: &str = "Copy results";
+
+struct Graph {
+    query: String,
+    all: bool,
+    result: Option<String>,
+    preview: String,
+    note: String,
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        Self {
+            query: "SELECT ?name WHERE { ?item rdfs:label ?name } ORDER BY ?name LIMIT 50".into(),
+            all: false,
+            result: None,
+            preview: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
+fn graph_results(value: &serde_json::Value, raw: &str) -> (String, String) {
+    if let (Some(fields), Some(rows)) = (value["head"]["vars"].as_array(), value["results"]["bindings"].as_array()) {
+        let names: Vec<_> = fields.iter().filter_map(|f| f.as_str()).collect();
+        let mut text = names.iter().map(|v| format!("?{v}")).collect::<Vec<_>>().join("    ");
+        if rows.is_empty() {
+            text.push_str("\nNo matching results.");
+        }
+        for row in rows {
+            if text.len() > 64000 {
+                break;
+            }
+            text.push('\n');
+            let cells = names.iter().map(|&name| row[name]["value"].as_str().unwrap_or("—"));
+            text.push_str(&cells.collect::<Vec<_>>().join("    "));
+        }
+        let note = format!(
+            "{} from signed snapshots. Copy results includes the full SPARQL JSON.",
+            count(rows.len() as u64, "result", "results")
+        );
+        return (text, note);
+    }
+    (raw.to_owned(), "Results from signed snapshots.".into())
+}
+
+impl Graph {
+    fn fields(&self) -> Vec<Field<'_>> {
+        let mut fields = vec![
+            Field::Text("SPARQL query", &self.query),
+            Field::Check("Include all readable indexes", self.all),
+            if self.result.is_some() {
+                Field::Buttons(&[RUN, COPY_RESULTS, EXPORT_GRAPH])
+            } else {
+                Field::Buttons(&[RUN, EXPORT_GRAPH])
+            },
+        ];
+        if !self.preview.is_empty() {
+            fields.extend([Field::Heading("Results"), Field::Read(&self.preview)]);
+        }
+        fields
+    }
+
+    fn keep(&mut self, values: &[String]) {
+        if values[0] != self.query || self.all != (values[1] == "true") {
+            self.query = values[0].clone();
+            self.all = values[1] == "true";
+            self.result = None;
+            self.preview.clear();
+            self.note.clear();
+        }
+    }
+
+    fn action(&mut self, ui: &dyn Ui, node: &Nova, id: &str, encrypted: bool, button: &str) {
+        match button {
+            RUN => match keys::wait(ui, || node.sparql((!self.all).then_some(id), &self.query)) {
+                Ok(results) => {
+                    let text = serde_json::to_string_pretty(&results).unwrap_or_default();
+                    let (display, note) = graph_results(&results, &text);
+                    self.preview = display.chars().take(16000).collect();
+                    self.note = if self.preview.len() < display.len() {
+                        "Showing the beginning. Copy results for the complete output.".into()
+                    } else {
+                        note
+                    };
+                    self.result = Some(text);
+                }
+                Err(e) => {
+                    self.result = None;
+                    self.preview.clear();
+                    self.note = "Query failed. Edit the query and try again.".into();
+                    ui.alert("SPARQL", &e);
+                }
+            },
+            COPY_RESULTS => {
+                if self.result.as_ref().is_some_and(|v| ui.try_copy(v)) {
+                    self.note = "Results copied".into();
+                }
+            }
+            EXPORT_GRAPH => {
+                if encrypted
+                    && !ui.confirm(
+                        "Export metadata?",
+                        "This creates an unencrypted copy of the published metadata.",
+                        "Export",
+                    )
+                {
+                    return;
+                }
+                let Some(path) = ui.key_file("Export published graph", Some("nova.jsonld")) else { return };
+                match keys::wait(ui, || node.export_jsonld(id, &path)) {
+                    Ok(()) => self.note = "Exported this index’s published graph.".into(),
+                    Err(e) => ui.alert("Export JSON-LD", &e),
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
 pub struct IndexWindow {
     node: Arc<Nova>,
     id: String,
     title: String,
     own: bool,
     light: bool,
+    follow_changed: bool,
+    graph: Graph,
+    permissions: Result<publishing::Permissions, String>,
     shared: bool,
     access: IndexAccess,
     /// Permanent ID (or a draft placeholder) and signer.
@@ -288,6 +411,7 @@ pub struct IndexWindow {
     vocab: Vocabulary,
     history: History,
     then: Option<Then>,
+    publication: Option<publishing::Publication>,
 }
 
 impl IndexWindow {
@@ -301,14 +425,77 @@ impl IndexWindow {
         }
     }
 
+    fn section(&self, index: usize) -> usize {
+        match self.names()[index] {
+            QUERY_GRAPH => GRAPH,
+            PERMISSIONS => KEYS,
+            _ => index,
+        }
+    }
+
     fn removal(&self) -> &'static [&'static str] {
         match (self.own, self.light, self.access.readable) {
-            (true, ..) if self.shared => &[PERMISSIONS, UPDATE, DELETE],
-            (true, ..) => &[PERMISSIONS, DELETE],
-            (_, _, false) => &[UNFOLLOW],
-            (_, true, _) => &[COMPLETE, PERMISSIONS, UNFOLLOW],
-            _ if self.shared => &[LIGHT, PERMISSIONS, CHECKOUT, UNFOLLOW],
-            _ => &[LIGHT, PERMISSIONS, UNFOLLOW],
+            (true, ..) if self.shared => &[UPDATE, DELETE],
+            (true, ..) => &[DELETE],
+            (_, false, true) if self.shared => &[CHECKOUT, UNFOLLOW],
+            _ => &[UNFOLLOW],
+        }
+    }
+
+    fn change_mode(&mut self, ui: &dyn Ui) -> Result<(), String> {
+        let light = !self.light;
+        let node = &self.node;
+        let id = &self.facts[0];
+        let fetch = |trust: Option<&str>| {
+            keys::wait(ui, || if light { node.fetch_light(id, trust) } else { node.fetch(id, trust, |_, _| {}) })
+        };
+        let mut result = fetch(None)?;
+        if let nova_core::FetchOutcome::NeedsTrust { signer, .. } = &result {
+            if !ui.confirm("Trust this signing key?", signer, "Trust key") {
+                return Ok(());
+            }
+            result = fetch(Some(signer))?;
+        }
+        let nova_core::FetchOutcome::Done { index } = result else {
+            return Err("The signing key changed during the update.".into());
+        };
+        self.follow_changed = true;
+        self.light = light;
+        self.title = index.name.clone();
+        self.now[0] = index.name;
+        self.about = format!("Version {}  ·  {}", index.seq, count(index.file_count, "item", "items"));
+        self.note = if light {
+            "Lightweight follow is on. Nova fetches metadata as needed."
+        } else {
+            "Complete metadata fetched. Nova will keep it up to date."
+        }
+        .into();
+        self.shared = node.shared_publishing(id).unwrap_or(self.shared);
+        self.permissions = publishing::Permissions::load(node.clone(), id, false, false, None);
+        if let Ok(config) = node.index_config(id) {
+            self.vocab = Vocabulary::new(config.semantics);
+        }
+        Ok(())
+    }
+
+    fn permission_action(&mut self, ui: &dyn Ui, button: &str) -> Result<(), String> {
+        let Ok(editor) = &mut self.permissions else { return Ok(()) };
+        match button {
+            publishing::SAVE if editor.editable && editor.draft => editor.save(&self.id),
+            publishing::REVIEW if editor.editable && !editor.draft => {
+                let next = editor.policy()?;
+                if editor.prior.as_ref() == Some(&next) {
+                    return Err("Permissions are unchanged.".into());
+                }
+                if self.now != self.saved || self.vocab.changed() {
+                    return Err(
+                        "Choose Save to keep your index edits locally and review publishing permissions.".into()
+                    );
+                }
+                self.publication = editor.review(ui, &self.id)?;
+                Ok(())
+            }
+            _ => editor.action(ui, button),
         }
     }
 
@@ -326,7 +513,7 @@ impl Pages for IndexWindow {
     }
 
     fn size(&self) -> (i32, i32) {
-        (860, 540)
+        (920, 610)
     }
 
     fn saves(&self) -> bool {
@@ -334,7 +521,7 @@ impl Pages for IndexWindow {
     }
 
     fn done(&self) -> bool {
-        self.then.is_some()
+        self.then.is_some() || self.publication.is_some()
     }
 
     fn news(&self) -> Option<Arc<AtomicBool>> {
@@ -351,16 +538,20 @@ impl Pages for IndexWindow {
 
     fn names(&self) -> &'static [&'static str] {
         if self.own {
-            &["Overview", "History", "Metadata", "Vocabulary", "Index properties"]
+            &["Overview", "History", "Metadata", "Vocabulary", "Index properties", QUERY_GRAPH, PERMISSIONS]
         } else if self.access.readable {
-            &["Overview", "History", "Vocabulary"]
+            &["Overview", "History", "Vocabulary", QUERY_GRAPH, PERMISSIONS]
         } else {
             &["Overview", "History"]
         }
     }
 
     fn hint(&self, section: usize) -> &str {
-        match section {
+        match self.section(section) {
+            GRAPH if !self.graph.note.is_empty()=>&self.graph.note,
+            GRAPH if !self.published=>"This index has no signed snapshot yet.",
+            GRAPH=>"Queries use signed snapshots on this device and can include private metadata. Export saves this index only.",
+            KEYS=>self.permissions.as_ref().map_or("",|p|p.hint_text()),
             OVERVIEW if !self.note.is_empty() => &self.note,
             OVERVIEW => &self.about,
             SCHEMA if !self.own => "Shared properties and index description",
@@ -372,7 +563,13 @@ impl Pages for IndexWindow {
     }
 
     fn fields(&self, section: usize) -> Vec<Field<'_>> {
-        match section {
+        match self.section(section) {
+            GRAPH if !self.published => vec![Field::Read("Publish this index to query its graph or export JSON-LD.")],
+            GRAPH => self.graph.fields(),
+            KEYS => match &self.permissions {
+                Ok(p) => p.controls(true),
+                Err(e) => vec![Field::Read(e)],
+            },
             OVERVIEW => {
                 let name = &self.now[0];
                 let [id, signer] = &self.facts;
@@ -385,8 +582,16 @@ impl Pages for IndexWindow {
                     },
                     Field::Path("Founding key", signer),
                 ];
-                if self.published && self.access.readable {
-                    fields.push(Field::Buttons(&[EXPORT_GRAPH, QUERY_GRAPH]));
+                if !self.own && self.access.readable {
+                    fields.push(Field::Toggle(LIGHT, self.light));
+                    fields.push(Field::Path(
+                        "Metadata",
+                        if self.light {
+                            "Fetched on demand. Turn off Lightweight follow to fetch complete metadata."
+                        } else {
+                            "Complete metadata. Turn on Lightweight follow to fetch updates on demand."
+                        },
+                    ));
                 }
                 fields
                     .extend([self.sharing(), self.removal()].into_iter().filter(|b| !b.is_empty()).map(Field::Buttons));
@@ -416,7 +621,13 @@ impl Pages for IndexWindow {
     }
 
     fn keep(&mut self, section: usize, mut values: Vec<String>) {
-        match section {
+        match self.section(section) {
+            GRAPH if self.published => self.graph.keep(&values),
+            KEYS => {
+                if let Ok(p) = &mut self.permissions {
+                    p.capture(&values)
+                }
+            }
             OVERVIEW if self.own => self.now[0] = values.swap_remove(0),
             VOCAB => self.vocab.keep(&values),
             ABOUT => self.vocab.about = values.swap_remove(0),
@@ -429,6 +640,24 @@ impl Pages for IndexWindow {
     }
 
     fn press(&mut self, ui: &dyn Ui, section: usize, button: &str) {
+        let section = self.section(section);
+        if section == GRAPH && self.published {
+            self.graph.action(ui, &self.node, &self.id, self.access.encrypted, button);
+            return;
+        }
+        if section == KEYS {
+            if let Err(e) = self.permission_action(ui, button) {
+                ui.alert(PERMISSIONS, &e);
+            }
+            return;
+        }
+        if section == OVERVIEW && button == LIGHT && !self.own && self.access.readable {
+            if let Err(e) = self.change_mode(ui) {
+                self.note = "Follow mode unchanged.".into();
+                ui.alert("Follow mode", &e);
+            }
+            return;
+        }
         if section == VOCAB && self.own {
             if let Err(e) = self.vocabulary_action(ui, button) {
                 ui.alert("Vocabulary", &e);
@@ -436,50 +665,6 @@ impl Pages for IndexWindow {
             return;
         }
         let (node, id) = (&self.node, &self.id);
-        if button == QUERY_GRAPH {
-            let initial = "SELECT ?item ?title WHERE { ?item dct:title ?title } LIMIT 50";
-            let Some(v) = ui.form(
-                "SPARQL",
-                "Query published graphs on this device. The result may include private metadata.",
-                &[Field::Text("Query", initial), Field::Check("Include all readable indexes", false)],
-                "Run",
-            ) else {
-                return;
-            };
-            match keys::wait(ui, || node.sparql((v[1] != "true").then_some(id.as_str()), &v[0])) {
-                Ok(results) => {
-                    let text = serde_json::to_string_pretty(&results).unwrap_or_default();
-                    let preview = text.chars().take(16000).collect::<String>();
-                    let note = if preview.len() < text.len() {
-                        "Showing the beginning. Copy to get every result."
-                    } else {
-                        "Results from signed snapshots"
-                    };
-                    if ui.form("SPARQL", note, &[Field::Read(&preview)], "Copy results").is_some() {
-                        ui.copy(&text);
-                    }
-                }
-                Err(e) => ui.alert("SPARQL", &e),
-            }
-            return;
-        }
-        if button == EXPORT_GRAPH {
-            if self.access.encrypted
-                && !ui.confirm(
-                    "Export metadata?",
-                    "This creates an unencrypted copy of the published metadata.",
-                    "Export",
-                )
-            {
-                return;
-            }
-            let Some(path) = ui.key_file("Export published graph", Some("nova.jsonld")) else { return };
-            match keys::wait(ui, || node.export_jsonld(id, &path)) {
-                Ok(()) => self.note = "Exported the published graph".into(),
-                Err(e) => ui.alert("Export JSON-LD", &e),
-            }
-            return;
-        }
         let invite = |readable| keys::wait(ui, || node.invite(id, readable));
         let copied = match button {
             Field::COPY if self.published => Ok((self.facts[0].clone().into(), ID_COPIED)),
@@ -490,16 +675,8 @@ impl Pages for IndexWindow {
                 let lines: Vec<&str> = lines.iter().flatten().map(|k| k.as_str()).collect();
                 (lines.join("\n").into(), "Keys copied · store them somewhere safe")
             }),
-            PERMISSIONS => {
-                self.then = Some(Then::Permissions);
-                return;
-            }
             CHECKOUT | UPDATE => {
                 self.then = Some(Then::Checkout);
-                return;
-            }
-            COMPLETE | LIGHT => {
-                self.then = Some(Then::Fetch(button == LIGHT));
                 return;
             }
             DELETE | UNFOLLOW => {
@@ -533,6 +710,10 @@ impl Pages for IndexWindow {
         if name {
             self.node.check_index_name(&self.now[0]).map_err(|e| failed(OVERVIEW, "Name", e))?;
         }
+        let changed = self.permissions.as_ref().is_ok_and(|p| p.dirty());
+        if changed {
+            self.permissions.as_ref().unwrap().policy().map_err(|e| failed(KEYS, PERMISSIONS, e))?;
+        }
         if schema {
             let config = self.draft_config().map_err(|e| failed(SCHEMA, "Metadata schema", e))?;
             keys::wait(ui, || self.node.configure(&self.id, &config))
@@ -543,6 +724,15 @@ impl Pages for IndexWindow {
         }
         if name {
             self.node.rename_index(&self.id, &self.now[0]).map_err(|e| failed(OVERVIEW, "Name", e))?;
+            self.saved[0].clone_from(&self.now[0]);
+        }
+        if changed {
+            let p = self.permissions.as_mut().unwrap();
+            if p.draft {
+                p.save(&self.id).map_err(|e| failed(KEYS, PERMISSIONS, e))?;
+            } else {
+                self.publication = Some(p.review(ui, &self.id).map_err(|e| failed(KEYS, PERMISSIONS, e))?.ok_or(KEYS)?);
+            }
         }
         Ok(())
     }
@@ -579,7 +769,7 @@ impl Controller {
             let i = followed?;
             let kind = match (access.readable, i.light) {
                 (false, _) => "Storage only",
-                (_, true) => "Lightweight, records are fetched when needed",
+                (_, true) => "Lightweight follow",
                 _ => "Complete metadata",
             };
             (
@@ -603,6 +793,15 @@ impl Controller {
             own: own.is_some(),
             shared: self.node.shared_publishing(id).unwrap_or(false),
             light: followed.is_some_and(|i| i.light),
+            follow_changed: false,
+            graph: Default::default(),
+            permissions: publishing::Permissions::load(
+                self.node.clone(),
+                id,
+                own.is_some(),
+                own.is_some_and(|i| i.published.is_none()),
+                None,
+            ),
             access,
             facts,
             published: s.catalog.index_id(id).is_some(),
@@ -614,6 +813,7 @@ impl Controller {
             now,
             history: History::new(self.node.clone(), id, own.is_some()),
             then: None,
+            publication: None,
         }))
     }
 
@@ -626,8 +826,10 @@ impl Controller {
         let before = window.saved.clone();
         let saved = ui.settings(&mut window, OVERVIEW);
         let readers = window.history.end();
+        if let Some(p) = window.publication {
+            return p.submit(self);
+        }
         match window.then {
-            Some(Then::Permissions) => self.publishing_keys(ui, id, None),
             Some(Then::Checkout) => self.job("Updating working copy", move |n, _| {
                 let updated = n.update_working_copy(&id)?;
                 Ok(Outcome::Go(
@@ -636,11 +838,6 @@ impl Controller {
                     format!("Working copy at version {}", updated.published.unwrap().seq),
                 ))
             }),
-            Some(Then::Fetch(light)) => {
-                if window.published {
-                    self.fetch(Target::Text(window.facts[0].clone(), light, None), None);
-                }
-            }
             Some(then) => self.remove_index(id, then == Then::Delete, readers),
             // A schema can be saved before the name is refused.
             None if window.config_saved || (saved && window.now != before) || window.saved != before => {
@@ -652,6 +849,20 @@ impl Controller {
                     }
                 }
                 self.status = "Saved · Publish to share the changes".into();
+                self.navigation.invalidate();
+                self.refresh(true);
+            }
+            None if window.follow_changed || window.permissions.is_ok_and(|p| p.saved) => {
+                self.status = if window.follow_changed {
+                    if window.light {
+                        "Lightweight follow enabled"
+                    } else {
+                        "Complete metadata fetched"
+                    }
+                } else {
+                    "Publishing keys saved for first publication"
+                }
+                .into();
                 self.navigation.invalidate();
                 self.refresh(true);
             }

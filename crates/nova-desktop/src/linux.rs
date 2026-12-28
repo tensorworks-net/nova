@@ -7,7 +7,9 @@ mod preview;
 mod rows;
 mod shell;
 mod shields;
-use crate::controller::{page_form, read_height, with_values, Bus, Controller, Event, Field, Opened, Pages, Ui};
+use crate::controller::{
+    page_form, read_height, with_values, Bus, Controller, Editor, Event, Field, Opened, Pages, Ui,
+};
 use crate::detail::Shared;
 use crate::paging::UNREAD;
 use crate::rows::Rows;
@@ -26,6 +28,12 @@ use std::{
     rc::Rc,
     sync::{atomic::Ordering, Arc, Mutex},
 };
+
+fn accessible_name(widget: &impl IsA<gtk::Widget>, name: &str) {
+    if let Some(object) = widget.accessible() {
+        object.set_name(name);
+    }
+}
 
 fn label(text: &str, class: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
@@ -126,7 +134,7 @@ fn row_menu(
         menu.append(&item);
     };
     for &action in actions.iter().filter(|a| **a != Action::Expand) {
-        if matches!(action, Action::Remove | Action::Unfollow) {
+        if matches!(action, Action::Remove | Action::DeleteTransfer | Action::Unfollow) {
             submenu(add);
             menu.append(&gtk::SeparatorMenuItem::new());
         }
@@ -139,7 +147,7 @@ fn row_menu(
             submenu(options);
         }
     }
-    if !actions.iter().any(|a| matches!(a, Action::Remove | Action::Unfollow)) {
+    if !actions.iter().any(|a| matches!(a, Action::Remove | Action::DeleteTransfer | Action::Unfollow)) {
         submenu(add);
     }
     menu.show_all();
@@ -348,29 +356,6 @@ fn keep_widths(tree: &gtk::TreeView, grow: usize, widths: impl Fn() -> Vec<i32> 
     });
 }
 
-/// Show the whole text of a cell that is cut off.
-fn cell_tips(tree: &gtk::TreeView, text: impl Fn(&gtk::TreeModel, &gtk::TreeIter, usize) -> Option<String> + 'static) {
-    tree.set_has_tooltip(true);
-    tree.connect_query_tooltip(move |tree, x, y, keyboard, tip| {
-        if keyboard {
-            return false;
-        }
-        let (x, y) = tree.convert_widget_to_bin_window_coords(x, y);
-        let Some((Some(path), Some(col), ..)) = tree.path_at_pos(x, y) else { return false };
-        let Some(model) = tree.model() else { return false };
-        let at = tree.columns().iter().position(|c| *c == col).unwrap_or_default();
-        let Some(text) = model.iter(&path).and_then(|iter| text(&model, &iter, at)) else { return false };
-        let cells = CellLayoutExt::cells(&col);
-        let room = cells.last().and_then(|cell| col.cell_get_position(cell)).map_or(0, |(_, width)| width);
-        let cut = text.contains('\n') || tree.create_pango_layout(Some(&text)).pixel_size().0 + 10 > room;
-        if cut {
-            tip.set_text(Some(&text));
-            tree.set_tooltip_row(tip, &path);
-        }
-        cut
-    });
-}
-
 /// GTK ignores presses beside its trough. Here the slider goes to the pointer from anywhere in the control.
 fn drag_slider(slider: &gtk::Scale, moved: impl Fn(&gtk::Scale) + Clone + 'static) {
     // The middle of the knob goes from one end of the track to the other.
@@ -549,7 +534,6 @@ fn form_table(
         TreeViewColumnExt::add_attribute(&col, &cell, "text", i as i32);
         tree.append_column(&col);
     }
-    cell_tips(&tree, |model, iter, col| model.value(iter, col as i32).get().ok());
     let sc = scroll(&tree);
     sc.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     sc.set_shadow_type(gtk::ShadowType::In);
@@ -612,10 +596,14 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 read.push(Box::new(move || clicked.borrow().clone()));
             }
             Field::Table(table, rows, picks) => read.push(rows::add_table(area, *table, rows, picks.clone())),
-            Field::Check(name, active) => {
+            Field::Check(name, active) | Field::Toggle(name, active) => {
                 let check = gtk::CheckButton::with_label(name);
                 press_button(&check);
                 check.set_active(*active);
+                if matches!(field, Field::Toggle(..)) {
+                    let pressed = pressed.clone();
+                    check.connect_toggled(move |_| pressed());
+                }
                 area.add(&check);
                 read.push(Box::new(move || check.is_active().to_string()));
             }
@@ -640,7 +628,7 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                     for (name, (r, g, b), count) in meter.0 {
                         let key = label("", "meter-value");
                         key.set_markup(&format!("<span foreground='#{r:02x}{g:02x}{b:02x}'>■</span>  {name}"));
-                        key.set_tooltip_text(Some(&format!("{name}: {count}")));
+                        accessible_name(&key, &format!("{name}: {count}"));
                         legend.pack_start(&key, false, false, 0);
                     }
                     area.add(&legend);
@@ -690,7 +678,6 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 entry.set_editable(false);
                 entry.set_text(value);
                 entry.style_context().add_class("fixed");
-                entry.set_tooltip_text(Some(value));
                 entry.set_activates_default(true);
                 if let Field::Copyable(_, _, copied) = field {
                     let row = Panel::new(Horizontal, 6);
@@ -704,7 +691,7 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                         button.set_always_show_image(true);
                     }
                     button.set_size_request(96, -1);
-                    button.set_tooltip_text(Some("Copy index ID"));
+                    accessible_name(&button, &format!("Copy {name}"));
                     press_button(&button);
                     let clicked = Rc::new(Cell::new(false));
                     let (flag, pressed) = (clicked.clone(), pressed.clone());
@@ -842,6 +829,33 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 }
                 read.push(Box::new(move || entry.text().into()));
             }
+            Field::Heading(name) => {
+                area.add(&label(name, "meter-name"));
+                read.push(Box::new(String::new));
+            }
+            Field::Row(name, value, editor) => {
+                let row = Panel::new(gtk::Orientation::Horizontal, 12);
+                let title = label(name, "field");
+                title.set_size_request(295, -1);
+                row.pack_start(&title, false, false, 0);
+                if let Editor::Choice(items) = editor {
+                    let combo = gtk::ComboBoxText::new();
+                    for item in items {
+                        combo.append_text(item);
+                    }
+                    combo.set_active(items.iter().position(|s| s == value).map(|i| i as u32));
+                    row.pack_start(&combo, true, true, 0);
+                    read.push(Box::new(move || combo.active_text().unwrap_or_default().into()));
+                } else {
+                    let entry = gtk::Entry::new();
+                    EntryExt::set_visibility(&entry, !matches!(editor, Editor::Password));
+                    entry.set_text(value);
+                    entry.set_activates_default(true);
+                    row.pack_start(&entry, true, true, 0);
+                    read.push(Box::new(move || entry.text().into()));
+                }
+                area.add(&row);
+            }
             Field::Text(name, _) | Field::Secret(name) => {
                 area.add(&label(name, "field"));
                 let entry = gtk::Entry::new();
@@ -919,11 +933,11 @@ fn section_of(menu: &gtk::ListBox) -> usize {
 type Sidebar = Vec<(Item, String)>;
 type DownloadOptions = Rc<RefCell<Vec<(Action, String)>>>;
 
-fn column_widths(page: &Page) -> [i32; 8] {
+fn column_widths(page: &Page) -> [i32; 9] {
     match page {
-        Page::Transfers => [172, 120, 106, 106, 102, 92, 84, 84],
-        Page::Peers => [180, 160, 84, 96, 210, 84, 84, 84],
-        _ => [200, 164, 98, 148, 112, 84, 84, 84],
+        Page::Transfers => [172, 120, 202, 106, 102, 92, 110, 146, 106],
+        Page::Peers => [180, 150, 160, 84, 96, 210, 84, 84, 84],
+        _ => [200, 164, 98, 148, 112, 84, 84, 84, 84],
     }
 }
 
@@ -933,6 +947,8 @@ type Draw = Rc<dyn Fn(&gtk::CellRenderer, &Row)>;
 /// What the cells of the list show.
 #[derive(Default)]
 struct Shown {
+    transfers: Cell<bool>,
+    group: RefCell<TransferSelection>,
     transfers_paused: Cell<bool>,
     rows: RefCell<Rows>,
     catalog: RefCell<Option<Arc<Catalog>>>,
@@ -1025,7 +1041,6 @@ struct Linux {
     /// Buttons for the selected row.
     selection: Panel,
     foot: Panel,
-    refresh: gtk::Button,
     checks: Rc<shell::Checks>,
     offered: RefCell<(Option<usize>, Vec<Action>)>,
     pane: Rc<pane::Pane>,
@@ -1036,7 +1051,7 @@ struct Linux {
     empty_icon: gtk::Image,
     empty_actions: Panel,
     range: gtk::Label,
-    widths: Rc<Cell<[i32; 8]>>,
+    widths: Rc<Cell<[i32; 9]>>,
     download_options: DownloadOptions,
     peers: gtk::Label,
     status: gtk::Label,
@@ -1150,11 +1165,6 @@ impl Linux {
         header.pack_start(&title, true, true, 0);
         let tools = Panel::new(Horizontal, 7);
         tools.set_valign(gtk::Align::Center);
-        let refresh = button(&bus, Action::Refresh, None, false);
-        refresh.set_tooltip_text(Some("Refresh (F5)"));
-        refresh.set_valign(gtk::Align::Center);
-        refresh.set_no_show_all(true);
-        header.pack_end(&refresh, false, false, 0);
         header.pack_end(&tools, false, false, 0);
         let download = gtk::Button::with_label(Action::Download.label());
         press_button(&download);
@@ -1238,9 +1248,14 @@ impl Linux {
                              cell: &gtk::CellRenderer,
                              model: &gtk::TreeModel,
                              iter: &gtk::TreeIter| {
-                let row = shown.row(list.upgrade().and_then(|l| l.place(model, iter)));
-                let row = row.unwrap_or_else(unread);
-                cell.set_cell_background(tint.color(row.tone(), model, iter).as_deref());
+                let at = list.upgrade().and_then(|l| l.place(model, iter));
+                let row = shown.row(at).unwrap_or_else(unread);
+                let background = if at.is_some_and(|i| shown.group.borrow().contains(i)) {
+                    Some(format!("#{:06x}", SELECTED))
+                } else {
+                    tint.color(row.tone(), model, iter)
+                };
+                cell.set_cell_background(background.as_deref());
                 set(cell, &row);
             };
             TreeViewColumnExt::set_cell_data_func(col, cell, Some(Box::new(data)));
@@ -1253,7 +1268,12 @@ impl Linux {
             col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
             col.set_fixed_width((*w).max(76));
             col.set_min_width(76);
+            col.set_clickable(true);
             tree.append_column(&col);
+            if let Some(button) = col.button() {
+                let channel = bus.clone();
+                on_press(&button, move |_, _| channel.send(Event::Sort(i)));
+            }
             if i == PROGRESS {
                 let cell = bar::Bar::new();
                 TreeViewColumnExt::pack_start(&col, &cell, true);
@@ -1320,11 +1340,6 @@ impl Linux {
             }
         }
         tree.set_fixed_height_mode(true);
-        let (place, rows) = (Rc::downgrade(&list), shown.clone());
-        cell_tips(&tree, move |model, iter, col| {
-            let row = rows.row(place.upgrade()?.place(model, iter)).filter(|_| col != PROGRESS)?;
-            Some(row.cell(col).to_owned())
-        });
         let (rows, channel, place) = (shown.clone(), bus.clone(), Rc::downgrade(&list));
         list.on_seen(move |seen| {
             let picked = place.upgrade().and_then(|l| l.picked());
@@ -1342,7 +1357,7 @@ impl Linux {
         stack.add_named(&table, "table");
         let download_options = DownloadOptions::default();
         let table = list.clone();
-        let pane = pane::Pane::new(&bus, &stack, &search, move || table.picked(), download_options.clone(), &preview);
+        let pane = pane::Pane::new(&bus, &stack, move || table.picked(), download_options.clone(), &preview);
         main.pack_start(&pane.split, true, true, 0);
 
         let foot = Panel::new(Horizontal, 6);
@@ -1352,6 +1367,9 @@ impl Linux {
         let channel = bus.clone();
         let (rows, beside) = (shown.clone(), Rc::downgrade(&preview));
         list.on_pick(move |row| {
+            if !row.is_some_and(|i| rows.group.borrow().contains(i)) {
+                rows.group.take();
+            }
             channel.send(Event::Select(row));
             let file = rows.row(row).filter(|row| row.actions.contains(&Action::Preview));
             if let (Some(file), Some(preview)) = (file, beside.upgrade()) {
@@ -1361,15 +1379,16 @@ impl Linux {
         let channel = bus.clone();
         let (place, rows) = (Rc::downgrade(&list), shown.clone());
         let destinations = download_options.clone();
-        let menu_for = Rc::new(move |row: usize| {
-            let row = rows.row(Some(row))?;
+        let menu_for = Rc::new(move |at: usize| {
+            let row = rows.row(Some(at))?;
+            let actions = rows.group.borrow().menu(&rows.rows.borrow(), at, &row.actions);
             let (bus, rows, key) = (channel.clone(), rows.clone(), row.key());
             let catalog = rows.catalog.borrow().clone();
             let add = row.file.as_ref().zip(catalog).map_or(vec![], |(hit, c)| c.add_options(hit));
-            if row.actions.is_empty() && add.is_empty() {
+            if actions.is_empty() && add.is_empty() {
                 return None;
             }
-            Some(row_menu(&row.actions, &destinations.borrow(), &add, move |action| {
+            Some(row_menu(&actions, &destinations.borrow(), &add, move |action| {
                 // A refresh can move or remove the row while the menu is open.
                 if let Some(row) = rows.rows.borrow().position(&key) {
                     bus.send(Event::Run(action, Some(row)));
@@ -1387,6 +1406,30 @@ impl Linux {
         let list_of = place.clone();
         tree.connect_button_press_event(move |tree, event| {
             let Some(list) = list_of.upgrade() else { return glib::Propagation::Proceed };
+            if rows.transfers.get()
+                && event.window() == tree.bin_window()
+                && event.event_type() == gdk::EventType::ButtonPress
+            {
+                let (x, y) = event.position();
+                let at = tree.path_at_pos(x as i32, y as i32).and_then(|p| list.at(&p.0?));
+                let toggle = event.state().contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
+                if let Some(at) = at.filter(|_| event.button() == 1 && (toggle || shift)) {
+                    tree.grab_focus();
+                    let focus = rows.group.borrow_mut().click(list.picked(), at, toggle, shift);
+                    if let Some(focus) = focus {
+                        list.pick(focus)
+                    } else {
+                        tree.selection().unselect_all()
+                    }
+                    tree.queue_draw();
+                    return glib::Propagation::Stop;
+                }
+                if event.button() == 1 || !at.is_some_and(|i| rows.group.borrow().contains(i)) {
+                    rows.group.take();
+                    tree.queue_draw();
+                }
+            }
             if event.button() != 3 || event.window() != tree.bin_window() {
                 // The controller opens folders.
                 let toggle = |path: &gtk::TreePath| channel.send(Event::Run(Action::Expand, list.at(path)));
@@ -1400,7 +1443,9 @@ impl Linux {
                 return glib::Propagation::Proceed;
             };
             tree.grab_focus();
-            gtk::prelude::TreeViewExt::set_cursor(tree, &path, None::<&gtk::TreeViewColumn>, false);
+            if !list.at(&path).is_some_and(|i| rows.group.borrow().contains(i)) {
+                gtk::prelude::TreeViewExt::set_cursor(tree, &path, None::<&gtk::TreeViewColumn>, false);
+            }
             if let Some(menu) = list.at(&path).and_then(|row| menu_for(row)) {
                 menu.popup_at_pointer(Some(event));
             }
@@ -1474,7 +1519,6 @@ impl Linux {
             shown,
             selection,
             foot,
-            refresh,
             checks,
             offered: RefCell::default(),
             pane,
@@ -1560,6 +1604,9 @@ fn is_transfers(location: &Location) -> bool {
 }
 
 impl Ui for Linux {
+    fn transfer_selection(&self) -> Vec<usize> {
+        self.shown.group.borrow().indices()
+    }
     fn quit(&self) {
         gtk::main_quit();
     }
@@ -1576,7 +1623,7 @@ impl Ui for Linux {
     }
     fn draw(&self, s: &Screen) {
         let previous = self.previous.replace(Some(s.location.clone()));
-        let keep = previous.as_ref().is_some_and(|p| *p == s.location);
+        let keep = previous.as_ref().is_some_and(|p| p.same_list(&s.location));
         let transfers = is_transfers(&s.location);
         let old = self.shown.rows.replace(s.rows.clone());
         let selected = self.list.picked().filter(|_| keep);
@@ -1585,8 +1632,10 @@ impl Ui for Linux {
         } else {
             find_again(&old, selected, &s.rows)
         };
+        self.shown.transfers.set(transfers);
+        let selected = self.shown.group.borrow_mut().restore(&old, &s.rows, selected, keep && transfers);
         // Keep the first row in view where it is, unless that is the first one of all.
-        let top = if !keep || old.is_empty() || self.list.at_top() {
+        let top = if previous.as_ref() != Some(&s.location) || old.is_empty() || self.list.at_top() {
             None
         } else {
             find_again(&old, Some(self.list.top()), &s.rows)
@@ -1654,7 +1703,7 @@ impl Ui for Linux {
         self.subtitle.set_text(&s.subtitle);
         clear(&self.tools);
         clear(&self.empty_actions);
-        let start = s.rows.is_empty()
+        let start = s.show_empty_state()
             && s.location.query.is_empty()
             && !matches!(s.location.page, Page::Index(_) | Page::Transfers);
         self.download.set_visible(s.buttons.contains(&Action::Download));
@@ -1698,7 +1747,7 @@ impl Ui for Linux {
             }
         }
         for (i, (col, title)) in self.list.tree.columns().iter().zip(s.columns).enumerate() {
-            col.set_title(title);
+            col.set_title(&s.location.heading(i, title));
             if i == 0 {
                 let cells = CellLayoutExt::cells(col);
                 cells[0].set_visible(transfers);
@@ -1715,7 +1764,7 @@ impl Ui for Linux {
                 cells[1].set_visible(!s.has_progress());
             }
             col.set_visible(!title.is_empty());
-            align(col, if title == "Size" { 1. } else { 0. });
+            align(col, if matches!(title, "Size" | "Downloaded") { 1. } else { 0. });
         }
         if switch {
             set_widths(&self.list.tree, &widths, 0);
@@ -1728,10 +1777,9 @@ impl Ui for Linux {
         self.bus.send(Event::Select(self.list.picked()));
         self.show_form(&s.location.page, &s.catalog);
         let form = self.form.borrow().is_some();
-        self.refresh.set_visible(!form);
         self.stack.set_visible_child_name(if form {
             "form"
-        } else if s.rows.is_empty() {
+        } else if s.show_empty_state() {
             "empty"
         } else {
             "table"
@@ -1788,12 +1836,12 @@ impl Ui for Linux {
         }
     }
 
-    fn status(&self, text: &str, peers: usize) {
+    fn status(&self, text: &str, network: NetworkStatus) {
         self.status.set_text(text);
-        let online = format!("{peers} {} online", if peers == 1 { "peer" } else { "peers" });
+        let online = network.online();
         self.peers.set_text(&format!("●   {online}"));
         if let Some(tray) = &self.tray {
-            tray.set_property("tooltip-text", format!("Nova · {online}"));
+            tray.set_property("tooltip-text", network.tooltip());
         }
     }
     fn wait(&self, work: &mut (dyn FnMut() + Send)) {
@@ -1874,7 +1922,7 @@ impl Ui for Linux {
         }
         let dialog = gtk::Dialog::with_buttons(
             Some(pages.title()),
-            Some(&self.window),
+            Some(&self.owner()),
             gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
             &[(if pages.saves() { "Cancel" } else { "Close" }, ResponseType::Cancel)],
         );
@@ -1887,7 +1935,7 @@ impl Ui for Linux {
         dialog.set_resizable(false);
         enter_accepts(&dialog);
         dialog.set_widget_name("settings");
-        self.dialog.replace(Some(dialog.clone().upcast()));
+        let parent = self.dialog.replace(Some(dialog.clone().upcast()));
         if let Some(name) = pages.aside() {
             let button = dialog.add_button(name, ASIDE);
             press_response(&dialog, ASIDE);
@@ -1911,7 +1959,7 @@ impl Ui for Linux {
         let tabs = pages.tabs().then(|| tab_strip(&menu, pages.names()));
         if let Some(tabs) = &tabs {
             body.pack_start(tabs, false, false, 0);
-        } else {
+        } else if pages.names().len() > 1 {
             side.pack_start(&menu, true, true, 0);
             body.pack_start(&side, false, false, 0);
         }
@@ -2033,9 +2081,7 @@ impl Ui for Linux {
                 break false;
             }
             let values: Vec<_> = read.iter().map(|r| r()).collect();
-            let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| {
-                (matches!(field, Field::Buttons(_) | Field::Copyable(..)) && !value.is_empty()).then(|| value.clone())
-            });
+            let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| field.pressed(value));
             let pressed = pressed.or_else(|| pages.aside().filter(|_| response == ASIDE).map(str::to_owned));
             pages.keep(section, values);
             match (response, pressed) {
@@ -2058,7 +2104,7 @@ impl Ui for Linux {
         if let Some(timer) = timer {
             timer.remove();
         }
-        self.dialog.replace(None);
+        self.dialog.replace(parent);
         discard(&dialog);
         saved
     }
@@ -2084,15 +2130,15 @@ impl Ui for Linux {
         self.pane.download();
     }
     fn files(&self, kind: Action) -> Vec<PathBuf> {
-        let folder = kind == Action::AddFolder;
+        let folder = matches!(kind, Action::AddFolder | Action::SetLocation);
         let picker = gtk::FileChooserNative::new(
             Some(kind.label()),
             Some(&self.window),
             if folder { gtk::FileChooserAction::SelectFolder } else { gtk::FileChooserAction::Open },
-            Some("Add"),
+            Some(if kind == Action::SetLocation { "Set location" } else { "Add" }),
             Some("Cancel"),
         );
-        picker.set_select_multiple(!folder);
+        picker.set_select_multiple(matches!(kind, Action::AddFiles | Action::Import));
         if kind == Action::Import {
             let filter = gtk::FileFilter::new();
             filter.add_pattern("*.[tT][oO][rR][rR][eE][nN][tT]");
@@ -2118,7 +2164,14 @@ impl Ui for Linux {
             picker.set_current_name(name);
         }
         let graph = save == Some("nova.jsonld");
-        let filter = if graph { ("JSON-LD", "*.jsonld") } else { ("Nova key files", "*.json") };
+        let torrent = save.is_some_and(|n| n.ends_with(".torrent"));
+        let filter = if torrent {
+            ("Torrent files", "*.torrent")
+        } else if graph {
+            ("JSON-LD", "*.jsonld")
+        } else {
+            ("Nova key files", "*.json")
+        };
         for (name, pattern) in [filter, ("All files", "*")] {
             let filter = gtk::FileFilter::new();
             filter.add_pattern(pattern);
@@ -2130,7 +2183,13 @@ impl Ui for Linux {
             if save.is_none() || path.extension().is_some() {
                 return Some(path);
             }
-            let path = path.with_extension(if graph { "jsonld" } else { "json" });
+            let path = path.with_extension(if torrent {
+                "torrent"
+            } else if graph {
+                "jsonld"
+            } else {
+                "json"
+            });
             let question = format!("{} exists already.", path.display());
             if !path.exists() || self.confirm("Replace the file?", &question, "Replace") {
                 return Some(path);

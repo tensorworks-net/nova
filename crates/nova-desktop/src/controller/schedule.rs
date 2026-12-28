@@ -1,7 +1,7 @@
 //! A shared queue for desktop transfers. Equal-priority downloads run together.
 //! Each folder has one worker and its own ordered set of unfinished files.
 use super::{Bus, Event};
-use crate::view::{Action, Priority};
+use crate::view::{Action, Percent, Priority};
 use nova_core::{DownloadCancel, FileEntry, Turn, DOWNLOAD_CANCELLED};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,7 +33,15 @@ pub struct Saved {
     pub files: HashMap<String, Settings>,
     /// All transfers were paused.
     pub held: bool,
-    pub percent: u8,
+    // Preserve the whole-percent field for queues written by older versions.
+    pub(super) percent: u8,
+    pub(super) decimal: u8,
+}
+
+impl Saved {
+    pub fn progress(&self) -> Percent {
+        Percent::from_parts(self.percent, self.decimal)
+    }
 }
 
 pub fn write(saved: &Saved) -> String {
@@ -115,12 +123,18 @@ impl Queue {
         });
     }
 
-    pub fn saved(&self, id: u64, percent: u8) -> Option<Saved> {
+    pub fn saved(&self, id: u64, percent: Percent) -> Option<Saved> {
         let state = self.0.state.lock().unwrap();
         let job = state.jobs.get(&id)?;
         let files = job.files.iter().filter(|(_, s)| **s != Settings::default());
         let files = files.map(|(path, settings)| (path.clone(), *settings)).collect();
-        Some(Saved { settings: job.settings, files, held: state.paused, percent })
+        Some(Saved {
+            settings: job.settings,
+            files,
+            held: state.paused,
+            percent: (percent.tenths() / 10) as u8,
+            decimal: (percent.tenths() % 10) as u8,
+        })
     }
 
     pub fn remove(&self, id: u64) {
@@ -353,12 +367,15 @@ mod tests {
 
             queue.pause_all(true);
             queue.edit(1, None, Action::Priority(Priority::High));
-            let kept = queue.saved(1, 40).unwrap();
+            let kept = queue.saved(1, Percent::of(407, 1000)).unwrap();
             queue.pause_all(false);
             assert_eq!((kept.held, kept.percent, kept.settings.priority), (true, 40, Priority::High));
             assert_eq!(kept.files.len(), 3, "a has nothing of its own");
             let read: Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
             assert_eq!(read, kept);
+            assert_eq!(read.progress().to_string(), "40.7%");
+            let older: Saved = serde_json::from_str(r#"{"percent":40}"#).unwrap();
+            assert_eq!(older.progress().to_string(), "40.0%");
             assert_eq!(serde_json::from_str::<Saved>("{}").unwrap(), Saved::default());
         }
     }

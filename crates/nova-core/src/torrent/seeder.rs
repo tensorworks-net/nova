@@ -1,6 +1,8 @@
 //! Seeds torrents straight from the files that Nova stores, so a seeded file takes no space of its own.
 //! The BitTorrent client downloads, but it cannot serve v2 torrents and would need a copy of its own to seed.
+use super::tracker::{Announce, Session};
 use super::{
+    activity,
     ledger::{self, Seed},
     pieces::Layout,
     swarm, Count,
@@ -13,25 +15,22 @@ use crate::{
     throttle::Limits,
 };
 use futures::StreamExt;
-use librqbit::dht::{Dht, DhtBuilder, Id20};
+use librqbit::dht::{Dht, Id20};
 use librqbit_dualstack_sockets::{BindOpts, TcpListener};
-use librqbit_tracker_comms::{TorrentStatsProvider, TrackerComms, TrackerCommsStats, UdpTrackerClient};
 use librqbit_utp::{SocketOpts, UtpSocketUdp};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    collections::{BTreeMap, HashMap, VecDeque},
+    io,
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
@@ -39,10 +38,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 type Key = [u8; 20];
 
-const CONNECTIONS: usize = 200;
-const PER_TORRENT: usize = 50;
-/// Peers that get data at the same time. The others take turns with them.
-const SLOTS: usize = 20;
+use super::options::cap;
+use crate::{PeerProtocol, SeedAction};
 const TURN: Duration = Duration::from_secs(45);
 const DIAL: Duration = Duration::from_secs(6);
 /// Peers say something at least every two minutes.
@@ -113,7 +110,18 @@ struct Torrent {
     metadata: usize,
     trees: OnceLock<Option<Trees>>,
     uploaded: AtomicU64,
+    rate: Mutex<super::queue::Rate>,
     peers: AtomicUsize,
+    connected: Mutex<HashMap<Key, Arc<activity::ConnectionStats>>>,
+    proxy_error: AtomicBool,
+    started: Instant,
+    previous: (u64, u64, u64),
+    last_upload: AtomicU64,
+    slots: Arc<Semaphore>,
+    super_seed: AtomicBool,
+    next_piece: AtomicUsize,
+    size: u64,
+    recorded: Mutex<(u64, u64)>,
     /// Addresses that were tried, and when.
     tried: Mutex<HashMap<SocketAddr, Instant>>,
     announced: Mutex<Option<Instant>>,
@@ -152,7 +160,18 @@ impl Torrent {
             v2,
             metadata,
             trees: OnceLock::new(),
+            started: Instant::now(),
+            previous: (0, 0, 0),
+            last_upload: AtomicU64::new(0),
+            slots: Arc::new(Semaphore::new(1)),
+            super_seed: AtomicBool::new(false),
+            next_piece: AtomicUsize::new(0),
+            size: seed.files.values().map(|(_, len)| *len).sum(),
+            recorded: Mutex::default(),
+            connected: Mutex::default(),
+            proxy_error: AtomicBool::new(false),
             uploaded: AtomicU64::new(0),
+            rate: Mutex::default(),
             peers: AtomicUsize::new(0),
             tried: Mutex::default(),
             announced: Mutex::default(),
@@ -168,6 +187,38 @@ impl Torrent {
             return Err("No complete piece is stored here".into());
         }
         Ok(torrent)
+    }
+
+    fn idle(&self) -> u64 {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let last = self.last_upload.load(Relaxed);
+        if last == 0 {
+            self.previous.2 + elapsed
+        } else {
+            elapsed.saturating_sub(last)
+        }
+    }
+
+    fn reached(&self, options: &crate::TorrentSettings) -> bool {
+        options.reached(
+            self.size,
+            self.previous.0 + self.uploaded.load(Relaxed),
+            self.previous.1 + self.started.elapsed().as_millis() as u64,
+            self.idle(),
+        )
+    }
+
+    fn report(&self, db: &rusqlite::Connection, active: bool) -> Result<(), String> {
+        let uploaded = self.uploaded.load(Relaxed);
+        let millis = self.started.elapsed().as_millis() as u64;
+        let live = active.then(|| activity::Live {
+            proxy_error: self.proxy_error.load(Relaxed),
+            ..activity::Live::connections(&self.connected.lock().unwrap(), true)
+        });
+        let mut recorded = self.recorded.lock().unwrap();
+        activity::seed(db, &self.seed.source.infohash, uploaded - recorded.0, millis - recorded.1, live)?;
+        *recorded = (uploaded, millis);
+        Ok(())
     }
 
     fn overlap(&self, start: u64, end: u64) -> impl Iterator<Item = &Part> {
@@ -191,9 +242,12 @@ impl Torrent {
         for part in self.overlap(start, end).filter(|p| !p.padding) {
             let root = part.root.ok_or(io::ErrorKind::NotFound)?;
             let (from, to) = (part.start.max(start), part.end.min(end));
-            let mut file = File::open(store.path(&root))?;
-            file.seek(SeekFrom::Start(from - part.start))?;
-            file.read_exact(&mut bytes[(from - start) as usize..(to - start) as usize])?;
+            crate::files::read_slice(
+                store.base(),
+                &root,
+                from - part.start,
+                &mut bytes[(from - start) as usize..(to - start) as usize],
+            )?;
         }
         Ok(bytes)
     }
@@ -314,6 +368,7 @@ struct Swarms {
     /// Peers that wait for a slot.
     waiting: AtomicUsize,
     offline: bool,
+    options: crate::TorrentSettings,
     stop: CancellationToken,
 }
 
@@ -321,6 +376,7 @@ struct Swarms {
 pub(crate) struct Seeder {
     swarms: Arc<Swarms>,
     _stop: DropGuard,
+    activity: Mutex<rusqlite::Connection>,
 }
 
 impl Seeder {
@@ -328,41 +384,136 @@ impl Seeder {
     pub async fn start(store: FileStore, port: u16, forward: bool, offline: bool) -> Result<Self, String> {
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
-        let (listener, fixed) = listen(port)?;
-        let port = listener.bind_addr().port();
-        let opts = SocketOpts { cancellation_token: stop.clone(), ..Default::default() };
-        let utp = UtpSocketUdp::new_udp_with_opts(listener.bind_addr(), opts, Default::default()).await;
-        let utp = utp.map_err(|e| eprintln!("BitTorrent over UDP: {e}")).ok();
         let base = store.base().to_owned();
+        let options = activity::settings(&base)?;
+        let activity = Mutex::new(activity::open(&base)?);
+        let (listener, fixed, port, utp) = if !options.proxied() {
+            let (listener, fixed) = if options.connection.bound() {
+                (super::discovery::Binding::new(&options.connection, None)?.listen(port)?, false)
+            } else {
+                listen(port)?
+            };
+            let port = listener.bind_addr().port();
+            let opts = SocketOpts { cancellation_token: stop.clone(), ..Default::default() };
+            let utp = if options.protocol == PeerProtocol::Tcp {
+                None
+            } else {
+                super::discovery::Binding::new(&options.connection, Some(listener.bind_addr().is_ipv4()))?
+                    .utp(port, opts)
+                    .await
+                    .map_err(|e| eprintln!("BitTorrent over UDP: {e}"))
+                    .ok()
+            };
+            if options.protocol == PeerProtocol::Utp && utp.is_none() {
+                return Err("Unable to start µTP".into());
+            }
+            ((options.protocol != PeerProtocol::Utp).then_some(listener), fixed, port, utp)
+        } else {
+            (None, false, port, None)
+        };
         let swarms = Arc::new(Swarms {
             limits: Limits::of(&base),
             base,
             store,
             torrents: RwLock::default(),
-            id: super::peer_id(),
+            id: options.peer_id(),
             port,
             utp,
-            connections: Arc::new(Semaphore::new(CONNECTIONS)),
-            slots: Arc::new(Semaphore::new(SLOTS)),
+            connections: Arc::new(Semaphore::new(cap(options.max_connections))),
+            slots: Arc::new(Semaphore::new(cap(options.upload_slots))),
             waiting: AtomicUsize::new(0),
             offline,
+            options,
             stop: stop.clone(),
         });
-        tokio::spawn(until(stop.clone(), swarms.clone().accept(listener)));
+        let tcp = listener.is_some();
+        if let Some(listener) = listener {
+            tokio::spawn(until(stop.clone(), swarms.clone().accept(listener)));
+        }
         if let Some(utp) = swarms.utp.clone() {
             tokio::spawn(until(stop.clone(), swarms.clone().accept_utp(utp)));
         }
-        if !offline {
-            tokio::spawn(until(stop.clone(), swarms.clone().tell_dht()));
-            if forward && fixed {
-                super::router::forward(port, stop.clone());
+        if !offline && !swarms.options.proxied() {
+            if swarms.options.dht {
+                tokio::spawn(until(stop.clone(), swarms.clone().tell_dht()));
+            }
+            if forward && fixed && !swarms.options.connection.bound() {
+                crate::router::forward(port, tcp, swarms.utp.is_some(), stop.clone());
             }
         }
-        Ok(Self { swarms, _stop: guard })
+        Ok(Self { swarms, _stop: guard, activity })
+    }
+
+    pub(super) fn settings(&self) -> &crate::TorrentSettings {
+        &self.swarms.options
+    }
+
+    /// A limit retires the swarm without deleting any data. A subsequent settings change re-evaluates it.
+    pub(super) fn tick(&self) -> Result<(), String> {
+        let mut torrents = self.swarms.torrents.write().unwrap();
+        if torrents.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.activity.lock().unwrap();
+        let tx = db.transaction().map_err(err)?;
+        let mut done = vec![];
+        for torrent in torrents.values() {
+            if torrent.reached(&self.swarms.options) {
+                if self.swarms.options.seed_action == SeedAction::SuperSeed {
+                    torrent.super_seed.store(true, Relaxed);
+                } else {
+                    torrent.stop.cancel();
+                    done.push(torrent.seed.source.infohash.clone());
+                }
+            }
+            torrent.report(&tx, !torrent.stop.is_cancelled())?;
+        }
+        tx.commit().map_err(err)?;
+        torrents.retain(|_, t| !t.stop.is_cancelled());
+        drop(db);
+        drop(torrents);
+        for hash in done {
+            self.finish(&hash)?
+        }
+        Ok(())
+    }
+
+    fn finish(&self, hash: &[u8]) -> Result<(), String> {
+        match self.settings().seed_action {
+            SeedAction::Remove => ledger::retire(&self.swarms.base, hash)?,
+            SeedAction::Free => {
+                super::seeding::release_seed(&self.swarms.store, hash, None)?;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    /// Disconnect peers that still have the old bitfield. The next pass
+    /// advertises only the remaining pieces of a partially removed seed.
+    pub(super) fn withdraw(&self, hash: &[u8]) {
+        let Some(key) = hash.get(..20) else { return };
+        let mut torrents = self.swarms.torrents.write().unwrap();
+        if torrents.get(key).is_some_and(|t| t.seed.source.infohash.as_slice() == hash) {
+            let torrent = torrents.remove(key).unwrap();
+            torrent.stop.cancel();
+            let _ = torrent.report(&self.activity.lock().unwrap(), false);
+        }
     }
 
     /// Seed these torrents and no others.
+    #[cfg(test)]
     pub fn set(&self, seeds: Vec<Seed>) {
+        self.schedule(seeds, 0)
+    }
+    pub fn schedule(&self, seeds: Vec<Seed>, downloads: usize) {
+        let policy = self.settings();
+        let budget = if policy.queueing {
+            cap(policy.max_uploads).min(cap(policy.max_active).saturating_sub(downloads))
+        } else {
+            usize::MAX
+        };
+        let mut active = 0;
         let mut wanted: BTreeMap<Key, Seed> = BTreeMap::new();
         for seed in seeds {
             if let Some(key) = seed.source.infohash.get(..20).and_then(|k| k.try_into().ok()) {
@@ -371,25 +522,62 @@ impl Seeder {
         }
         let mut torrents = self.swarms.torrents.write().unwrap();
         torrents.retain(|key, torrent| {
-            let same = wanted.get(key) == Some(&torrent.seed);
+            let fast =
+                torrent.rate.lock().unwrap().counts(torrent.uploaded.load(Relaxed), policy.slow_upload_kib, policy);
+            let same = wanted.get(key) == Some(&torrent.seed) && (!fast || active < budget);
+            if same && fast {
+                active += 1
+            }
             if !same {
                 torrent.stop.cancel();
+                if let Err(e) = torrent.report(&self.activity.lock().unwrap(), false) {
+                    eprintln!("Seeding: {e}");
+                }
             }
             same
         });
         wanted.retain(|key, _| !torrents.contains_key(key));
         drop(torrents);
         for (key, seed) in wanted {
-            let torrent = match Torrent::load(&self.swarms.store, &seed) {
-                Ok(torrent) => Arc::new(Torrent { stop: self.swarms.stop.child_token(), ..torrent }),
+            if active >= budget {
+                break;
+            }
+            let load = || -> Result<Torrent, String> {
+                let previous = activity::start(&self.activity.lock().unwrap(), &seed.source.infohash)?;
+                let torrent = Torrent::load(&self.swarms.store, &seed)?;
+                Ok(Torrent {
+                    previous,
+                    slots: Arc::new(Semaphore::new(cap(policy.slots_per_torrent))),
+                    stop: self.swarms.stop.child_token(),
+                    ..torrent
+                })
+            };
+            let torrent = match load() {
+                Ok(t) if t.reached(policy) && policy.seed_action != SeedAction::SuperSeed => {
+                    if let Err(e) = self.finish(&seed.source.infohash) {
+                        eprintln!("Seeding: {e}")
+                    }
+                    continue;
+                }
+                Ok(t) => Arc::new(t),
                 Err(e) => {
                     eprintln!("Seeding {}: {e}", hex::encode(key));
                     continue;
                 }
             };
+            if policy.proxied()
+                && !policy
+                    .trackers_for(ledger::with_trackers(&self.swarms.base, &seed.source).trackers, torrent.private)
+                    .iter()
+                    .any(|t| swarm::proxy_tracker(t).is_some())
+            {
+                continue;
+            }
+            torrent.super_seed.store(torrent.reached(policy), Relaxed);
+            active += 1;
             self.swarms.torrents.write().unwrap().insert(key, torrent.clone());
             if !self.swarms.offline {
-                tokio::spawn(until(torrent.stop.clone(), self.swarms.clone().announce(torrent)));
+                tokio::spawn(self.swarms.clone().announce(torrent));
             }
         }
     }
@@ -431,6 +619,15 @@ impl Seeder {
     }
 }
 
+impl Drop for Seeder {
+    fn drop(&mut self) {
+        self.swarms.stop.cancel();
+        if let Err(e) = self.tick() {
+            eprintln!("Seeding: {e}");
+        }
+    }
+}
+
 /// Listen at this port or at another one, on all addresses or only IPv4. Returns whether it got the port.
 pub(super) fn listen(port: u16) -> Result<(TcpListener, bool), String> {
     let mut last = String::new();
@@ -462,24 +659,14 @@ fn frame(id: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-struct Announced(Arc<Torrent>);
-
-impl TorrentStatsProvider for Announced {
-    fn get(&self) -> TrackerCommsStats {
-        // Trackers that keep accounts add up what is downloaded, so this leaves out what an earlier run did.
-        let uploaded_bytes = self.0.uploaded.load(Relaxed);
-        TrackerCommsStats { uploaded_bytes, total_bytes: self.0.missing, ..Default::default() }
-    }
-}
-
 impl Swarms {
     async fn accept(self: Arc<Self>, listener: TcpListener) {
         loop {
             match listener.accept().await {
-                Ok((tcp, _)) => {
+                Ok((tcp, addr)) => {
                     let _ = tcp.set_nodelay(true);
                     let (read, write) = tcp.into_split();
-                    self.clone().welcome(read, write);
+                    self.clone().welcome(addr, read, write);
                 }
                 // Out of file handles, for example.
                 Err(_) => sleep(Duration::from_millis(200)).await,
@@ -489,16 +676,20 @@ impl Swarms {
 
     async fn accept_utp(self: Arc<Self>, utp: Arc<UtpSocketUdp>) {
         while let Ok(stream) = utp.accept().await {
+            let addr = stream.remote_addr();
             let (read, write) = stream.split();
-            self.clone().welcome(read, write);
+            self.clone().welcome(addr, read, write);
         }
     }
 
-    fn welcome<R, W>(self: Arc<Self>, mut read: R, mut write: W)
+    fn welcome<R, W>(self: Arc<Self>, addr: SocketAddr, mut read: R, mut write: W)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        if self.options.blocked(addr) {
+            return;
+        }
         let Ok(permit) = self.connections.clone().try_acquire_owned() else { return };
         tokio::spawn(until(self.stop.clone(), async move {
             let _permit = permit;
@@ -509,7 +700,7 @@ impl Swarms {
             let torrent = self.torrents.read().unwrap().get(&hello[28..48]).cloned();
             let Some(torrent) = torrent.filter(|_| hello[48..] != self.id) else { return };
             if write.write_all(&self.hello(&torrent)).await.is_ok() {
-                self.talk(&torrent, &hello, read, write).await;
+                until(torrent.stop.clone(), self.talk(&torrent, addr, &hello, read, write)).await;
             }
         }));
     }
@@ -528,7 +719,10 @@ impl Swarms {
 
     /// Connect to a peer that may want something, unless it was tried a while ago.
     fn consider(self: &Arc<Self>, torrent: &Arc<Torrent>, peer: SocketAddr) {
-        if !(self.offline || swarm::public(peer)) || torrent.peers.load(Relaxed) >= PER_TORRENT {
+        if self.options.blocked(peer)
+            || !(self.offline || swarm::public(peer))
+            || torrent.peers.load(Relaxed) >= cap(self.options.connections_per_torrent)
+        {
             return;
         }
         {
@@ -540,7 +734,10 @@ impl Swarms {
                 tried.retain(|_, at| at.elapsed() < REDIAL);
             }
             // Leave room for peers that connect by themselves.
-            if self.connections.available_permits() <= CONNECTIONS / 4 || tried.len() >= 4096 {
+            if self.connections.available_permits()
+                <= if self.options.proxied() { 0 } else { cap(self.options.max_connections) / 4 }
+                || tried.len() >= 4096
+            {
                 return;
             }
             tried.insert(peer, Instant::now());
@@ -551,17 +748,22 @@ impl Swarms {
             let _permit = permit;
             sleep(swarm::turn(peer)).await;
             let begun;
-            if let Ok(Ok(tcp)) = timeout(DIAL, TcpStream::connect(peer)).await {
+            let tcp = if this.options.protocol == PeerProtocol::Utp {
+                None
+            } else {
+                timeout(DIAL, swarm::connect(&this.options.connection, peer)).await.ok().and_then(Result::ok)
+            };
+            if let Some(tcp) = tcp {
                 let _ = tcp.set_nodelay(true);
                 let (read, write) = tcp.into_split();
                 begun = Instant::now();
-                this.greet(&torrent, read, write).await;
+                this.greet(&torrent, peer, read, write).await;
             } else {
                 let Some(utp) = &this.utp else { return };
                 let Ok(Ok(stream)) = timeout(DIAL, utp.connect(peer)).await else { return };
                 let (read, write) = stream.split();
                 begun = Instant::now();
-                this.greet(&torrent, read, write).await;
+                this.greet(&torrent, peer, read, write).await;
             }
             if begun.elapsed() < BRIEF {
                 torrent.tried.lock().unwrap().remove(&peer);
@@ -569,7 +771,13 @@ impl Swarms {
         }));
     }
 
-    async fn greet<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(&self, torrent: &Torrent, mut read: R, mut write: W) {
+    async fn greet<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        torrent: &Torrent,
+        addr: SocketAddr,
+        mut read: R,
+        mut write: W,
+    ) {
         let mut hello = [0; 68];
         let work = async {
             write.write_all(&self.hello(torrent)).await?;
@@ -580,16 +788,32 @@ impl Swarms {
             && hello[28..48] == torrent.key
             && hello[48..] != self.id;
         if right {
-            self.talk(torrent, &hello, read, write).await;
+            self.talk(torrent, addr, &hello, read, write).await;
         }
     }
 
     /// Serve a peer until it has enough.
-    async fn talk<R, W>(&self, torrent: &Torrent, hello: &[u8; 68], mut read: R, write: W)
+    async fn talk<R, W>(&self, torrent: &Torrent, addr: SocketAddr, hello: &[u8; 68], mut read: R, write: W)
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
+        struct Connected<'a>(&'a Torrent, Key);
+        impl Drop for Connected<'_> {
+            fn drop(&mut self) {
+                self.0.connected.lock().unwrap().remove(&self.1);
+            }
+        }
+        let id = hello[48..].try_into().unwrap();
+        let stats = activity::ConnectionStats::new(addr);
+        {
+            let mut peers = torrent.connected.lock().unwrap();
+            if peers.len() >= cap(self.options.connections_per_torrent) || peers.contains_key(&id) {
+                return;
+            }
+            peers.insert(id, stats.clone());
+        }
+        let _connected = Connected(torrent, id);
         let _count = Count::new(&torrent.peers);
         let (send, receive) = mpsc::channel(256);
         // A bitfield is the largest message of a peer that sends no data.
@@ -608,6 +832,7 @@ impl Swarms {
             }
         };
         let mut peer = Peer {
+            stats,
             swarms: self,
             torrent,
             write,
@@ -630,50 +855,54 @@ impl Swarms {
 
     /// Tell the trackers of a torrent, and meet the peers that they know.
     async fn announce(self: Arc<Self>, torrent: Arc<Torrent>) {
+        let mut session = Session::default();
+        let ask = || Announce {
+            hash: torrent.key,
+            id: self.id,
+            port: self.port,
+            left: torrent.missing,
+            uploaded: torrent.uploaded.load(Relaxed),
+            ..Default::default()
+        };
         let mut pause = Duration::from_secs(30);
-        loop {
-            let trackers = ledger::with_trackers(&self.base, &torrent.seed.source).trackers;
-            if trackers.is_empty() {
-                return;
-            }
-            let count = trackers.len();
-            let found = futures::future::join_all(trackers.iter().map(|t| swarm::tracker(t))).await;
-            let mut found: Vec<_> = found
-                .into_iter()
-                .flatten()
-                .filter_map(|(mut url, addr)| {
-                    if url.scheme() == "udp" {
-                        url.set_ip_host(addr.ip()).ok()?;
+        let work = async {
+            loop {
+                let trackers = self
+                    .options
+                    .trackers_for(ledger::with_trackers(&self.base, &torrent.seed.source).trackers, torrent.private);
+                if trackers.is_empty() {
+                    return;
+                }
+                let result = session.announce(&self.options, &trackers, torrent.private, ask()).await;
+                torrent.proxy_error.store(self.options.proxied() && result.is_err(), Relaxed);
+                match result {
+                    Ok((peers, interval)) => {
+                        for peer in peers {
+                            self.consider(&torrent, peer);
+                        }
+                        pause = Duration::from_secs(30);
+                        sleep(interval).await;
                     }
-                    Some(url)
-                })
-                .collect();
-            // A computer can be offline when Nova starts, or have no name server.
-            let complete = found.len() == count;
-            if torrent.private {
-                found.truncate(1);
-            }
-            let end = tokio::time::Instant::now() + if complete { LOOKUP } else { pause };
-            pause = (pause * 2).min(LOOKUP);
-            let found: HashSet<_> = found.into_iter().collect();
-            if let (false, Ok(client), Ok(udp)) =
-                (found.is_empty(), swarm::http(), UdpTrackerClient::new(self.stop.child_token(), None).await)
-            {
-                let stats = Box::new(Announced(torrent.clone()));
-                let (key, id) = (Id20::new(torrent.key), Id20::new(self.id));
-                if let Some(mut peers) = TrackerComms::start(key, id, found, stats, None, self.port, client, udp) {
-                    while let Ok(Some(peer)) = tokio::time::timeout_at(end, peers.next()).await {
-                        self.consider(&torrent, peer);
+                    Err(_) => {
+                        sleep(pause).await;
+                        pause = (pause * 2).min(LOOKUP);
                     }
                 }
             }
-            tokio::time::sleep_until(end).await;
+        };
+        until(torrent.stop.clone(), work).await;
+        if session.started()
+            && crate::extensions::is_enabled(&self.base, crate::BITTORRENT)
+            && activity::settings(&self.base).is_ok_and(|s| s.connection == self.options.connection)
+        {
+            session.finish(&self.options, ask(), false).await;
         }
     }
 
     /// Tell the DHT of each torrent now and then.
     async fn tell_dht(self: Arc<Self>) {
         let mut dht: Option<Dht> = None;
+        let mut _guard = None;
         loop {
             let mut due: Vec<_> = self.torrents.read().unwrap().values().filter(|t| !t.private).cloned().collect();
             due.retain(|t| t.announced.lock().unwrap().is_none_or(|at| at.elapsed() >= DHT_AGAIN));
@@ -684,8 +913,11 @@ impl Swarms {
                 continue;
             }
             if dht.is_none() {
-                match DhtBuilder::new().await {
-                    Ok(new) => dht = Some(new),
+                match super::discovery::dht(&self.options.connection).await {
+                    Ok(new) => {
+                        _guard = Some(new.cancellation_token().clone().drop_guard());
+                        dht = Some(new);
+                    }
                     Err(_) => {
                         sleep(Duration::from_secs(60)).await;
                         continue;
@@ -697,11 +929,14 @@ impl Swarms {
             let search = |torrent: Arc<Torrent>| async move {
                 *torrent.announced.lock().unwrap() = Some(Instant::now());
                 let mut peers = node.get_peers(Id20::new(torrent.key), Some(this.port));
-                let _ = timeout(DHT_SEARCH, async {
-                    while let Some(peer) = peers.next().await {
-                        this.consider(&torrent, peer);
-                    }
-                })
+                let _ = timeout(
+                    DHT_SEARCH,
+                    until(torrent.stop.clone(), async {
+                        while let Some(peer) = peers.next().await {
+                            this.consider(&torrent, peer);
+                        }
+                    }),
+                )
                 .await;
             };
             futures::future::join_all(due.into_iter().map(search)).await;
@@ -710,6 +945,7 @@ impl Swarms {
 }
 
 struct Peer<'a, W> {
+    stats: Arc<activity::ConnectionStats>,
     swarms: &'a Swarms,
     torrent: &'a Torrent,
     write: W,
@@ -735,14 +971,28 @@ impl<W: AsyncWrite + Unpin> Peer<'_, W> {
             let about = self.about();
             self.send(&frame(EXTENDED, &[&[0], &about])).await?;
         }
-        self.send(&frame(BITFIELD, &[&torrent.bits])).await?;
-        let mut turn: Option<(OwnedSemaphorePermit, Instant)> = None;
-        type Ask<'a> = futures::future::BoxFuture<'a, OwnedSemaphorePermit>;
+        let mut offered = None;
+        if !torrent.super_seed.load(Relaxed) {
+            self.send(&frame(BITFIELD, &[&torrent.bits])).await?;
+        }
+        type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+        let mut turn: Option<(Permits, Instant)> = None;
+        type Ask<'a> = futures::future::BoxFuture<'a, Permits>;
         let mut asked: Option<Ask> = None;
         loop {
             // All that came in, as it may cancel a request.
             while let Ok(message) = incoming.try_recv() {
                 self.receive(message).await?;
+            }
+            if torrent.super_seed.load(Relaxed)
+                && offered.is_none_or(|p: u32| self.bits[p as usize / 8] & (128 >> (p % 8)) != 0)
+            {
+                let first = torrent.next_piece.fetch_add(1, Relaxed) as u32 % torrent.pieces;
+                let p = (0..torrent.pieces)
+                    .map(|i| (i + first) % torrent.pieces)
+                    .find(|&p| torrent.has(p) && self.bits[p as usize / 8] & (128 >> (p % 8)) == 0)?;
+                self.send(&frame(HAVE, &[&p.to_be_bytes()])).await?;
+                offered = Some(p);
             }
             if !self.interested {
                 (turn, asked) = (None, None);
@@ -752,7 +1002,8 @@ impl<W: AsyncWrite + Unpin> Peer<'_, W> {
                 asked = Some(Box::pin(async move {
                     let _waiting = Count::new(&swarms.waiting);
                     // The semaphore is never closed.
-                    swarms.slots.clone().acquire_owned().await.unwrap()
+                    let local = torrent.slots.clone().acquire_owned().await.unwrap();
+                    (local, swarms.slots.clone().acquire_owned().await.unwrap())
                 }));
             }
             if turn.as_ref().is_some_and(|(_, at)| at.elapsed() > TURN) && self.swarms.waiting.load(Relaxed) > 0 {
@@ -794,10 +1045,14 @@ impl<W: AsyncWrite + Unpin> Peer<'_, W> {
             set("metadata_size", Value::Int(self.torrent.metadata as i64));
         }
         set("m", Value::Dict(methods));
-        set("p", Value::Int(self.swarms.port.into()));
+        if !self.swarms.options.proxied() && !self.swarms.options.anonymous {
+            set("p", Value::Int(self.swarms.port.into()));
+        }
         set("reqq", Value::Int(MAX_QUEUE as i64 / 2));
         set("upload_only", Value::Int(1));
-        set("v", Value::Bytes(concat!("Nova ", env!("CARGO_PKG_VERSION")).into()));
+        if !self.swarms.options.anonymous {
+            set("v", Value::Bytes(concat!("Nova ", env!("CARGO_PKG_VERSION")).into()));
+        }
         bencode::encode(&Value::Dict(about))
     }
 
@@ -884,6 +1139,9 @@ impl<W: AsyncWrite + Unpin> Peer<'_, W> {
         let (&id, body) = body.split_first()?;
         if id == 0 {
             let about = bencode::decode(body).ok()?;
+            if let Some(name) = about.get("v").and_then(Value::as_str).and_then(crate::traffic::client_name) {
+                let _ = self.stats.client.set(name);
+            }
             let number = about.get("m").and_then(|m| m.get("ut_metadata")).and_then(Value::as_int);
             self.metadata = number.and_then(|n| u8::try_from(n).ok()).filter(|n| *n > 0);
             return Some(());
@@ -933,7 +1191,12 @@ impl<W: AsyncWrite + Unpin> Peer<'_, W> {
         .await
         .ok()?
         .ok()?;
+        self.torrent.last_upload.store((self.torrent.started.elapsed().as_millis() as u64).max(1), Relaxed);
         self.torrent.uploaded.fetch_add(size.into(), Relaxed);
+        self.stats.bytes.add(size as usize);
+        if self.swarms.options.seed_action != SeedAction::SuperSeed && self.torrent.reached(&self.swarms.options) {
+            self.torrent.stop.cancel();
+        }
         Some(())
     }
 }

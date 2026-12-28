@@ -35,7 +35,7 @@ impl Default for Ahead {
 }
 
 /// Answer with the objects that are here, in the order of their hashes, until the reply is full.
-pub(super) fn answer(files: &FileStore, hashes: &[u8]) -> Vec<u8> {
+pub(super) fn answer(files: &FileStore, hashes: &[u8], transfer: &mut crate::seeding::Reply<'_>) -> Vec<u8> {
     let mut reply = vec![];
     let begun = Instant::now();
     for hash in hashes.as_chunks().0 {
@@ -43,9 +43,11 @@ pub(super) fn answer(files: &FileStore, hashes: &[u8]) -> Vec<u8> {
             break;
         }
         let object = files.whole(hash).ok().flatten();
-        if !reply.is_empty() && reply.len() + 4 + object.as_ref().map_or(0, Vec::len) > TOTAL {
+        if !reply.is_empty() && reply.len() + 4 + object.as_ref().map_or(0, |(_, data)| data.len()) > TOTAL {
             break;
         }
+        let object =
+            object.filter(|(origin, bytes)| transfer.allow(hash, bytes.len() as u64, *origin)).map(|(_, bytes)| bytes);
         reply.extend(object.as_ref().map_or(ABSENT, |object| object.len() as u32).to_be_bytes());
         reply.extend(object.unwrap_or_default());
     }

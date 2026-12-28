@@ -198,6 +198,20 @@ impl Shared {
                 continue;
             }
             let found = self.find(&request);
+            #[cfg(windows)]
+            if let Some((session, path, query)) = &found {
+                if path == "compatible" && request.method == "GET" && session.can_convert() {
+                    let url = self
+                        .open
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| Arc::ptr_eq(session, &entry.session))
+                        .map(|entry| format!("http://{}/{}/file", self.host, entry.token))
+                        .ok_or(io::ErrorKind::ConnectionAborted)?;
+                    return session.convert(&url, query, &mut stream);
+                }
+            }
             let reply = match &found {
                 Some(_) if !matches!(request.method.as_str(), "GET" | "HEAD") => {
                     Reply::error(405, "Previews can only read.")

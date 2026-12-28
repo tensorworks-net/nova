@@ -68,7 +68,7 @@ fn row_menu(
         item.setSubmenu(Some(&sub));
         all.addItem(&item);
     };
-    let ends = |a: &Action| matches!(a, Action::Remove | Action::Unfollow);
+    let ends = |a: &Action| matches!(a, Action::Remove | Action::DeleteTransfer | Action::Unfollow);
     for &action in actions.iter().filter(|a| **a != Action::Expand) {
         if ends(&action) {
             submenu(add);
@@ -105,11 +105,11 @@ fn add_button(bus: &Bus, choices: &[Action], primary: bool) -> Retained<Push> {
     button
 }
 
-fn column_widths(page: &Page) -> [f64; 8] {
+fn column_widths(page: &Page) -> [f64; 9] {
     match page {
-        Page::Transfers => [172., 120., 106., 106., 102., 92., 84., 84.],
-        Page::Peers => [180., 160., 84., 96., 210., 84., 84., 84.],
-        _ => [200., 164., 98., 148., 112., 84., 84., 84.],
+        Page::Transfers => [172., 120., 196., 106., 102., 92., 110., 132., 96.],
+        Page::Peers => [180., 150., 160., 84., 96., 210., 84., 84., 84.],
+        _ => [200., 164., 98., 148., 112., 84., 84., 84., 84.],
     }
 }
 
@@ -142,7 +142,7 @@ impl Shown {
         }
         let mut cell = Shows::text(row.cell(col));
         if col > 0 {
-            cell.right = col == 2 && self.files.get();
+            cell.right = col == 2 && (self.files.get() || self.transfers.get());
             return cell;
         }
         if self.transfers.get() {
@@ -220,7 +220,6 @@ struct Mac {
     tools: Retained<NSStackView>,
     /// Works on the selected row.
     download: Retained<Push>,
-    refresh: Retained<Push>,
     search: Retained<NSSearchField>,
     _typed: Retained<Typed>,
     /// The search box with its button.
@@ -247,7 +246,7 @@ struct Mac {
     empty_title: Retained<NSTextField>,
     empty_hint: Retained<NSTextField>,
     empty_actions: Retained<NSStackView>,
-    widths: Cell<[f64; 8]>,
+    widths: Cell<[f64; 9]>,
     download_options: DownloadOptions,
     range: Retained<NSTextField>,
     peers: Retained<NSButton>,
@@ -325,13 +324,15 @@ fn connect_list(list: &Rc<Table>, bus: &Bus, shown: &Rc<Shown>, options: &Downlo
         move |action, row| bus.send(Event::Run(action, Some(row)))
     };
     let (weak, options) = (Rc::downgrade(list), options.clone());
+    let menu_list = weak.clone();
     let [cells, tones, opens, keys, menus, seen] = [(); 6].map(|_| shown.clone());
     let [open, press, key] = [(); 3].map(|_| run(bus));
-    let [picked, menu_bus, seen_bus] = [(); 3].map(|_| bus.clone());
+    let [picked, menu_bus, seen_bus, headers] = [(); 4].map(|_| bus.clone());
     list.hook(move |hooks| {
         hooks.cell = Box::new(move |row, col| cells.cell(row, col));
         hooks.tone = Box::new(move |row| tones.row(Some(row)).map_or(Tone::Plain, |r| r.tone()));
         hooks.pick = Box::new(move |row| picked.send(Event::Select(row)));
+        hooks.header = Box::new(move |column| headers.send(Event::Sort(column)));
         hooks.open = Box::new(move |i| {
             if let Some(action) = opens.row(Some(i)).and_then(|r| default_action(opens.files.get(), &r.actions)) {
                 open(action, i);
@@ -352,13 +353,15 @@ fn connect_list(list: &Rc<Table>, bus: &Bus, shown: &Rc<Shown>, options: &Downlo
         });
         hooks.menu = Box::new(move |i| {
             let row = menus.row(Some(i))?;
+            let selected = TransferSelection::native(menu_list.upgrade()?.selection());
+            let actions = selected.menu(&menus.rows.borrow(), i, &row.actions);
             let catalog = menus.catalog.borrow().clone();
             let add = row.file.as_ref().zip(catalog).map_or(vec![], |(hit, c)| c.add_options(hit));
-            if row.actions.is_empty() && add.is_empty() {
+            if actions.is_empty() && add.is_empty() {
                 return None;
             }
             let (bus, rows, key) = (menu_bus.clone(), menus.clone(), row.key());
-            Some(row_menu(&row.actions, &options.borrow(), &add, move |action| {
+            Some(row_menu(&actions, &options.borrow(), &add, move |action| {
                 // A refresh can move or remove the row while the menu is open.
                 let at = rows.rows.borrow().position(&key);
                 if let Some(at) = at {
@@ -420,16 +423,13 @@ impl Mac {
         let title = heading("All files");
         let subtitle = label("Opening library…", SMALL, MUTED);
         let tools = line(7.);
-        let refresh = button(&bus, Action::Refresh, None, false);
-        refresh.setToolTip(Some(&ns("Refresh (⌘R)")));
-        refresh.setHidden(true);
         let download = Push::new(Action::Download.label(), false, || {
             App::with(|app| app.bus.send(Event::Run(Action::Download, app.ui.list.picked())))
         });
         download.setEnabled(false);
         download.setHidden(true);
         let header = line(8.);
-        for view in [&*title as &NSView, &spring(), &download, &tools, &refresh] {
+        for view in [&*title as &NSView, &spring(), &download, &tools] {
             header.addArrangedSubview(view);
         }
         height(&header, 28.);
@@ -488,16 +488,11 @@ impl Mac {
         empty.centerYAnchor().constraintEqualToAnchor(&body.centerYAnchor()).setActive(true);
         body.heightAnchor().constraintGreaterThanOrEqualToConstant(LIST_HEIGHT).setActive(true);
 
-        let (rows, entry, last, channel) = (list.clone(), search.clone(), asked.clone(), bus.clone());
+        let rows = list.clone();
         let pane = pane::Pane::new(pane::Links {
             bus: bus.clone(),
             options: download_options.clone(),
             selected: Box::new(move || rows.picked()),
-            search: Box::new(move |query| {
-                entry.setStringValue(&ns(query));
-                last.replace(query.into());
-                channel.send(Event::Search(query.into()));
-            }),
         });
         let both = split(false, [&body, &pane.panel]);
         // The list takes the room when the window grows.
@@ -569,7 +564,6 @@ impl Mac {
             subtitle,
             tools,
             download,
-            refresh,
             search,
             _typed: typed,
             searching,
@@ -778,6 +772,9 @@ impl Mac {
 }
 
 impl Ui for Mac {
+    fn transfer_selection(&self) -> Vec<usize> {
+        self.list.selection()
+    }
     fn add_signer(&self, key: crate::controller::create::Key) {
         if let Some(keys) = self.form.borrow().as_ref().and_then(|form| form.keys.clone()) {
             keys.add_signer(key);
@@ -803,7 +800,7 @@ impl Ui for Mac {
 
     fn draw(&self, s: &Screen) {
         let previous = self.previous.replace(Some(s.location.clone()));
-        let keep = previous.as_ref().is_some_and(|p| *p == s.location);
+        let keep = previous.as_ref().is_some_and(|p| p.same_list(&s.location));
         let transfers = s.location.page == Page::Transfers;
         let old = self.shown.rows.replace(s.rows.clone());
         let selected = self.list.picked().filter(|_| keep);
@@ -812,8 +809,11 @@ impl Ui for Mac {
         } else {
             find_again(&old, selected, &s.rows)
         };
+        let mut group = TransferSelection::native(self.list.selection());
+        let selected = group.restore(&old, &s.rows, selected, keep && transfers);
+        self.list.view.setAllowsMultipleSelection(transfers);
         // Keep the first row in view where it is, unless that is the first one of all.
-        let top = if !keep || old.is_empty() || self.list.at_top() {
+        let top = if previous.as_ref() != Some(&s.location) || old.is_empty() || self.list.at_top() {
             None
         } else {
             find_again(&old, Some(self.list.top()), &s.rows)
@@ -822,7 +822,7 @@ impl Ui for Mac {
         self.menus.check(&s.location.page);
         set_text(&self.title, &s.title);
         set_text(&self.subtitle, &s.subtitle);
-        let start = s.rows.is_empty()
+        let start = s.show_empty_state()
             && s.location.query.is_empty()
             && !matches!(s.location.page, Page::Index(_) | Page::Transfers);
         self.draw_buttons(s, start);
@@ -840,12 +840,16 @@ impl Ui for Mac {
         self.shown.progress.set(s.has_progress());
         self.shown.icons.set(s.has_icons());
         self.shown.files.set(s.searchable());
-        self.list.title_columns(s.columns);
+        let headings: [_; 9] = std::array::from_fn(|i| s.location.heading(i, s.columns[i]));
+        self.list.title_columns(headings.iter().map(String::as_str));
         let widths = column_widths(&s.location.page);
         if self.widths.replace(widths) != widths || previous.is_none() {
             self.list.set_widths(&widths);
         }
         self.list.show(s.rows.len(), selected, top);
+        if transfers {
+            self.list.restore_selection(&group.indices());
+        }
         self.show_pane(s.pane());
         let moved = self.foot.isHidden() != s.pane();
         self.foot.setHidden(s.pane());
@@ -857,9 +861,8 @@ impl Ui for Mac {
         self.bus.send(Event::Select(self.list.picked()));
         self.show_form(&s.location.page, &s.catalog);
         let form = self.form.borrow().is_some();
-        self.refresh.setHidden(form);
-        self.empty.setHidden(form || !s.rows.is_empty());
-        self.list.frame.setHidden(form || s.rows.is_empty());
+        self.empty.setHidden(form || !s.show_empty_state());
+        self.list.frame.setHidden(form || s.show_empty_state());
         set_text(&self.empty_title, s.empty.0);
         set_text(&self.empty_hint, s.empty.1);
         let icon = match s.location.page {
@@ -908,11 +911,11 @@ impl Ui for Mac {
         }
     }
 
-    fn status(&self, text: &str, peers: usize) {
+    fn status(&self, text: &str, network: NetworkStatus) {
         set_text(&self.status, text);
-        let online = format!("{peers} {} online", if peers == 1 { "peer" } else { "peers" });
+        let online = network.online();
         self.peers.setTitle(&ns(&format!("●   {online}")));
-        self.menus.tip(&format!("Nova · {online}"));
+        self.menus.tip(&network.tooltip());
     }
 
     fn wait(&self, work: &mut (dyn FnMut() + Send)) {
@@ -986,13 +989,13 @@ impl Ui for Mac {
     }
 
     fn files(&self, kind: Action) -> Vec<PathBuf> {
-        let folder = kind == Action::AddFolder;
+        let folder = matches!(kind, Action::AddFolder | Action::SetLocation);
         let panel = NSOpenPanel::openPanel(main());
         panel.setCanChooseDirectories(folder);
         panel.setCanChooseFiles(!folder);
-        panel.setAllowsMultipleSelection(!folder);
+        panel.setAllowsMultipleSelection(matches!(kind, Action::AddFiles | Action::Import));
         panel.setMessage(Some(&ns(kind.label())));
-        panel.setPrompt(Some(&ns("Add")));
+        panel.setPrompt(Some(&ns(if kind == Action::SetLocation { "Set location" } else { "Add" })));
         if kind == Action::Import {
             allow_types(&panel, "torrent");
         }
@@ -1009,7 +1012,16 @@ impl Ui for Mac {
                 panel.setNameFieldStringValue(&ns(name));
                 panel.setCanCreateDirectories(true);
                 // The system adds this to a name without an ending, and asks before it replaces a file.
-                allow_types(&panel, if name == "nova.jsonld" { "jsonld" } else { "json" });
+                allow_types(
+                    &panel,
+                    if name.ends_with(".torrent") {
+                        "torrent"
+                    } else if name == "nova.jsonld" {
+                        "jsonld"
+                    } else {
+                        "json"
+                    },
+                );
                 panel.setAllowsOtherFileTypes(true);
                 panel
             }
@@ -1028,6 +1040,7 @@ impl Mac {
             dialog.add_aside(name);
         }
         let names = pages.names();
+        let single = names.len() == 1;
         let hooks = Hooks {
             cell: Box::new(move |row, _| Shows { leads: vec![Lead::Gap(8.)], ..Shows::text(names[row]) }),
             pick: Box::new(|_| shell::finish(MOVED)),
@@ -1073,7 +1086,7 @@ impl Mac {
         let body = if tabs.is_some() { column(0.) } else { line(0.) };
         width(&body, w.into());
         height(&body, f64::from(h) - 52.);
-        for view in [&side, &right] {
+        for view in [&side, &right].into_iter().skip(usize::from(single)) {
             view.setTranslatesAutoresizingMaskIntoConstraints(false);
             body.addArrangedSubview(view);
             if tabs.is_some() {
@@ -1172,7 +1185,8 @@ impl Mac {
             area.addArrangedSubview(&gap());
             let hint = pages.hint(section);
             if !hint.is_empty() {
-                add_wide(&area, &paragraph(hint, f64::from(w) - if tabs.is_some() { 0. } else { 170. } - 32., MUTED));
+                let sidebar = if single || tabs.is_some() { 0. } else { 170. };
+                add_wide(&area, &paragraph(hint, f64::from(w) - sidebar - 32., MUTED));
             }
             focus(form.first.as_deref().filter(|_| !choosing).unwrap_or(&front));
             let response = run(pages, None);
@@ -1180,9 +1194,7 @@ impl Mac {
                 return false;
             }
             let values = form.values();
-            let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| {
-                (matches!(field, Field::Buttons(_) | Field::Copyable(..)) && !value.is_empty()).then(|| value.clone())
-            });
+            let pressed = pages.fields(section).iter().zip(&values).find_map(|(field, value)| field.pressed(value));
             let pressed = pressed.or_else(|| pages.aside().filter(|_| response == ASIDE).map(str::to_owned));
             pages.keep(section, values);
             match (response, pressed) {

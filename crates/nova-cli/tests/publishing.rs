@@ -44,4 +44,16 @@ fn configure_publish_and_revoke_from_cli() {
     let v3 = run(&["publish", id, "alice"], true);
     assert_eq!(v3["index_id"], v["index_id"]);
     assert_eq!(v3["seq"], 2);
+    run(&["create", "Restricted", "--private", "--encrypted"], true);
+    let listing = run(&["keys"], true);
+    let keys = listing["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys[0]["public_key"], a["public_key"]);
+    assert_eq!(keys[0]["algorithm"], "Ed25519");
+    assert_eq!(keys[0]["indexes"], json!(["Collection 2"]));
+    for key in &keys[2..] {
+        assert!(key.get("public_key").is_none() && key.get("secret").is_none());
+        assert!(key["algorithm"].is_string());
+        assert_eq!(key["indexes"], json!(["Restricted"]));
+    }
 }

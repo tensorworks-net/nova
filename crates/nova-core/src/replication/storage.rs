@@ -21,7 +21,9 @@ pub(crate) struct Store {
     token: Option<u64>,
 }
 
+#[derive(Clone)]
 pub(super) struct Drive {
+    mount: Option<PathBuf>,
     store: Store,
     pub root: PathBuf,
     pub used: u64,
@@ -35,14 +37,32 @@ impl Drive {
         if let Some(token) = store.token {
             root.push(format!("nova-preservation-{token:016x}"));
         }
-        Self { store, root, used: 0 }
+        Self { store, root, used: 0, mount: None }
     }
     pub fn free(&self) -> u64 {
         self.store.location.limit.unwrap_or(u64::MAX).saturating_sub(self.used)
     }
+    fn scoped(mut self, base: &Path) -> Self {
+        if crate::access::profile(base) != base {
+            if self.store.token.is_some() {
+                self.mount = Some(self.root.clone());
+                self.root.push(format!("realm-{}", base.file_name().unwrap().to_string_lossy()));
+            } else {
+                self.root = base.join("replicas");
+            }
+        }
+        self
+    }
     fn online(&self) -> bool {
+        if let Some(mount) = &self.mount {
+            if mount.is_symlink() || !mount.is_dir() {
+                return false;
+            }
+        }
         !self.root.is_symlink()
-            && (self.root.is_dir() || (self.store.token.is_none() && matches!(self.root.try_exists(), Ok(false))))
+            && (self.root.is_dir()
+                || ((self.store.token.is_none() || self.mount.is_some())
+                    && matches!(self.root.try_exists(), Ok(false))))
     }
     fn check(&self) -> Result<(), String> {
         if !self.online() {
@@ -55,6 +75,13 @@ impl Drive {
     }
     pub fn directory(&self, id: &str) -> Result<PathBuf, String> {
         self.check()?;
+        if self.mount.is_some() && !self.root.exists() {
+            match fs::create_dir(&self.root) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.check()?,
+                Err(e) => return Err(err(e)),
+            }
+        }
         let path = self.root.join(id);
         // The existing root marks the mounted volume.
         match fs::create_dir(&path) {
@@ -67,7 +94,8 @@ impl Drive {
 }
 
 fn load_drives(base: &Path) -> Result<Vec<Drive>, String> {
-    let mut stores = extensions::load(base)?.preservation_locations;
+    let profile = crate::access::profile(base);
+    let mut stores = extensions::load(profile)?.preservation_locations;
     if stores.is_empty() {
         stores.push(Store { location: PreservationLocation { path: default_path(base)?, limit: None }, token: None });
     }
@@ -76,7 +104,38 @@ fn load_drives(base: &Path) -> Result<Vec<Drive>, String> {
             store.location.path = default_path(base)?;
         }
     }
-    Ok(stores.into_iter().map(Drive::new).collect())
+    let drives = stores.into_iter().map(Drive::new).collect::<Vec<_>>();
+    Ok(for_scope(&drives, base, true))
+}
+
+// Older private indexes always preserved inside their profile. Keep those
+// objects readable until relocation, but never allocate new ones there.
+fn for_scope(drives: &[Drive], base: &Path, legacy: bool) -> Vec<Drive> {
+    let mut result: Vec<_> = drives.iter().cloned().map(|d| d.scoped(base)).collect();
+    if legacy && base != crate::access::profile(base) && result.iter().all(|d| d.store.token.is_some()) {
+        result.push(Drive::new(Store {
+            location: PreservationLocation { path: base.join("replicas"), limit: Some(0) },
+            token: None,
+        }));
+    }
+    result
+}
+
+pub(super) fn charge_other_scopes(base: &Path, drives: &mut [Drive]) -> Result<(), String> {
+    for other in crate::access::bases(base).into_iter().filter(|b| b != base) {
+        let scoped = load_drives(&other)?;
+        let mut seen = HashSet::new();
+        for dir in stores(&other) {
+            let id = dir.file_name().unwrap().to_str().unwrap();
+            objects(&scoped, id, |i, key, _, size| {
+                if let Some(drive) = drives.get_mut(i).filter(|_| seen.insert(key)) {
+                    drive.used += size;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn drives(base: &Path) -> Result<Vec<Drive>, String> {
@@ -200,7 +259,26 @@ fn replica_objects_can_cross_the_windows_path_limit() {
 }
 
 impl Nova {
+    // Pin the default on first use, so changing Downloads later cannot silently
+    // strand replicas. Existing pools move only through the relocation workflow.
+    pub(super) fn initial_preservation(&self) -> Result<Option<PreservationLocation>, String> {
+        let settings = extensions::load(&self.profile)?;
+        if !settings.preservation_locations.is_empty()
+            || crate::access::bases(&self.profile).iter().any(|b| !stores(b).is_empty())
+        {
+            return Ok(None);
+        }
+        let system = crate::profile::root().is_ok_and(|root| self.profile.starts_with(root));
+        Ok((system || settings.download_folder.is_some()).then(|| PreservationLocation {
+            path: settings.download_folder.unwrap_or_else(|| self.default_downloads_dir()),
+            limit: None,
+        }))
+    }
+
     pub fn preservation_usage(&self) -> Result<Vec<PreservationUsage>, String> {
+        if let Some(location) = self.initial_preservation()? {
+            return Ok(vec![PreservationUsage { location, used: Some(0) }]);
+        }
         let drives = load_drives(&self.dir)?;
         let mut usage: Vec<_> = drives
             .iter()
@@ -220,9 +298,12 @@ impl Nova {
                 })?;
             }
         }
-        let builtin = drives.iter().position(|d| d.store.token.is_none());
-        if let Some(used) = builtin.and_then(|i| usage[i].used.as_mut()) {
-            *used += elsewhere(&self.dir)?;
+        let mut charged = drives;
+        charge_other_scopes(&self.dir, &mut charged)?;
+        for (item, drive) in usage.iter_mut().zip(charged) {
+            if let Some(n) = &mut item.used {
+                *n += drive.used;
+            }
         }
         Ok(usage)
     }
@@ -339,6 +420,47 @@ fn relocate(
     mut pending: Pending,
     commit: impl FnOnce(Vec<Store>) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut obsolete = vec![];
+    for scope in crate::access::bases(base) {
+        let from = for_scope(old, &scope, true);
+        let mut to = for_scope(next, &scope, false);
+        stage_scope(&scope, &from, &mut to, &mut pending, &mut obsolete)?;
+        for (drive, used) in next.iter_mut().zip(to) {
+            drive.used = used.used;
+        }
+    }
+    for drive in next.iter() {
+        drive.check()?;
+    }
+    commit(next.iter().map(|d| d.store.clone()).collect())?;
+    pending.files.clear();
+    for root in pending.roots.drain(..) {
+        let _ = root.keep();
+    }
+    for path in obsolete {
+        fs::remove_file(&path).map_err(|e| format!("Locations saved, but could not remove an old copy. {e}"))?;
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    for d in old {
+        if d.store.token.is_some() && !next.iter().any(|n| n.root == d.root) {
+            for scope in crate::access::bases(base).into_iter().filter(|b| b != base) {
+                let _ = fs::remove_dir(d.clone().scoped(&scope).root);
+            }
+            let _ = fs::remove_dir(&d.root);
+        }
+    }
+    Ok(())
+}
+
+fn stage_scope(
+    base: &Path,
+    old: &[Drive],
+    next: &mut [Drive],
+    pending: &mut Pending,
+    obsolete: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let destinations: Vec<_> = old.iter().map(|d| next.iter().position(|n| n.root == d.root)).collect();
     let mut moves: Vec<Relocation> = vec![];
     let mut seen = HashMap::<String, (usize, Option<usize>)>::new();
@@ -381,25 +503,9 @@ fn relocate(
             pending.files.push(link);
         }
     }
-    for drive in next.iter() {
-        drive.check()?;
-    }
-    commit(next.iter().map(|d| d.store.clone()).collect())?;
-    pending.files.clear();
-    for root in pending.roots.drain(..) {
-        let _ = root.keep();
-    }
     for m in moves {
         for id in m.datasets {
-            let dir = old[m.from].root.join(id);
-            fs::remove_file(dir.join(&m.key))
-                .map_err(|e| format!("Locations saved, but could not remove an old copy. {e}"))?;
-            let _ = fs::remove_dir(dir);
-        }
-    }
-    for (d, dest) in old.iter().zip(destinations) {
-        if dest.is_none() && d.store.token.is_some() {
-            let _ = fs::remove_dir(&d.root);
+            obsolete.push(old[m.from].root.join(id).join(&m.key));
         }
     }
     Ok(())

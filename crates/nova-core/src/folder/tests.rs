@@ -206,6 +206,48 @@ fn private_and_encrypted_folders_reveal_no_names() {
 }
 
 #[test]
+fn files_in_one_piece_need_only_one_peer_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = dir.join("source");
+    let files = [("a", body(1, 300)), ("b", body(2, 500)), ("c", body(3, 400))];
+    write(&source, &files);
+    let path = dir.join("tiny.torrent");
+    fs::write(&path, torrent("Tiny", &files, 65536, false)).unwrap();
+    let open = |name| {
+        let node = Nova::open(dir.join(name)).unwrap();
+        node.set_extension(BITTORRENT, true).unwrap();
+        let id = node.create_index("Tiny").unwrap().id;
+        node.import_torrents(&id, std::slice::from_ref(&path), &Map::new()).unwrap();
+        let hit = node.file(&id, 1).unwrap();
+        (node, hit)
+    };
+    let (seed, hit) = open("seed");
+    seed.seed_existing(&hit, &source).unwrap();
+    let server = seed.serve_direct().unwrap();
+    let (mut reader, hit) = open("reader");
+    reader.set_extension(BITTORRENT, false).unwrap();
+    reader.set_peers(vec![local(server.port)]);
+    let out = dir.join("out");
+    reader
+        .download_cancellable(
+            &hit,
+            &[],
+            Some(&out),
+            &crate::DownloadCancel::new(),
+            |_| {},
+            |_, _| {
+                // Losing the only copy after the first file must not force another fetch.
+                if source.exists() {
+                    fs::remove_dir_all(&source).unwrap();
+                }
+            },
+        )
+        .unwrap();
+    check(&out.join("Tiny"), &files);
+}
+
+#[test]
 fn equivalent_torrents_join_folders_in_either_order() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

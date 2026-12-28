@@ -70,6 +70,7 @@ impl Navigation {
     pub fn remember(&mut self, mut screen: Box<Screen>, current: &Location) {
         let loc = &screen.location;
         if !loc.is_whole()
+            || loc.sort.is_some()
             || (current.page == loc.page && current.is_whole())
             || !matches!(loc.page, Page::Library | Page::Transfers | Page::Index(_))
             || !self.catalog.as_ref().is_some_and(|c| Arc::ptr_eq(c, &screen.catalog))

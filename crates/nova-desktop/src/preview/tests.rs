@@ -662,3 +662,23 @@ fn a_preview_says_that_it_waits_for_a_peer() {
     assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (503, "No peer has this file right now."));
     assert_eq!(show(&reader, "none.txt").status(), "0 B");
 }
+
+#[cfg(windows)]
+pub(crate) fn play_and_seek(show: &dyn Fn(Arc<Session>), pump: &dyn Fn(Duration)) {
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = fs::read(std::env::var_os("NOVA_TEST_MKV").expect("Path to a seekable MKV video")).unwrap();
+    let (node, id) = node(tmp.path(), &[("movie.mkv", clip)]);
+    let hit = node.file(&id, 1).unwrap();
+    let session = Session::open(node.clone(), &Library::load(node.directory()), hit, Some("movie.mkv")).unwrap();
+    assert!(session.is_built_in());
+    show(session.clone());
+    for _ in 0..600 {
+        pump(Duration::from_millis(50));
+        let asked = session.asked.lock().unwrap();
+        if let Some(result) = asked.iter().find(|p| p.starts_with("report/")) {
+            assert_eq!(result, "report/played");
+            return;
+        }
+    }
+    panic!("No playback after seek. Requests: {:?}", session.asked.lock().unwrap());
+}

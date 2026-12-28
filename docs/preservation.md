@@ -1,7 +1,7 @@
 # Preserve a collection
 
 A catalog can still answer searches after the last copy of a file goes
-offline. Preservation lets you contribute disk space to keep the records,
+offline. Preservation lets you contribute disk space to keep the metadata,
 the files or both available to other peers.
 
 ## Offer storage
@@ -15,6 +15,12 @@ the files or both available to other peers.
    copies. **Automatically follow updates** keeps up with new publications.
 4. Choose **Preserve**. Keep Nova running to receive and serve verified
    data.
+
+New desktop profiles start with a managed folder inside Downloads unless
+you choose another preservation location. Changing the download folder
+later leaves existing replicas in place. Use **Settings > Preservation**
+to move them. Both public and private indexes use these locations and
+share their limits. Nova keeps the policy for each index in the profile.
 
 Nova compresses what it preserves when that saves space, and sends it to other
 peers in that form. Text, tables, databases and programs take between a
@@ -55,14 +61,17 @@ from your downloads, so it does not fill the [download progress bars](transfers.
 
 Reopen **Preservation** to check both bars.
 
-- **Status** counts items in the categories you chose to host. Green shows
-  file chunks held here, blue shows records held here and gray shows items
-  not held here. A group assignment or storage limit can let you reach
-  100% of your goal while holding only part of the index.
+- **Status** shows how many metadata entries and file chunks you hold in
+  each category you chose to host. **Metadata held** is blue, **Chunks held**
+  is green and **Not held locally** is gray. A group assignment or storage
+  limit can let you reach 100% of your goal while holding only part of the index.
 - **Health** counts items checked against the copy target. Green means the
   target is met. Amber means other peers reported some copies but fewer
   than the target. Red means no other peer reported a copy. The **Below
   target** count includes both amber and red. Peer reports can be out of date.
+
+During a preservation transfer, the **Metadata entries** and **File chunks**
+columns in **Transfers** show how many of each you hold so far.
 
 **Stop preserving** ends the work at any time, even during the first copy,
 and releases the space it used. Your saved downloads and files you

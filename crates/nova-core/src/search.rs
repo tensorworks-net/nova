@@ -18,6 +18,13 @@ pub struct Hit {
     pub file: FileEntry,
 }
 
+impl Hit {
+    /// Standalone torrents have a transfer key but no index or entry number.
+    pub fn is_standalone_torrent(&self) -> bool {
+        self.index_id.starts_with("bittorrent:")
+    }
+}
+
 #[derive(Serialize)]
 pub struct SearchPage {
     pub hits: Vec<Hit>,

@@ -1,11 +1,20 @@
+pub(crate) mod activity;
 pub(crate) mod ledger;
+mod local;
+mod partial;
+pub(crate) use partial::Partials;
 pub(crate) mod magnet;
 pub(crate) mod pieces;
-mod router;
+use crate::router;
 pub(crate) mod seeder;
 pub(crate) mod seeding;
 pub(crate) mod swarm;
 
+mod discovery;
+mod filter;
+pub(crate) mod options;
+mod queue;
+mod tracker;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -28,6 +37,27 @@ use crate::index::NewFile;
 use crate::throttle::Limits;
 
 pub const TORRENTS_DIR: &str = "torrents";
+
+/// Never use a metainfo path to migrate or remove files outside the legacy cache.
+pub(crate) fn legacy_member(cache: &std::path::Path, member: &str) -> Option<std::path::PathBuf> {
+    if !crate::folder::valid_path(member)
+        || member.contains('\\')
+        || !pieces::windows_path(member)
+        || cache.is_symlink()
+        || cache.parent()?.is_symlink()
+    {
+        return None;
+    }
+    let mut path = cache.to_owned();
+    for part in member.split('/') {
+        path.push(part);
+        if path.is_symlink() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 pub(crate) const MAX_INFO_SIZE: u64 = 64 * 1024 * 1024;
 const BLOCKED: &str = "\
 nova:0.0.0.0-0.255.255.255
@@ -56,7 +86,11 @@ pub(crate) fn port(profile: &Path) -> Result<u16, String> {
         return Ok(port);
     }
     // Below the ports that systems hand out to outgoing connections.
-    let free = |port: u16| std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_ok();
+    // A restricted route checks availability on the chosen address when
+    // opening the actual listener. Do not probe wildcard ports in that case.
+    let free = |port: u16| {
+        settings.connection.restricted() || std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_ok()
+    };
     let random = || rand::random::<u16>() % 12_000 + 20_000;
     let port = (0..50).map(|_| random()).find(|&port| free(port) && free(port + 1)).unwrap_or_else(random);
     settings.torrent_port = Some(port);
@@ -160,14 +194,20 @@ impl Drop for Count<'_> {
 /// The files of one torrent that downloads wait for.
 #[derive(Default)]
 struct Wanted {
+    partials: Partials,
+    stream: Option<(std::sync::Weak<ManagedTorrent>, tokio::runtime::Handle)>,
     /// By download.
     files: HashMap<u64, HashSet<usize>>,
     /// Finished files that are in the store now.
     taken: HashSet<usize>,
+    /// Shared by downloads of the same torrent, including batches of tiny files.
+    reported: Option<Instant>,
+    counters: HashMap<String, (u64, u64)>,
 }
 
 pub struct Bridge {
     dir: PathBuf,
+    queue: queue::Queue,
     session: Arc<tokio::sync::Mutex<Option<Arc<Session>>>>,
     opts: BridgeOptions,
     settings: Option<PathBuf>,
@@ -176,6 +216,8 @@ pub struct Bridge {
     /// Held while a torrent enters or leaves the client.
     gate: tokio::sync::Mutex<()>,
     searches: Arc<AtomicUsize>,
+    // Reuse the peers that supplied magnet metadata for the actual download.
+    candidates: Mutex<discovery::Candidates>,
     pub(crate) seeder: Mutex<Option<seeding::Active>>,
 }
 
@@ -199,14 +241,29 @@ impl Bridge {
     pub fn with_options(data_dir: &Path, opts: BridgeOptions) -> Self {
         Self {
             dir: data_dir.join(TORRENTS_DIR),
+            queue: Default::default(),
             session: Default::default(),
             opts,
             settings: None,
             wanted: Default::default(),
             gate: Default::default(),
             searches: Default::default(),
+            candidates: Default::default(),
             seeder: Default::default(),
         }
+    }
+
+    /// Borrow the active swarm without registering a second download, changing
+    /// its file selection, or keeping the torrent alive after the last owner leaves.
+    pub(crate) fn preview(&self, source: &TorrentSource) -> Option<Preview> {
+        let file = usize::try_from(source.file?).ok()?;
+        let wanted = self.wanted.lock().unwrap();
+        let torrent = wanted.get(&source.infohash[..])?;
+        if !torrent.files.values().any(|files| files.contains(&file)) {
+            return None;
+        }
+        let (handle, runtime) = torrent.stream.as_ref()?;
+        Some(Preview { handle: handle.upgrade()?, runtime: runtime.clone(), file })
     }
 
     /// The infohashes of all torrents that are being downloaded.
@@ -224,18 +281,23 @@ impl Bridge {
 
     /// Where to listen: at the port from the settings, or at any other while that is taken.
     /// Also returns whether a router has to let peers in there.
-    fn listener(&self) -> Result<(ListenerOptions, bool), String> {
-        let mut options = ListenerOptions { mode: ListenerMode::TcpAndUtp, ..Default::default() };
+    fn listener(&self, policy: &crate::TorrentSettings) -> Result<(ListenerOptions, bool), String> {
+        let mut options = ListenerOptions {
+            mode: match policy.protocol {
+                crate::PeerProtocol::Tcp => ListenerMode::TcpOnly,
+                crate::PeerProtocol::Utp => ListenerMode::UtpOnly,
+                crate::PeerProtocol::Both => ListenerMode::TcpAndUtp,
+            },
+            ..Default::default()
+        };
         let mut port = 0;
-        let mut forward = false;
         if let Some(profile) = &self.settings {
             port = self::port(profile)? + 1;
-            forward = crate::extensions::option(profile, crate::BITTORRENT, crate::FORWARD);
         }
         let (listener, fixed) = seeder::listen(port)?;
         options.listen_addr = listener.bind_addr();
         options.ipv4_only = options.listen_addr.is_ipv4();
-        Ok((options, fixed && forward && port != 0))
+        Ok((options, fixed && policy.connection.upnp && port != 0))
     }
 
     async fn session(&self) -> Result<Arc<Session>, String> {
@@ -244,25 +306,54 @@ impl Bridge {
         if self.settings.as_ref().is_some_and(|dir| !crate::extensions::is_enabled(dir, crate::BITTORRENT)) {
             return Err("BitTorrent has been turned off.".into());
         }
+        let policy = self.settings.as_deref().map(activity::settings).transpose()?.unwrap_or_default();
+        if policy.connection.restricted() {
+            return Err("BitTorrent connection changed. Retry the transfer.".into());
+        }
         if let Some(session) = slot.as_ref() {
             return Ok(Arc::clone(session));
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let blocklist_url = if self.settings.is_some() {
             let path = std::path::absolute(self.dir.join("blocked.p2p")).map_err(|e| e.to_string())?;
-            std::fs::write(&path, BLOCKED).map_err(|e| e.to_string())?;
+            let mut blocked = String::from(BLOCKED);
+            for (start, end) in policy.ranges.iter() {
+                blocked.push_str(&format!("filter:{start}-{end}\n"))
+            }
+            for ip in &policy.banned {
+                blocked.push_str(&format!("nova:{ip}-{ip}\n"))
+            }
+            std::fs::write(&path, blocked).map_err(|e| e.to_string())?;
             Some(url::Url::from_file_path(&path).map_err(|_| "Invalid torrents folder")?.to_string())
         } else {
             None
         };
-        let (listen, forward) = if self.opts.listen { Some(self.listener()?).unzip() } else { (None, None) };
+        let (listen, forward) = if self.opts.listen { Some(self.listener(&policy)?).unzip() } else { (None, None) };
         let limits = self.settings.as_ref().map(|dir| Limits::of(dir));
         let options = SessionOptions {
             blocklist_url,
-            dht: if self.opts.disable_dht {
+            disable_local_service_discovery: !policy.local_discovery || policy.anonymous,
+            connect: Some(librqbit::ConnectionOptions {
+                enable_tcp: policy.protocol != crate::PeerProtocol::Utp,
+                ..Default::default()
+            }),
+            peer_limit: Some(options::cap(policy.connections_per_torrent).min(options::cap(policy.max_connections))),
+            concurrent_init_limit: Some(options::cap(policy.max_checking)),
+            peer_id: policy.anonymous.then(|| librqbit::dht::Id20::new(policy.peer_id())),
+            client_name_and_version: policy.anonymous.then(String::new),
+            dht: if self.opts.disable_dht || !policy.dht {
                 None
             } else {
-                Some(DhtSessionConfig { persistence: None, ..Default::default() })
+                Some(DhtSessionConfig {
+                    bootstrap_addrs: Some(discovery::bootstrap()),
+                    // A second CLI or desktop process may already have the last port.
+                    port: Some(0),
+                    persistence: self
+                        .settings
+                        .as_ref()
+                        .filter(|_| !policy.anonymous)
+                        .and_then(|_| discovery::persistence(&self.dir)),
+                })
             },
             persistence: None,
             listen,
@@ -276,7 +367,12 @@ impl Bridge {
             .await
             .map_err(|e| format!("starting the BitTorrent client: {e:#}"))?;
         if let Some(addr) = session.listen_addr().filter(|_| forward == Some(true)) {
-            router::forward(addr.port(), session.cancellation_token().child_token());
+            router::forward(
+                addr.port(),
+                policy.protocol != crate::PeerProtocol::Utp,
+                policy.protocol != crate::PeerProtocol::Tcp,
+                session.cancellation_token().child_token(),
+            );
         }
         *slot = Some(Arc::clone(&session));
         if let Some(dir) = self.settings.clone() {
@@ -301,7 +397,10 @@ impl Bridge {
                         used = Instant::now();
                     }
                     let idle = used.elapsed() > LINGER;
-                    if idle || !crate::extensions::is_enabled(&dir, crate::BITTORRENT) {
+                    if idle
+                        || !crate::extensions::is_enabled(&dir, crate::BITTORRENT)
+                        || !activity::settings(&dir).is_ok_and(|o| o == policy)
+                    {
                         slot.take();
                         active.stop().await;
                         break;
@@ -332,28 +431,57 @@ impl Bridge {
     }
 
     pub async fn stop(&self) {
+        self.candidates.lock().unwrap().clear();
         if let Some(session) = self.session.lock().await.take() {
             session.stop().await;
         }
     }
 
     /// Have the client download these files of a torrent together. They are given up when the result is dropped.
-    pub async fn join(self: &Arc<Self>, info: &[u8], t: &TorrentSource, files: Vec<Member>) -> Result<Managed, String> {
-        let bytes = bencode::torrent_file(info, &swarm::public_trackers(&t.trackers).await)?;
+    pub async fn join(
+        self: &Arc<Self>,
+        info: &[u8],
+        t: &TorrentSource,
+        files: Vec<Member>,
+        prepare: impl FnOnce() -> Result<Partials, String>,
+    ) -> Result<Managed, String> {
         let _gate = self.gate.lock().await;
         let session = self.session().await?;
+        let policy = self.settings.as_deref().map(activity::settings).transpose()?.unwrap_or_default();
+        if policy.connection.restricted() {
+            return Err("Connection changed. Retry the transfer.".into());
+        }
+        let trackers = swarm::public_trackers(&t.trackers, &policy).await;
+        let bytes = bencode::torrent_file(info, &trackers)?;
+        let mut initial = self.opts.initial_peers.clone();
+        initial.extend(self.candidates.lock().unwrap().take(&t.infohash, &policy));
         let (key, user) = (t.infohash.to_vec(), rand::random());
+        let existing = self.wanted.lock().unwrap().get(&key).map(|w| w.partials.clone());
+        let partials = match existing {
+            Some(paths) => paths,
+            None => prepare()?,
+        };
         let union: Vec<_> = {
             let mut wanted = self.wanted.lock().unwrap();
             let torrent = wanted.entry(key.clone()).or_default();
+            torrent.partials = partials.clone();
             torrent.files.insert(user, files.iter().map(|m| m.file).collect());
             torrent.files.values().flatten().copied().collect::<HashSet<_>>().into_iter().collect()
         };
         let opts = AddTorrentOptions {
+            storage_factory: Some(Box::new(partials.clone())),
             only_files: Some(union),
             overwrite: true,
-            output_folder: Some(self.dir.join(hex::encode(&key)).to_string_lossy().into_owned()),
-            initial_peers: Some(self.opts.initial_peers.clone()).filter(|peers| !peers.is_empty()),
+            output_folder: Some(
+                partials
+                    .1
+                    .as_ref()
+                    .map(|dir| dir.path().to_owned())
+                    .unwrap_or_else(|| self.dir.join(hex::encode(&key)))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            initial_peers: (!initial.is_empty()).then_some(initial),
             ..Default::default()
         };
         let added = match session.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await {
@@ -366,7 +494,12 @@ impl Bridge {
         let (id, handle) = added.inspect_err(|_| {
             self.forget(&key, user);
         })?;
-        let share = Share { bridge: self.clone(), session, handle, id, key, user };
+        if let Some(active) = self.wanted.lock().unwrap().get_mut(&key) {
+            active.stream = Some((Arc::downgrade(&handle), tokio::runtime::Handle::current()));
+        }
+        let private = handle.with_metadata(|m| m.info.info().private).unwrap_or(true);
+        let sources = discovery::Sources::managed(&policy, private, &trackers);
+        let share = Share { partials, bridge: self.clone(), session, handle, id, key, user, sources };
         Ok(Managed { share: Arc::new(share), files: files.into(), runtime: tokio::runtime::Handle::current() })
     }
 
@@ -383,6 +516,56 @@ impl Bridge {
     }
 }
 
+pub(crate) struct Preview {
+    handle: Arc<ManagedTorrent>,
+    runtime: tokio::runtime::Handle,
+    file: usize,
+}
+
+impl Preview {
+    pub(crate) fn range(&self, offset: u64, size: u64, limit: u64) -> Result<std::ops::Range<u64>, String> {
+        self.handle
+            .with_metadata(|m| {
+                let file =
+                    m.file_infos.get(self.file).filter(|f| f.len == size).ok_or("Torrent preview size mismatch")?;
+                let unit = u64::from(m.lengths().default_piece_length());
+                let within = (file.offset_in_torrent + offset) % unit;
+                let start = offset.saturating_sub(within % limit);
+                Ok(start..size.min(start + limit).min(offset + unit - within))
+            })
+            .map_err(crate::protocol::err)?
+    }
+
+    /// FileStream checks the verified piece bitmap and gives the requested
+    /// position scheduling priority. Never read holes in a preallocated file.
+    pub(crate) fn read(
+        self,
+        part: &std::ops::Range<u64>,
+        size: u64,
+        cancel: &crate::DownloadCancel,
+    ) -> Result<Vec<u8>, String> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let read = async {
+            self.handle.wait_until_initialized().await.map_err(crate::protocol::err)?;
+            if self.handle.with_metadata(|m| m.file_infos.get(self.file).map(|f| f.len)).ok() != Some(Some(size)) {
+                return Err("Torrent preview size mismatch".to_string());
+            }
+            let mut stream = self.handle.stream(self.file).await.map_err(crate::protocol::err)?;
+            stream.seek(std::io::SeekFrom::Start(part.start)).await.map_err(crate::protocol::err)?;
+            let mut data = vec![0; (part.end - part.start) as usize];
+            stream.read_exact(&mut data).await.map_err(crate::protocol::err)?;
+            Ok(data)
+        };
+        self.runtime.block_on(async {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(crate::DOWNLOAD_CANCELLED.into()),
+                result = tokio::time::timeout(Duration::from_secs(20), read) =>
+                    result.map_err(|_| "Waiting for torrent pieces".to_string())?,
+            }
+        })
+    }
+}
+
 /// A file of a torrent that a download wants, by its place among the files of the download and in the torrent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Member {
@@ -392,12 +575,14 @@ pub(crate) struct Member {
 }
 
 struct Share {
+    partials: Partials,
     bridge: Arc<Bridge>,
     session: Arc<Session>,
     handle: Arc<ManagedTorrent>,
     id: usize,
     key: Vec<u8>,
     user: u64,
+    sources: discovery::Sources,
 }
 
 /// A download's share in a torrent of the client.
@@ -420,6 +605,9 @@ impl Share {
         if union.is_empty() {
             if !self.handle.is_paused() {
                 self.session.pause(&self.handle).await.map_err(failed)?;
+                if let Some(dir) = &self.bridge.settings {
+                    activity::download(dir, &self.key, None, 0);
+                }
             }
             return Ok(());
         }
@@ -431,6 +619,15 @@ impl Share {
             self.session.unpause(&self.handle).await.map_err(failed)?;
         }
         Ok(())
+    }
+
+    fn report_due(&self) -> Option<f64> {
+        let mut wanted = self.bridge.wanted.lock().unwrap();
+        let torrent = wanted.get_mut(&self.key)?;
+        if torrent.reported.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+            return None;
+        }
+        Some(torrent.reported.replace(Instant::now()).map_or(1., |last| last.elapsed().as_secs_f64()))
     }
 
     fn want(&self, files: HashSet<usize>) {
@@ -480,8 +677,11 @@ impl Share {
             let _ = self.apply().await;
             return;
         }
+        if let Some(dir) = &self.bridge.settings {
+            activity::download(dir, &self.key, None, self.handle.stats().uploaded_bytes);
+        }
         let _ = self.session.delete(TorrentIdOrHash::Id(self.id), false).await;
-        if partial {
+        if partial || self.partials.1.is_some() {
             return;
         }
         let folder = self.bridge.dir.join(hex::encode(&self.key));
@@ -499,6 +699,10 @@ impl Share {
 type Received<'a> = dyn FnMut(u64, Option<crate::BlockMap>, &[u64]) + Send + 'a;
 
 impl Managed {
+    pub fn is_partial_path(&self, number: u64) -> bool {
+        self.share.partials.0.contains_key(&(number as usize))
+    }
+
     /// Change which files to download.
     pub fn select(&self, files: Vec<Member>) -> Result<(), String> {
         self.share.want(files.iter().map(|m| m.file).collect());
@@ -554,8 +758,58 @@ impl Managed {
                 if !bridge.session.lock().await.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
                     return Err("BitTorrent has been turned off.".into());
                 }
-                if let Some(err) = handle.stats().error {
+                let stats = handle.stats();
+                if let Some(err) = stats.error {
                     return Err(format!("torrent download failed: {err}"));
+                }
+                if let (Some(dir), Some(seconds)) = (bridge.settings.as_ref(), self.share.report_due()) {
+                    let mut clients = HashMap::new();
+                    let counters: HashMap<_, _> = api
+                        .api_peer_stats(TorrentIdOrHash::Id(*id), Default::default())
+                        .map(|p| {
+                            p.peers
+                                .into_iter()
+                                .map(|(addr, p)| {
+                                    if let Some(name) = p.client_name.as_deref().and_then(crate::traffic::client_name) {
+                                        clients.insert(addr.clone(), name);
+                                    }
+                                    (addr, (p.counters.fetched_bytes, p.counters.uploaded_bytes))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut peers: Vec<_> = counters.keys().cloned().collect();
+                    peers.sort();
+                    let mut rates = HashMap::new();
+                    if let Some(torrent) = bridge.wanted.lock().unwrap().get_mut(&self.share.key) {
+                        let rate = |n: u64| (n as f64 / seconds) as u64;
+                        for (addr, &(down, up)) in &counters {
+                            let (d, u) = torrent.counters.get(addr).copied().unwrap_or_default();
+                            rates.insert(addr.clone(), (rate(down.saturating_sub(d)), rate(up.saturating_sub(u))));
+                        }
+                        torrent.counters = counters;
+                    }
+                    let rate = stats.live.as_ref().map_or(0, |l| l.download_speed.as_bytes());
+                    let eta = (rate > 0).then(|| stats.total_bytes.saturating_sub(stats.progress_bytes).div_ceil(rate));
+                    let mut discovery = self.share.sources.clone();
+                    if let Some(stats) = &stats.live {
+                        let counts = &stats.snapshot.peer_stats;
+                        discovery.seen = counts.seen as usize;
+                        discovery.connecting = counts.connecting as usize;
+                    }
+                    if discovery.dht_nodes.is_some() {
+                        discovery.dht_nodes = session.get_dht().map(discovery::nodes);
+                    }
+                    let live = activity::Live {
+                        clients,
+                        peers,
+                        rates,
+                        eta,
+                        uploaded: stats.uploaded_bytes,
+                        discovery: Some(discovery),
+                        ..Default::default()
+                    };
+                    activity::download(dir, &self.share.key, Some(live), 0);
                 }
                 let files = self.share.progress();
                 let done = files.get(file).copied().unwrap_or(0).min(size);
@@ -567,7 +821,14 @@ impl Managed {
                 });
                 progress(done, map, &files);
                 if done == size {
-                    return Ok(Some(handle.output_folder().join(relative)));
+                    return Ok(Some(
+                        self.share
+                            .partials
+                            .0
+                            .get(&file)
+                            .cloned()
+                            .unwrap_or_else(|| handle.output_folder().join(relative)),
+                    ));
                 }
                 if !self.finished(&files, file).is_empty() {
                     return Ok(None);
@@ -723,7 +984,7 @@ mod tests {
         let number = big.file.unwrap();
         let member = Member { row: 0, file: number as usize, size: big.size };
         let waiting = Arc::new(waiting);
-        let managed = waiting.join(&info, t, vec![member]).await.unwrap();
+        let managed = waiting.join(&info, t, vec![member], || Ok(Partials::default())).await.unwrap();
         let mut stop = |_: u64, _: Option<crate::BlockMap>, _: &[u64]| cancel.cancel();
         let stopped =
             tokio::time::timeout(Duration::from_secs(10), managed.receive(number, big.size, &cancel, &mut stop))
@@ -740,7 +1001,7 @@ mod tests {
             BridgeOptions { initial_peers: vec![peer], disable_dht: true, ..Default::default() },
         ));
         let cancel = crate::DownloadCancel::new();
-        let managed = bridge.join(&info, t, vec![member]).await.unwrap();
+        let managed = bridge.join(&info, t, vec![member], || Ok(Partials::default())).await.unwrap();
         let mut last = 0;
         let mut progress = |n: u64, blocks: Option<crate::BlockMap>, all: &[u64]| {
             last = n;
@@ -759,7 +1020,10 @@ mod tests {
         assert!(error.contains("bytes"), "{error}");
         // A finished file is moved out, and nothing else of the torrent stays.
         let files = FileStore::open(&client_dir.join("files")).unwrap();
-        let root = files.take(&path, None, big.size, &cancel).unwrap();
+        let out = client_dir.join("output");
+        fs::rename(&path, &out).unwrap();
+        let (root, _) = files.verify(&out, None, Some(&cancel)).unwrap();
+        files.track(&root, &out).unwrap();
         assert_eq!(files.get(&root).unwrap().unwrap(), content);
         managed.took(number);
         drop(managed);

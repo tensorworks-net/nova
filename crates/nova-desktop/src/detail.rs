@@ -1,7 +1,7 @@
 //! What the pane below a file list shows: the selected entry, its files and its details.
 use crate::graph::{Bar, Chart};
 use crate::metadata::{shown, Shown};
-use crate::view::{size, Action, DownloadState, Priority, Row};
+use crate::view::{size, Action, DownloadState, Percent, Priority, Row};
 use nova_core::{FolderFile, Hit};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -16,6 +16,7 @@ pub struct Detail {
     /// The entry in an index. Unknown for some transfers.
     pub hit: Option<Hit>,
     pub details: Vec<Shown>,
+    pub torrent: Vec<Shown>,
     pub files: Files,
     /// Its last download.
     pub download: Option<Transfer>,
@@ -106,6 +107,7 @@ impl Detail {
             id,
             hit,
             details,
+            torrent: vec![],
             files,
             add: vec![],
             metadata,
@@ -154,8 +156,16 @@ impl Detail {
             Tab::Details => {
                 let mut rows = Vec::new();
                 if let Some(download) = &self.download {
-                    rows.extend(download.facts.iter().map(|[name, value]| Shown::field(name, value)));
+                    rows.extend(
+                        download
+                            .facts
+                            .iter()
+                            .filter(|[name, _]| name != "Seeding" || self.torrent.is_empty())
+                            .map(|[name, value]| Shown::field(name, value)),
+                    );
                 }
+                let has_eta = rows.iter().any(|r| r.name == "Time left");
+                rows.extend(self.torrent.iter().filter(|r| !has_eta || r.name != "Time left").cloned());
                 rows.extend_from_slice(&self.details);
                 rows
             }
@@ -174,20 +184,22 @@ impl Detail {
         if let Some(note) = publication {
             rows.push(Shown::field("Publication", note));
         }
-        rows.push(Shown::field("Index", &hit.index_name));
-        if let Some(id) = index_id {
-            rows.push(Shown::field("Index ID", id));
+        if !hit.is_standalone_torrent() {
+            rows.push(Shown::field("Index", &hit.index_name));
+            if let Some(id) = index_id {
+                rows.push(Shown::field("Index ID", id));
+            }
+            if index_id != Some(hit.index_id.as_str()) {
+                rows.push(Shown::field("Local index ID", &hit.index_id));
+            }
+            if let Some(index) = file.index() {
+                rows.push(Shown::field("Entry ID", file.id.to_string()));
+                rows.push(Shown::field("Linked index ID", index.index_id));
+                rows.push(Shown::field("Version", index.version));
+                return rows;
+            }
+            rows.push(Shown::field("File ID", file.id.to_string()));
         }
-        if index_id != Some(hit.index_id.as_str()) {
-            rows.push(Shown::field("Local index ID", &hit.index_id));
-        }
-        if let Some(index) = file.index() {
-            rows.push(Shown::field("Entry ID", file.id.to_string()));
-            rows.push(Shown::field("Linked index ID", index.index_id));
-            rows.push(Shown::field("Version", index.version));
-            return rows;
-        }
-        rows.push(Shown::field("File ID", file.id.to_string()));
         rows.push(Shown::field("Size", format!("{} bytes", file.size)));
         if let Some(list) = &file.files {
             rows.push(Shown::field("Files", list.count.to_string()));
@@ -280,7 +292,7 @@ pub struct FileActivity {
     pub paused: bool,
     pub held: Option<&'static str>,
     pub priority: Priority,
-    pub bar: Option<Bar>,
+    pub bar: Option<(Bar, u64)>,
 }
 
 struct Node {
@@ -299,6 +311,7 @@ struct Node {
     total: u32,
     checked: u32,
     saved: u32,
+    received: u64,
     active: u32,
     paused: bool,
     held: Option<&'static str>,
@@ -362,6 +375,23 @@ impl Tree {
             return;
         }
         self.root_bar = row.progress_bar();
+        if let Some(p) = &row.external {
+            if let Some(f) = &p.folder {
+                for (path, done, total) in
+                    f.beside.iter().map(|(s, d, t)| (s, *d, *t)).chain([(&f.file, p.done, p.total)])
+                {
+                    self.report(
+                        path,
+                        Bar {
+                            percent: Percent::of(done, total),
+                            state: Some(DownloadState::InProgress),
+                            ..Default::default()
+                        },
+                        done,
+                    );
+                }
+            }
+        }
         self.root_actions = row
             .actions
             .iter()
@@ -418,16 +448,25 @@ impl Tree {
         }
     }
 
-    pub fn report(&mut self, path: &str, bar: Bar) {
+    pub fn report(&mut self, path: &str, bar: Bar, done: u64) {
         if let Ok(i) = self.files.binary_search_by(|f| f.path.as_str().cmp(path)) {
-            self.progress.insert(self.node_of[i] as usize, bar);
+            let node = self.node_of[i] as usize;
+            let old = self.nodes[node].received;
+            let done = done.min(self.nodes[node].size);
+            self.nodes[node].received = done;
+            self.above(node, |n| n.received = n.received.saturating_sub(old).saturating_add(done));
+            self.progress.insert(node, bar);
         }
     }
 
     /// What was never downloaded has no bar.
     pub fn bar(&self, node: usize) -> Option<Bar> {
         let n = &self.nodes[node];
-        if node == 0 && (!n.dir || n.active > 0) {
+        if node == 0
+            && (!n.dir
+                || n.active > 0
+                || self.root_bar.as_ref().is_some_and(|b| b.state == Some(DownloadState::InProgress)))
+        {
             if let Some(bar) = &self.root_bar {
                 return Some(bar.clone());
             }
@@ -435,7 +474,11 @@ impl Tree {
         if let Some(bar) = self.progress.get(&node) {
             return Some(Bar { held: n.held, ..bar.clone() });
         }
-        let percent = (100 * u64::from(n.saved) / u64::from(n.total.max(1))) as u8;
+        let percent = if n.size == 0 {
+            Percent::whole(if n.saved == n.total { 100 } else { 0 })
+        } else {
+            Percent::of(n.received, n.size)
+        };
         (n.saved > 0 || n.active > 0).then(|| Bar { percent, state: self.state(node), held: n.held, chart: None })
     }
 
@@ -482,6 +525,11 @@ impl Tree {
                 checked: leaf,
                 saved: leaf * u32::from(saved.get(first).is_some_and(Option::is_some)),
                 active: 0,
+                received: if !item.dir && saved.get(first).is_some_and(Option::is_some) {
+                    files[first].size
+                } else {
+                    0
+                },
                 paused: false,
                 held: None,
                 priority: Priority::Normal,
@@ -545,13 +593,16 @@ impl Tree {
     fn total(&mut self, top: usize) {
         let end = self.nodes[top].end as usize;
         for node in self.nodes[top..end].iter_mut().filter(|n| n.dir) {
+            node.received = 0;
             (node.total, node.checked, node.saved, node.active, node.size) = (0, 0, 0, 0, 0);
         }
         for i in (top + 1..end).rev() {
             let n = &self.nodes[i];
             let (parent, total, checked, saved, active, size) =
                 (n.parent as usize, n.total, n.checked, n.saved, n.active, n.size);
+            let received = n.received;
             let up = &mut self.nodes[parent];
+            up.received = up.received.saturating_add(received);
             up.total += total;
             up.checked += checked;
             up.saved += saved;
@@ -769,18 +820,27 @@ impl Tree {
             let node = &mut self.nodes[index];
             node.active = active.is_some().into();
             node.saved = self.saved[i].is_some().into();
+            node.received = if node.saved != 0 { node.size } else { 0 };
             node.paused = false;
             node.held = None;
             if let Some(activity) = active {
                 node.paused = activity.paused;
                 node.held = activity.held;
                 node.priority = activity.priority;
-                if let Some(bar) = activity.bar {
+                if let Some((bar, done)) = activity.bar {
+                    node.received = done.min(node.size);
                     self.progress.insert(index, bar);
                 }
             }
         }
         self.total(0);
+    }
+
+    pub fn locations(&mut self, saved: Vec<Option<PathBuf>>) {
+        if saved.len() == self.files.len() {
+            self.saved = saved;
+            self.sync(|_| (None, None));
+        }
     }
 
     pub fn save(&mut self, path: &str, local: PathBuf) {
@@ -790,7 +850,9 @@ impl Tree {
         self.progress.remove(&node);
         self.nodes[node].held = None;
         self.saved[i] = Some(local);
+        let added = self.nodes[node].size.saturating_sub(self.nodes[node].received);
         let change = |n: &mut Node| {
+            n.received = n.received.saturating_add(added);
             n.active -= active;
             n.saved += saved;
         };
@@ -872,24 +934,43 @@ mod tests {
     }
 
     #[test]
+    fn partial_files_contribute_bytes_once_to_every_ancestor() {
+        let mut t = Tree::new(
+            "Weights".into(),
+            vec![FolderFile::new("a/b", 1), FolderFile::new("a/c", 9999)],
+            vec![Some("b".into()), None],
+        );
+        assert_eq!(t.bar(0).unwrap().label(), "0.0%");
+        t.sync(|p| (None, (p == "a/c").then(FileActivity::default)));
+        for done in [2000, 1000, 2499] {
+            t.report("a/c", Bar::default(), done);
+        }
+        for n in [0, at(&t, "a")] {
+            assert_eq!(t.bar(n).unwrap().label(), "25.0%");
+        }
+        t.save("a/c", "c".into());
+        assert_eq!(t.bar(0).unwrap().label(), "100.0%");
+    }
+
+    #[test]
     fn download_states_add_up() {
         let mut t = tree(&["Disc 1/a", "Disc 1/b/c", "Disc 1/b/d", "e"]);
         t.sync(|path| (None, path.starts_with("Disc 1/").then(FileActivity::default)));
         let (disc, b) = (at(&t, "Disc 1"), at(&t, "b"));
-        let percent = |t: &Tree, node| t.bar(node).map(|b| b.percent);
-        assert_eq!((percent(&t, 0), percent(&t, disc)), (Some(0), Some(0)));
+        let percent = |t: &Tree, node| t.bar(node).map(|b| b.label());
+        assert_eq!((percent(&t, 0), percent(&t, disc)), (Some("0.0%".into()), Some("0.0%".into())));
         assert_eq!(percent(&t, at(&t, "e")), None, "nobody asked for this one");
         assert_eq!((t.actions(disc), t.active(b)), (vec![Action::Cancel], Some("Disc 1/b/c")));
         for (path, local) in [("Disc 1/b/c", "/out/Album/Disc 1/b/c"), ("Disc 1/b/d", "/out/Album/Disc 1/b/d")] {
             t.save(path, local.into());
             t.save(path, local.into());
         }
-        assert_eq!((t.state(b), percent(&t, disc)), (Some(DownloadState::Complete), Some(66)));
+        assert_eq!((t.state(b), percent(&t, disc)), (Some(DownloadState::Complete), Some("71.4%".into())));
         for (node, local) in [(0, "/out/Album"), (disc, "/out/Album/Disc 1"), (b, "/out/Album/Disc 1/b")] {
             assert_eq!(t.local(node), Some(local.into()));
         }
         t.sync(|_| (None, None));
-        assert_eq!((t.state(disc), percent(&t, 0)), (None, Some(50)));
+        assert_eq!((t.state(disc), percent(&t, 0)), (None, Some("69.0%".into())));
         assert_eq!(t.actions(at(&t, "a")), [Action::FilePriority(Priority::Normal), Action::Download, Action::Preview]);
         assert_eq!(t.local(at(&t, "a")), None);
     }

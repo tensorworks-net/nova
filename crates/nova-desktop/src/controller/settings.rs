@@ -1,11 +1,14 @@
+mod torrents;
 use super::locations::{edit, edit_storage};
-use super::{keys, reveal, Bus, Controller, DownloadLocation, Event, Field, Grid, Limit, Nova, Outcome, Told, Ui};
+use super::{
+    keys, reveal, Bus, Controller, DownloadLocation, Editor, Event, Field, Grid, Limit, Nova, Outcome, Told, Ui,
+};
 use crate::limit::{amount, space};
 use crate::preview;
 use crate::system;
 use crate::view::Action;
 use nova_core::replication::{PreservationLocation, PreservationUsage};
-use nova_core::{Bandwidth, StoredKey, MIN_BANDWIDTH};
+use nova_core::{Bandwidth, PeerAssistance, StoredKey, MIN_BANDWIDTH};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -20,16 +23,30 @@ const DETAILS: &str = "Details…";
 const EXPORT: &str = "Export…";
 const IMPORT: &str = "Import…";
 
-const SECTIONS: &[&str] =
-    &["General", "Downloads", "Preservation", "Bandwidth", "Network", "Peer identity", "Keys", "Previews"];
+const SECTIONS: &[&str] = &[
+    "General",
+    "Downloads",
+    "Preservation",
+    "Bandwidth",
+    "Bridges",
+    "Peers",
+    "Keys",
+    "Previews",
+    "Connection",
+    "Seeding Limits",
+    "BitTorrent",
+];
 const GENERAL: usize = 0;
 const DOWNLOADS: usize = 1;
 const PRESERVATION: usize = 2;
 const BANDWIDTH: usize = 3;
-const NETWORK: usize = 4;
-const IDENTITY: usize = 5;
+const BRIDGES: usize = 4;
+const PEERS: usize = 5;
 const KEYS: usize = 6;
 const PREVIEWS: usize = 7;
+const CONNECTION: usize = 8;
+const SEEDING: usize = 9;
+const TORRENTS: usize = 10;
 
 /// The sections of a settings window. Changes wait here until the user saves.
 pub trait Pages {
@@ -68,6 +85,7 @@ pub trait Pages {
     fn update(&mut self) {}
     /// An action in [`Field::History`], which is always alone in its section.
     fn told(&mut self, _: &dyn Ui, _: Told) {}
+    /// A single section fills the window without a navigation menu.
     fn names(&self) -> &'static [&'static str];
     fn hint(&self, section: usize) -> &str;
     fn fields(&self, section: usize) -> Vec<Field<'_>>;
@@ -87,21 +105,34 @@ struct Values {
     storage: Vec<PreservationLocation>,
     limit: String,
     bandwidth: [String; 2],
-    network: Vec<bool>,
+    estimate_peers: bool,
+    private_peers_only: bool,
+    autonat: bool,
+    relay: bool,
+    max_circuits: String,
+    circuit_kib: String,
+    bridges: Vec<bool>,
     port: String,
+    torrent: torrents::Draft,
     new_id_on_start: bool,
 }
 
-enum NetworkSetting {
-    Private,
-    Estimate,
-    Bridge(&'static str),
-    Option(&'static str, &'static str),
+impl Values {
+    fn assistance(&self) -> Result<PeerAssistance, String> {
+        let help = PeerAssistance {
+            autonat: self.autonat,
+            relay: self.relay,
+            max_circuits: self.max_circuits.trim().parse().unwrap_or(0),
+            circuit_kib: self.circuit_kib.trim().parse().unwrap_or(0),
+        };
+        help.validate()?;
+        Ok(help)
+    }
 }
 
 pub struct Settings {
-    network: Grid,
-    network_settings: Vec<NetworkSetting>,
+    bridges: Grid,
+    bridge_ids: Vec<&'static str>,
     node: Arc<Nova>,
     bus: Bus,
     system: PathBuf,
@@ -182,29 +213,10 @@ impl Settings {
         // A key that cannot be read is replaced or imported here, so it must not keep the window closed.
         let identity = node.peer_identity();
         let bandwidth = node.bandwidth()?;
-        let mut rows = vec![];
-        let mut network_settings = vec![];
-        let mut checks = vec![];
-        let mut add = |setting, label: &str, description: &str, on| {
-            rows.push([label.to_owned(), description.to_owned()]);
-            network_settings.push(setting);
-            checks.push(on);
-        };
-        add(
-            NetworkSetting::Private,
-            "Private peers only",
-            "Restrict connections to peers with your peering keys.",
-            node.private_peers_only()?,
-        );
-        add(
-            NetworkSetting::Estimate,
-            "Estimate active peers",
-            "Exchange summaries to estimate the network size.",
-            node.peer_estimation_enabled()?,
-        );
-        for e in node.extensions()? {
+        let extensions = node.extensions()?;
+        let rows = extensions.iter().map(|e| {
             let description = match e.id {
-                nova_core::BITTORRENT => "Fetch missing pieces from BitTorrent peers.",
+                nova_core::BITTORRENT => "Download missing pieces and seed verified torrents.",
                 nova_core::USENET => "Fetch articles from your Usenet provider over TLS.",
                 "ed2k" => "Queue an exact file hash in aMule.",
                 "ipfs" => "Retrieve a file by its content ID through Kubo.",
@@ -214,19 +226,13 @@ impl Settings {
                 "gnutella2" => "Fetch a file by SHA-1 from configured peers.",
                 _ => e.description,
             };
-            add(NetworkSetting::Bridge(e.id), e.name, description, e.enabled);
-            for o in e.options {
-                let description = match (e.id, o.id) {
-                    (nova_core::BITTORRENT, nova_core::SEED) => "Seed downloaded torrents while Nova runs.",
-                    (nova_core::BITTORRENT, nova_core::FORWARD) => "Let more BitTorrent peers connect to this device.",
-                    _ => o.description,
-                };
-                add(NetworkSetting::Option(e.id, o.id), o.label, description, o.value);
-            }
-        }
-        let mut network = Grid::new(&[("Setting", 204), ("Description", 0)], rows);
-        network.check_height = Some(356);
+            [e.name.to_owned(), description.to_owned()]
+        });
+        let mut bridges = Grid::new(&[("Bridge", 204), ("Description", 0)], rows);
+        bridges.check_height = Some(300);
         let scales = [Limit::storage(None), Limit::speed()];
+        let torrent = node.torrent_settings()?;
+        let help = node.peer_assistance()?;
         let values = Values {
             launch: system::launches(),
             opens: system::Kind::ALL.map(|kind| system::opens(kind, node.directory())),
@@ -234,8 +240,15 @@ impl Settings {
             storage: usage.iter().map(|item| item.location.clone()).collect(),
             limit: scales[0].show(report.limit),
             bandwidth: [bandwidth.download, bandwidth.upload].map(|n| scales[1].show(n)),
-            network: checks,
+            estimate_peers: node.peer_estimation_enabled()?,
+            private_peers_only: node.private_peers_only()?,
+            autonat: help.autonat,
+            relay: help.relay,
+            max_circuits: help.max_circuits.to_string(),
+            circuit_kib: help.circuit_kib.to_string(),
+            bridges: extensions.iter().map(|e| e.configured).collect(),
             port: node.torrent_port()?.to_string(),
+            torrent: torrents::Draft::new(torrent),
             new_id_on_start: identity.as_ref().is_ok_and(|i| i.new_id_on_start),
         };
         let config = std::path::absolute(node.directory()).map_err(|e| e.to_string())?;
@@ -243,8 +256,8 @@ impl Settings {
             node.followed()?.into_iter().map(|i| (i.index_id, i.name)).collect::<std::collections::HashMap<_, _>>();
         let (allocation, by_index) = allocation(report, names, estimated);
         let mut settings = Self {
-            network,
-            network_settings,
+            bridges,
+            bridge_ids: extensions.iter().map(|e| e.id).collect(),
             system: node.default_downloads_dir(),
             config_text: config.to_string_lossy().into_owned(),
             config,
@@ -364,26 +377,28 @@ impl Settings {
                 upload: speed(&self.scales[1], &now.bandwidth[1])?,
             })?;
         }
+        if now.torrent != was.torrent {
+            node.set_torrent_settings(now.torrent.parse().map_err(|(_, e)| e)?)?;
+        }
         if now.port != was.port {
             node.set_torrent_port(port(&now.port)?)?;
         }
         if now.new_id_on_start != was.new_id_on_start {
             node.set_new_peer_id_on_start(now.new_id_on_start)?;
         }
-        let mut private = false;
-        for ((setting, &on), &before) in self.network_settings.iter().zip(&now.network).zip(&was.network) {
-            if matches!(setting, NetworkSetting::Private) {
-                private = on;
-            }
-            if on == before {
-                continue;
-            }
-            match setting {
-                NetworkSetting::Private => node.set_private_peers_only(on)?,
-                NetworkSetting::Estimate => node.set_peer_estimation(on)?,
-                NetworkSetting::Bridge(id) if !private => node.set_extension(id, on)?,
-                NetworkSetting::Bridge(_) => (),
-                NetworkSetting::Option(id, option) => node.set_option(id, option, on)?,
+        let help = now.assistance()?;
+        if help != was.assistance()? {
+            node.set_peer_assistance(help)?;
+        }
+        if now.private_peers_only != was.private_peers_only {
+            node.set_private_peers_only(now.private_peers_only)?;
+        }
+        if now.estimate_peers != was.estimate_peers {
+            node.set_peer_estimation(now.estimate_peers)?;
+        }
+        for ((id, &on), &before) in self.bridge_ids.iter().zip(&now.bridges).zip(&was.bridges) {
+            if on != before {
+                node.set_extension(id, on)?;
             }
         }
         // Last, as the user may have to go to the settings of the system for these.
@@ -400,7 +415,7 @@ impl Settings {
 
 impl Pages for Settings {
     fn size(&self) -> (i32, i32) {
-        (888, 568)
+        (910, 622)
     }
     fn margin(&self) -> i32 {
         10
@@ -415,8 +430,12 @@ impl Pages for Settings {
             GENERAL => "At startup, Nova opens in the tray and shares your files.",
             PRESERVATION => "A lower limit can remove volunteer copies.",
             BANDWIDTH => "All transfers share these limits.",
-            NETWORK => "Private peers only pauses bridges and peer estimates. Seeding requires the BitTorrent bridge.",
-            IDENTITY => "A new ID takes effect immediately. Your indexes and signing keys stay.",
+            CONNECTION => "UPnP applies to Nova and enabled bridges on direct connections. Proxy passwords are stored unencrypted in this profile.",
+            SEEDING => "Limits apply to each shared file or torrent. Use 0 to disable a limit.",
+            BRIDGES if self.now.private_peers_only => "All bridges are paused. Turn off Private peers only in Peers to use them.",
+            BRIDGES => "BitTorrent seeds verified downloads automatically. You can stop individual seeds or set Seeding Limits.",
+            PEERS if self.now.private_peers_only => "Private mode pauses public peer assistance, bridges and peer estimates.",
+            PEERS => "Private mode, a proxy or network binding pauses public peer assistance.",
             KEYS => &self.keys_hint,
             PREVIEWS => "A preview runs without network access and sees only the file that it shows.",
             _ => "",
@@ -431,7 +450,11 @@ impl Pages for Settings {
             GENERAL => {
                 let opens = system::Kind::ALL.iter().zip(now.opens);
                 let opens = opens.map(|(kind, on)| Field::Check(kind.label(), on));
-                [Field::Check(system::LAUNCH, now.launch)].into_iter().chain(opens).collect()
+                [Field::Check(system::LAUNCH, now.launch)]
+                    .into_iter()
+                    .chain(opens)
+                    .chain([Field::Check("Estimate active peers", now.estimate_peers)])
+                    .collect()
             }
             DOWNLOADS => vec![
                 list("Download locations", 0),
@@ -449,14 +472,18 @@ impl Pages for Settings {
                 Field::Limit("Download speed", &now.bandwidth[0], &self.scales[1]),
                 Field::Limit("Upload speed", &now.bandwidth[1], &self.scales[1]),
             ],
-            NETWORK => vec![
-                Field::Checks("Network options", &self.network, &now.network),
-                Field::Text("BitTorrent port", &now.port),
-            ],
-            IDENTITY => vec![
+            CONNECTION..=TORRENTS => now.torrent.fields(section, &now.port),
+            BRIDGES => vec![Field::Checks("External bridges", &self.bridges, &now.bridges)],
+            PEERS => vec![
                 Field::Path("Peer ID", &self.peer_id),
                 Field::Buttons(&[NEW_ID]),
                 Field::Check("Generate a new peer ID on each restart", now.new_id_on_start),
+                Field::Check("Private peers only", now.private_peers_only),
+                Field::Heading("Help other public libp2p peers"),
+                Field::Check("Test whether peers can receive connections (AutoNAT)", now.autonat),
+                Field::Check("Relay traffic for up to 30 seconds per connection to help peers connect", now.relay),
+                Field::Row("Simultaneous relay connections (1–16)", &now.max_circuits, Editor::Text),
+                Field::Row("KiB per relay connection (64–4096)", &now.circuit_kib, Editor::Text),
             ],
             PREVIEWS => vec![
                 list("Installed previews", 3),
@@ -473,7 +500,7 @@ impl Pages for Settings {
         }
     }
 
-    fn keep(&mut self, section: usize, values: Vec<String>) {
+    fn keep(&mut self, section: usize, mut values: Vec<String>) {
         self.section = section;
         let now = &mut self.now;
         let on = |i: usize| values[i] == "true";
@@ -486,6 +513,7 @@ impl Pages for Settings {
             GENERAL => {
                 now.launch = on(0);
                 now.opens = [on(1), on(2), on(3)];
+                now.estimate_peers = on(4);
             }
             DOWNLOADS => choose(0),
             PRESERVATION => {
@@ -493,15 +521,27 @@ impl Pages for Settings {
                 now.limit = values[2].trim().to_owned();
             }
             BANDWIDTH => now.bandwidth = [values[0].trim().to_owned(), values[1].trim().to_owned()],
-            NETWORK => {
-                if values[0].len() == now.network.len() {
-                    for (on, bit) in now.network.iter_mut().zip(values[0].bytes()) {
+            CONNECTION..=TORRENTS => {
+                if section == TORRENTS {
+                    now.port = values[1].trim().into();
+                }
+                now.torrent.keep(section, &mut values);
+            }
+            BRIDGES => {
+                if values[0].len() == now.bridges.len() {
+                    for (on, bit) in now.bridges.iter_mut().zip(values[0].bytes()) {
                         *on = bit == b'1';
                     }
                 }
-                now.port = values[1].trim().to_owned();
             }
-            IDENTITY => now.new_id_on_start = on(2),
+            PEERS => {
+                now.new_id_on_start = on(2);
+                now.private_peers_only = on(3);
+                now.autonat = on(5);
+                now.relay = on(6);
+                now.max_circuits = values[7].trim().into();
+                now.circuit_kib = values[8].trim().into();
+            }
             PREVIEWS => choose(3),
             _ => choose(2),
         }
@@ -515,6 +555,22 @@ impl Pages for Settings {
         }
         let now = &mut self.now;
         match (section, button) {
+            (TORRENTS, torrents::FILTER | torrents::DISCOVERY | torrents::QUEUE) => {
+                now.torrent.edit_options(ui, button)
+            }
+            (TORRENTS, "Reload filter") => {
+                match now.torrent.parse().map_err(|(_, e)| e).and_then(|mut o| {
+                    o.load_filter(true)?;
+                    Ok(o.ranges.len())
+                }) {
+                    Ok(n) => ui.alert("IP Filtering", &format!("{n} IP ranges loaded.")),
+                    Err(e) => ui.alert("IP Filtering", &e),
+                }
+            }
+            (TORRENTS, "Random") => {
+                use rand::Rng;
+                now.port = rand::thread_rng().gen_range(nova_core::TORRENT_PORTS).to_string();
+            }
             (DOWNLOADS, OPEN) => {
                 let (path, bus) = (self.config.clone(), self.bus.clone());
                 std::thread::spawn(move || {
@@ -558,9 +614,9 @@ impl Pages for Settings {
             (PRESERVATION, REMOVE) if now.storage.len() > 1 => {
                 now.storage.remove(self.selected[1]);
             }
-            (IDENTITY, NEW_ID) => match self.node.regenerate_peer_id() {
+            (PEERS, NEW_ID) => match self.node.regenerate_peer_id() {
                 Ok(identity) => self.peer_id = identity.peer_id,
-                Err(e) => ui.alert("Peer identity", &e),
+                Err(e) => ui.alert(SECTIONS[PEERS], &e),
             },
             _ => (),
         }
@@ -578,11 +634,24 @@ impl Pages for Settings {
                 return Err(BANDWIDTH);
             }
         }
+        if let Err(e) = self.now.assistance() {
+            ui.alert("Peer assistance", &e);
+            return Err(PEERS);
+        }
+        if let Err((section, e)) = self.now.torrent.parse() {
+            ui.alert(SECTIONS[section], &e);
+            return Err(section);
+        }
         if self.now.port != self.saved.port {
             if let Err(e) = port(&self.now.port) {
                 ui.alert("BitTorrent port", &e);
-                return Err(NETWORK);
+                return Err(TORRENTS);
             }
+        }
+        if self.now.private_peers_only && self.now.bridges.iter().zip(&self.saved.bridges).any(|(&on, &was)| on && !was)
+        {
+            ui.alert("Bridges", "Turn off Private peers only in Peers before enabling a bridge.");
+            return Err(PEERS);
         }
         let storage = &self.now.storage;
         self.forget = self

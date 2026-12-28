@@ -15,8 +15,8 @@ const HEIGHT: f64 = 214.;
 const NAME: f64 = 160.;
 const KIND: f64 = 126.;
 const REMOVE: f64 = 28.;
-const FILTER_HEIGHT: f64 = 38.;
-const EDITOR_HEIGHT: f64 = 24.;
+const FILTER_HEIGHT: f64 = 30.;
+const EDITOR_HEIGHT: f64 = FILTER_HEIGHT - 1.;
 
 struct Line {
     row: Retained<NSStackView>,
@@ -59,7 +59,7 @@ fn text(field: &NSTextField) -> String {
 impl Line {
     fn new(table: Table, entry: &Entry, picks: &Picks) -> Self {
         let search = table == Table::Filters;
-        let row = line(if search { 12. } else { 6. });
+        let row = line(if search { 0. } else { 6. });
         let name = combo(picks.options().iter().map(|p| p.label.clone()));
         name.setPlaceholderString(Some(&ns(table.name_hint())));
         name.setStringValue(&ns(picks.label(&entry.name)));
@@ -83,7 +83,6 @@ impl Line {
             height(&answer, EDITOR_HEIGHT);
             pick.setPlaceholderString(Some(&ns(filters::VALUE_HINT)));
             height(&row, FILTER_HEIGHT - 1.);
-            row.setEdgeInsets(NSEdgeInsets { top: 0., left: 8., bottom: 0., right: 8. });
         }
         if table.has_values() {
             width(&name, if search { 184. } else { NAME });
@@ -225,9 +224,11 @@ impl Lines {
                 all.remove(&line);
             }
         });
-        remove.setToolTip(Some(&ns(self.table.remove_label())));
         remove.setAccessibilityLabel(Some(&ns(self.table.remove_label())));
         width(&remove, REMOVE);
+        if self.table == Table::Filters {
+            height(&remove, EDITOR_HEIGHT);
+        }
         line.row.addArrangedSubview(&remove);
         if self.table == Table::Filters {
             let cell = column(0.);
@@ -281,7 +282,7 @@ pub fn add_table(
     for entry in decode(text_of) {
         lines.add(&entry);
     }
-    let head = line(if search { 12. } else { 6. });
+    let head = line(if search { 0. } else { 6. });
     let titles = table.headings().map(|title| label(title, SMALL, if search { INK } else { MUTED }));
     let used = if table.has_values() { 3 } else { 2 };
     for (i, title) in titles.iter().enumerate().take(used) {

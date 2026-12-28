@@ -11,9 +11,21 @@ the first time. Only continue with a file from the release page. You can
 
 You need Windows 10 version 1703 or newer on an x64 PC.
 
-- **Installer:** open the `.msi` file. It installs Nova for all users and adds it
-  to the Start menu. Remove it in **Settings > Apps**.
+- **Installer:** open the `.msi` file. It installs Nova for all users, adds a
+  Start menu shortcut and adds the install folder to the system `PATH`.
+  Close and reopen your terminal, then run `nova-cli --help`. The command
+  `nova` opens the desktop app. Removing Nova in **Settings > Apps** also
+  removes the folder from `PATH`.
 - **Without installation:** extract the `.zip` file and open `nova.exe`.
+  To use the CLI, open PowerShell in the extracted folder and run
+  `.\nova-cli.exe --help`.
+
+The original 0.2.0 MSI left `PATH` unchanged. With that installer, run the
+CLI by its full path in PowerShell.
+
+```powershell
+& "$env:ProgramFiles\Tensorworks\Nova\nova-cli.exe" --help
+```
 
 If Windows shows **Windows protected your PC**, choose **More info > Run anyway**.
 

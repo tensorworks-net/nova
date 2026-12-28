@@ -262,7 +262,24 @@ fn storage_peers_keep_and_serve_what_they_cannot_read() {
     let exact = crate::version_url(&version.id, 1);
     assert_eq!(vault.node.resolve_url(&exact).unwrap_err(), NO_KEY);
     assert_eq!(owner.node.resolve_url(&exact).unwrap().unwrap().file.name, NAME);
+    let drive = tempfile::tempdir().unwrap();
+    let location = crate::replication::PreservationLocation { path: drive.path().to_owned(), limit: None };
+    vault.node.set_preservation_locations(&[location]).unwrap();
     let status = vault.node.replicate(&dataset, Policy::default()).unwrap();
+    let usage = vault.node.preservation_usage().unwrap()[0].used.unwrap();
+    assert!(usage > 0);
+    let local = vault.node.of(&dataset).dir.join("replicas").join(&dataset);
+    assert!(fs::read_dir(&local).unwrap().flatten().all(|e| e.file_name().len() < 64));
+    let next = tempfile::tempdir().unwrap();
+    vault
+        .node
+        .set_preservation_locations(&[crate::replication::PreservationLocation {
+            path: next.path().to_owned(),
+            limit: None,
+        }])
+        .unwrap();
+    assert_eq!(vault.node.preservation_usage().unwrap()[0].used, Some(usage));
+    assert_eq!(fs::read_dir(drive.path()).unwrap().count(), 0);
     assert_eq!((status.failed, status.metadata_held, status.chunks_held), (0, 1, 3));
     assert_eq!(vault.node.replication_status().unwrap().datasets.len(), 1);
 

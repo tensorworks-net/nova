@@ -129,6 +129,7 @@ struct Flight {
     /// When it was last asked for.
     since: Instant,
     tries: Vec<Try>,
+    downloading: bool,
     /// Peers that lag with it or do not have it.
     asked: HashSet<Endpoint>,
 }
@@ -186,7 +187,7 @@ fn parts(part: &Range<u64>) -> u32 {
 struct Shared {
     node: Nova,
     file: FileEntry,
-    root: Option<Hash>,
+    root: std::sync::OnceLock<Hash>,
     version: Option<Hash>,
     reader: Reader,
     torrent: Mutex<Option<Download>>,
@@ -234,10 +235,10 @@ impl Nova {
             changed: Condvar::new(),
             node,
             file,
-            root,
+            root: root.map(Into::into).unwrap_or_default(),
             reader,
         };
-        if shared.root.is_none() && shared.torrent().is_none() {
+        if shared.root.get().is_none() && shared.torrent().is_none() {
             return Err("This file has to be downloaded first.".into());
         }
         Ok(Contents(Arc::new(shared)))
@@ -307,17 +308,21 @@ impl Contents {
 }
 
 impl Shared {
+    fn active(&self) -> Option<crate::torrent::Preview> {
+        self.node.bridge.preview(&self.torrent()?)
+    }
+
     fn torrent(&self) -> Option<crate::entry::TorrentSource> {
         Source::from_json(self.file.source.as_ref()?).ok()?.torrent().cloned()
     }
 
     fn is_stored(&self) -> bool {
-        self.root.is_some_and(|root| self.node.files.has(&root))
+        self.root.get().is_some_and(|root| self.node.files.has(root))
     }
 
     /// Read a file that is complete on this device.
     fn stored(&self, range: &Range<u64>) -> Option<Vec<u8>> {
-        let root = self.root.filter(|_| self.is_stored())?;
+        let root = self.root.get().copied().filter(|_| self.is_stored())?;
         let mut bytes = Vec::with_capacity((range.end - range.start) as usize);
         while bytes.len() as u64 != range.end - range.start {
             let at = range.start + bytes.len() as u64;
@@ -350,7 +355,16 @@ impl Shared {
     /// See to it that a missing part comes. Returns when to look again if nothing changes until then.
     fn ask(self: &Arc<Self>, board: &mut Board, gap: &Range<u64>) -> Result<Duration, String> {
         let unit = self.unit(board, gap)?;
+        // A preview opened before Download may already be waiting on
+        // discovery. Replace that request when a local download takes over.
         if let Some(i) = board.flight(&unit) {
+            if !board.flights[i].downloading && self.active().is_some() {
+                for pending in board.flights.swap_remove(i).tries {
+                    pending.cancel.cancel();
+                }
+                self.launch(board, unit);
+                return Ok(LEAST_LAG);
+            }
             // Each try gives the next one longer, so that not all peers send the same.
             let flight = &board.flights[i];
             let lag = board.lag(&flight.part) * flight.tries.len() as u32;
@@ -391,7 +405,11 @@ impl Shared {
     /// The part to ask for: enough for the gap, along borders that peers can prove.
     fn unit(&self, board: &Board, gap: &Range<u64>) -> Result<Range<u64>, String> {
         let size = self.file.size;
-        if self.root.is_some() && !board.by_piece {
+        if let Some(active) = self.active() {
+            // Keep header and seek requests small, even for 64 MiB torrent pieces.
+            return active.range(gap.start, size, PART);
+        }
+        if self.root.get().is_some() && !board.by_piece {
             let start = gap.start / PART * PART;
             let range = (start / RANGE_BYTES + 1) * RANGE_BYTES;
             return Ok(start..size.min(range).min(gap.end.next_multiple_of(PART)));
@@ -427,7 +445,13 @@ impl Shared {
     /// Note a request on the board, and whom it asks: not those that were asked for this part.
     fn enter(&self, board: &mut Board, lane: &mut Fetcher, part: Range<u64>) -> u64 {
         let i = board.flights.iter().position(|f| f.part == part).unwrap_or_else(|| {
-            board.flights.push(Flight { part, since: Instant::now(), tries: vec![], asked: HashSet::new() });
+            board.flights.push(Flight {
+                downloading: self.active().is_some(),
+                part,
+                since: Instant::now(),
+                tries: vec![],
+                asked: HashSet::new(),
+            });
             board.flights.len() - 1
         });
         let flight = &mut board.flights[i];
@@ -450,10 +474,33 @@ impl Shared {
     fn work(self: Arc<Self>, mut lane: Fetcher, mut id: u64, mut part: Range<u64>) {
         loop {
             let begun = Instant::now();
-            let by_piece = self.root.is_none() || self.board.lock().unwrap().by_piece;
-            let result = match by_piece {
-                true => self.piece(&mut lane, part.start),
-                false => self.native(&mut lane, &part),
+            let active = self.active();
+            // The download may have finished since this preview was opened.
+            if self.root.get().is_none() && active.is_none() {
+                if let Some(hash) = self.node.torrent_copy(&self.file) {
+                    let _ = self.root.set(hash);
+                }
+            }
+            let by_piece = self.root.get().is_none() || self.board.lock().unwrap().by_piece;
+            let result = if let Some(active) = active {
+                let cancel = self
+                    .board
+                    .lock()
+                    .unwrap()
+                    .flights
+                    .iter()
+                    .flat_map(|flight| &flight.tries)
+                    .find(|t| t.id == id)
+                    .map(|t| t.cancel.clone());
+                let Some(cancel) = cancel else { return };
+                active.read(&part, self.file.size, &cancel).map(|data| (part.start, data))
+            } else if let Some(bytes) = self.stored(&part) {
+                Ok((part.start, bytes))
+            } else {
+                match by_piece {
+                    true => self.piece(&mut lane, part.start),
+                    false => self.native(&mut lane, &part),
+                }
             };
             let mut board = self.board.lock().unwrap();
             let done = self.land(&mut board, id, &lane, by_piece, result, begun.elapsed());
@@ -494,7 +541,7 @@ impl Shared {
             }
             // Try the other way next time. The parts of a torrent have other borders, so nothing arrived yet.
             let switch = !by_piece && self.torrent().is_some();
-            board.by_piece = switch || self.root.is_none();
+            board.by_piece = switch || self.root.get().is_none();
             if switch {
                 result = Ok((0, vec![]));
             }
@@ -531,7 +578,7 @@ impl Shared {
     }
 
     fn native(&self, lane: &mut Fetcher, part: &Range<u64>) -> Result<(u64, Vec<u8>), String> {
-        let root = self.root.ok_or("Invalid file root")?;
+        let root = self.root.get().copied().ok_or("Invalid file root")?;
         lane.part(&root, self.file.size, part.start, part.end - part.start).map_err(|_| GONE.into())
     }
 
@@ -551,6 +598,21 @@ impl Shared {
             let ordinal = (span.start + start) / layout.unit;
             (span, layout.block(ordinal), ordinal * layout.unit, ordinal, layout.swarm(&source))
         };
+        // A stopped swarm has no trusted live bitmap. Only serve complete
+        // pieces from a partial after rechecking the torrent digest. A piece
+        // crossing a file boundary needs the other file as well.
+        if at >= span.start && at + block.size <= span.end {
+            let offset = at - span.start;
+            if let Some(path) = self.node.partial_file(&source) {
+                if let Ok(file) = std::fs::File::open(path) {
+                    let mut bytes = vec![0; block.size as usize];
+                    if positioned_io::ReadAt::read_exact_at(&file, offset, &mut bytes).is_ok() && block.verifies(&bytes)
+                    {
+                        return Ok((offset, bytes));
+                    }
+                }
+            }
+        }
         // Only the peers of its own trackers may know of a private torrent.
         let nova = if swarm.private { Err(GONE.into()) } else { lane.verified_block(&block) };
         let bytes = match nova {
@@ -563,7 +625,7 @@ impl Shared {
                 if client.as_ref().is_none_or(|c| c.exhausted()) {
                     let trackers = ledger::with_trackers(self.node.directory(), &source).trackers;
                     let swarm = Swarm { trackers, ..swarm };
-                    *client = Some(Client::cancellable(self.node.directory(), swarm, self.cancel.clone())?);
+                    *client = Some(Client::cancellable(self.node.directory(), swarm, self.cancel.clone(), vec![])?);
                 }
                 client.as_mut().unwrap().fetch(ordinal, &block)?
             }

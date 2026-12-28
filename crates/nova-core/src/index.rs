@@ -423,6 +423,28 @@ pub(crate) fn with_torrent(path: &Path, infohash: &str) -> Result<Option<FileEnt
     Ok(None)
 }
 
+/// Visit torrent sources, including those attached to entries with other mirrors.
+pub(crate) fn visit_torrents(path: &Path, only: Option<u64>, mut visit: impl FnMut(u64, &[u8])) -> Result<(), String> {
+    use crate::protocol::err;
+    let db = open_ro(path)?;
+    let query = if only.is_some() {
+        "SELECT id,source FROM files WHERE source IS NOT NULL AND id=?1"
+    } else {
+        "SELECT id,source FROM files WHERE source IS NOT NULL AND instr(source,'infohash')"
+    };
+    let mut statement = db.prepare(query).map_err(err)?;
+    let ids = only.map(|id| id as i64);
+    let mut rows = statement.query(rusqlite::params_from_iter(ids)).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let raw: String = row.get(1).map_err(err)?;
+        let source = serde_json::from_str(&raw).ok().and_then(|value| Source::from_json(&value).ok());
+        if let Some(torrent) = source.as_ref().and_then(Source::torrent) {
+            visit(row.get::<_, i64>(0).map_err(err)? as u64, &torrent.infohash);
+        }
+    }
+    Ok(())
+}
+
 /// Call this for each entry that has a source.
 fn with_sources(
     conn: &Connection,

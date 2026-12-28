@@ -16,6 +16,13 @@ with the required keys. Copying the ID alone grants no access.
 You can use **Copy index ID** again from the index's context menu or
 **Index details**.
 
+For an index you follow, open **Index details > Overview** and toggle
+**Lightweight follow**. With it on, Nova fetches metadata as needed.
+Turn it off to fetch the complete metadata and keep it current. The window
+stays open and shows the resulting mode. If a fetch fails, the previous
+mode stays selected. Storage-only invites need a reading key to fetch
+complete metadata.
+
 ## Shared publishing
 
 For a personal index, choose one key and publish as usual. You can add
@@ -34,10 +41,20 @@ version of Nova that understands shared publishing to read shared updates.
    and remove roles empty to reserve those changes for root.
 4. Choose **Create index** to save the draft. Nothing is published yet.
    You can also skip adding signing keys and choose one at first publication.
-5. Use **Index details > Publishing keys** to edit a draft or update a
-   published index. First publication signs content and permissions together.
-   For a published index, choose **Review and publish** to sign the permission
-   changes separately. Pending file edits stay local.
+5. Open **Index details > Publishing keys**. Each row shows the roles
+   granted to a key. Select a row and click a role to grant or remove it.
+   Use **Add public key** for a collaborator, **Generate key** for a new
+   local key or **Copy public key** for the selected row. Set the number
+   of signatures required for each role below the table.
+6. For a draft, choose **Save publishing keys**. First publication signs
+   content and permissions together. For a published index, choose
+   **Review and publish**, check the changes and select the signing keys
+   before choosing **Publish**. Pending file edits stay local. Canceling
+   the review takes you back to the editor with your choices intact.
+
+On an index you follow, **Publishing keys** shows the current roles and
+signature requirements. You can copy a public key here. To change permissions,
+use an authorized working copy.
 
 | Role | What it allows |
 | --- | --- |

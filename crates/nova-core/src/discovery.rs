@@ -45,8 +45,14 @@ const MAGIC: &str = crate::protocol::DISCOVERY;
 
 #[derive(Clone, Serialize)]
 pub struct Peer {
+    /// Set for a bridge endpoint, which has no Nova peer identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<&'static str>,
     pub id: String,
     pub addr: String,
+    /// Display name advertised by the remote software, when available.
+    #[serde(skip)]
+    pub client: String,
     pub block_port: u16,
     pub last_seen_secs: u64,
     pub rtt_ms: Option<f64>,
@@ -202,8 +208,9 @@ pub struct Discovery {
     pub(crate) identity: Arc<Identity>,
     peers: Peers,
     unicast: UdpSocket,
-    announcer: thread::Thread,
-    _lifetime: Arc<()>,
+    announcer: Option<thread::Thread>,
+    lifetime: Arc<Mutex<Option<Arc<()>>>>,
+    profile: std::path::PathBuf,
     find_rate: Mutex<find::Rate>,
 }
 
@@ -259,7 +266,15 @@ impl Discovery {
     }
 
     pub fn configured(server: &Server, hooks: SyncHooks, mut config: DiscoveryConfig) -> std::io::Result<Self> {
-        config.validate()?;
+        let profile = server.files.base().to_owned();
+        let protected = crate::connection::load(&profile)?.restricted();
+        if !protected {
+            config.validate()?;
+        } else {
+            config.no_lan = true;
+            config.seed_port = 0;
+            config.bootstrap.clear();
+        }
         let identity = server.identity.clone();
         let block_port = server.port;
         let peers: Peers = Arc::default();
@@ -277,7 +292,8 @@ impl Discovery {
         };
         let lan = !config.no_lan;
         let joiner = listener.as_ref().map(UdpSocket::try_clone).transpose()?;
-        let unicast = open_unicast(config.seed_port, lan)?;
+        let unicast =
+            if protected { UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))? } else { open_unicast(config.seed_port, lan)? };
         let internet = internet::Internet::start(server, hooks.clone(), &config)?;
         let seeds = Arc::new(Seeds::new(config, block_port));
         let lifetime = Arc::new(());
@@ -286,6 +302,20 @@ impl Discovery {
         let population = Arc::new(population::Population::new(probes.clone()));
         let probes = Probes { queue: probes, busy: Arc::default() };
         let jobs = Arc::new(Mutex::new(jobs));
+        if protected {
+            return Ok(Self {
+                internet,
+                population,
+                lan: false,
+                identity,
+                peers,
+                unicast,
+                announcer: None,
+                profile,
+                lifetime: Arc::default(),
+                find_rate: Default::default(),
+            });
+        }
         for _ in 0..PROBE_WORKERS {
             // Drop the last sender so workers can exit.
             let busy = probes.busy.clone();
@@ -337,6 +367,22 @@ impl Discovery {
             let alive = Arc::downgrade(&lifetime);
             move || unicast_loop(socket, identity, peers, hooks, probes, alive, seeds)
         })?;
+        // A CLI may change the profile while the desktop is running.
+        let slots = server.slots.clone();
+        let guard_profile = profile.clone();
+        let presence = Arc::new(Mutex::new(Some(lifetime.clone())));
+        let watch = Arc::downgrade(&presence);
+        spawn("nova-route", move || {
+            while let Some(shared) = watch.upgrade() {
+                if !crate::connection::load(&guard_profile).is_ok_and(|r| !r.restricted()) {
+                    shared.lock().unwrap().take();
+                    slots.close();
+                    break;
+                }
+                drop(shared);
+                thread::sleep(Duration::from_millis(250));
+            }
+        })?;
         let announcer = spawn("nova-discovery-announce", {
             let population = population.clone();
             let (socket, identity, peers) = (unicast.try_clone()?, identity.clone(), peers.clone());
@@ -351,10 +397,18 @@ impl Discovery {
             identity,
             peers,
             unicast,
-            announcer,
-            _lifetime: lifetime,
+            announcer: Some(announcer),
+            lifetime: presence,
+            profile,
             find_rate: Default::default(),
         })
+    }
+
+    pub(crate) fn route_changed(&self, restricted: bool) {
+        if restricted {
+            self.lifetime.lock().unwrap().take();
+        }
+        self.forget_peers();
     }
 
     pub fn forget_peers(&self) {
@@ -366,7 +420,9 @@ impl Discovery {
     }
 
     pub fn announce_now(&self) {
-        self.announcer.unpark();
+        if let Some(announcer) = &self.announcer {
+            announcer.unpark();
+        }
     }
 
     pub fn peer_id(&self) -> String {
@@ -392,13 +448,19 @@ impl Discovery {
         list.into_iter().map(|(p, _)| p).filter(|p| unique.insert(p.id)).collect()
     }
 
+    pub(crate) fn other_libp2p_peers(&self) -> usize {
+        self.internet.as_ref().map_or(0, internet::Internet::other_peer_count)
+    }
+
     pub fn peers(&self) -> Vec<Peer> {
         let mut list = self
             .live()
             .into_iter()
             .map(|p| Peer {
+                bridge: None,
                 id: hex::encode(p.id),
                 addr: p.addr.to_string(),
+                client: "Nova".into(),
                 block_port: p.block_port,
                 last_seen_secs: p.age.as_secs(),
                 rtt_ms: p.rtt.map(|d| d.as_secs_f64() * 1000.0),
@@ -444,6 +506,11 @@ impl Discovery {
 
     pub fn send_have(&self, to: SocketAddr, want: &Want) {
         let msg = format!("{MAGIC} HAVE {:016x} {} {} {}", self.identity.token(), want.topic, want.seq, want.head);
+        if self.lifetime.lock().unwrap().is_none()
+            || !crate::connection::load(&self.profile).is_ok_and(|r| !r.restricted())
+        {
+            return;
+        }
         let _ = self.unicast.send_to(msg.as_bytes(), to);
     }
 }

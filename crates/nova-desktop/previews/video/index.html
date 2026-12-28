@@ -10,6 +10,90 @@
 <script src="nova.js"></script>
 <script>
   const video = document.querySelector("video");
-  video.onerror = () => nova.failed("This device cannot play this format.");
+  const failed = () => nova.failed("This device cannot play this format.");
+  const matroska = /\.mkv$/i.test(nova.file.name);
+  function fallback() {
+    video.onerror = failed;
+    video.onloadeddata = null;
+    if (!matroska || !window.MediaSource) return failed();
+    video.pause();
+    compatible().catch(failed);
+  }
+  video.onerror = () => {
+    const code = video.error?.code;
+    if (code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) fallback();
+    else failed();
+  };
+  // Some engines play just the audio when they cannot decode the video track.
+  video.onloadeddata = () => {
+    if (matroska && video.videoWidth === 0) fallback();
+  };
   nova.play(video);
+
+  // Only start the local decoder when the system player rejects the tracks.
+  async function compatible() {
+    const info = await (await fetch("compatible?info")).json();
+    const duration = Number(info.format.duration);
+    const audio = info.streams.some(s => s.codec_type === "audio");
+    const media = new MediaSource();
+    const event = (obj, name) => new Promise(resolve => obj.addEventListener(name, resolve, { once: true }));
+    const open = event(media, "sourceopen");
+    video.src = URL.createObjectURL(media);
+    video.play().catch(() => {});
+    await open;
+    URL.revokeObjectURL(video.src);
+    if (duration > 0) media.duration = duration;
+    const codecs = audio ? "avc1.42c01f, mp4a.40.2" : "avc1.42c01f";
+    const buffer = media.addSourceBuffer('video/mp4; codecs="' + codecs + '"');
+    const ready = () => buffer.updating ? event(buffer, "updateend") : Promise.resolve();
+    let current;
+    async function stream(start, signal) {
+      await ready();
+      if (signal.aborted) return;
+      if (media.readyState === "open") buffer.abort();
+      buffer.timestampOffset = start;
+      const reply = await fetch("compatible?" + start, { signal });
+      if (!reply.ok) throw Error("Decoder unavailable");
+      const reader = reply.body.getReader();
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (signal.aborted) return;
+        if (done) {
+          if (media.readyState === "open") media.endOfStream();
+          return;
+        }
+        // Apply backpressure when paused. Keep a short rewind window.
+        while (!signal.aborted && video.buffered.length) {
+          const ranges = video.buffered;
+          let ahead = 0;
+          for (let i = 0; i < ranges.length; i++) {
+            if (ranges.start(i) <= video.currentTime + 0.1)
+              ahead = Math.max(ahead, ranges.end(i) - video.currentTime);
+          }
+          if (ahead < 12) break;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        if (signal.aborted) return;
+        if (video.currentTime > 25 && buffer.buffered.length && buffer.buffered.start(0) < video.currentTime - 25) {
+          buffer.remove(0, video.currentTime - 15);
+          await ready();
+        }
+        if (signal.aborted) return;
+        buffer.appendBuffer(value);
+        await ready();
+      }
+    }
+    function seek() {
+      const time = video.currentTime;
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (video.buffered.start(i) <= time && time < video.buffered.end(i)) return;
+      }
+      current?.abort();
+      current = new AbortController();
+      const { signal } = current;
+      stream(Math.floor(time), signal).catch(() => { if (!signal.aborted) failed(); });
+    }
+    video.addEventListener("seeking", seek);
+    seek();
+  }
 </script>

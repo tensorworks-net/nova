@@ -263,6 +263,33 @@ impl Listing {
         self.capped
     }
 
+    /// Group by the displayed index name without fetching any file entries.
+    /// Keep the search order within each name.
+    pub fn sort_by_index(&mut self, descending: bool) {
+        let names: Vec<_> = self.parts.iter().map(|part| part.db.name.to_lowercase()).collect();
+        self.order.sort_by(|a, b| {
+            let order = names[a.2 as usize].cmp(&names[b.2 as usize]);
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+    }
+
+    /// Apply one presentation key per match while keeping random access by ID.
+    pub fn sort_by_keys<K: Ord>(&mut self, keys: Vec<K>, descending: bool) -> Result<(), String> {
+        if keys.len() != self.len() {
+            return Err("Expected one sort key per search result".into());
+        }
+        let mut keyed: Vec<_> = keys.into_iter().zip(self.order.iter().copied()).collect();
+        keyed.sort_by(|(a, _), (b, _)| if descending { b.cmp(a) } else { a.cmp(b) });
+        for (place, (_, sorted)) in self.order.iter_mut().zip(keyed) {
+            *place = sorted;
+        }
+        Ok(())
+    }
+
     /// The entries at these places. One that was removed since is missing.
     pub fn read(&self, range: Range<usize>) -> Result<Vec<Option<Hit>>, String> {
         let places = &self.order[range.start.min(self.len())..range.end.min(self.len())];

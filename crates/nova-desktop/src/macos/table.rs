@@ -52,8 +52,6 @@ pub struct Cell {
     pub bar: Option<graph::Bar>,
     /// A shield behind the text.
     pub tail: Option<shield::Picture>,
-    /// Shown below the pointer. Without it that is the text, if it is cut off.
-    pub tip: Option<String>,
 }
 
 impl Cell {
@@ -104,6 +102,7 @@ pub struct Hooks {
     pub can_pick: Box<dyn Fn(usize) -> bool>,
     /// The user selected another row.
     pub pick: Box<dyn Fn(Option<usize>)>,
+    pub header: Box<dyn Fn(usize)>,
     /// The selected row was pressed again.
     pub again: Box<dyn Fn(usize)>,
     /// A double click, or Enter.
@@ -124,6 +123,7 @@ impl Default for Hooks {
             tone: Box::new(|_| Tone::Plain),
             can_pick: Box::new(|_| true),
             pick: Box::new(|_| ()),
+            header: Box::new(|_| ()),
             again: Box::new(|_| ()),
             open: Box::new(|_| ()),
             menu: Box::new(|_| None),
@@ -263,13 +263,7 @@ impl CellView {
         this
     }
 
-    fn set(&self, cell: Cell, width: f64) {
-        let tip = cell.tip.clone().or_else(|| {
-            let room = width - cell.leads.iter().map(Lead::width).sum::<f64>() - 2. * PAD;
-            let cut = cell.bar.is_none() && !cell.text.is_empty() && text_width(&cell.text, &font(TEXT)) > room;
-            cut.then(|| cell.text.clone())
-        });
-        self.setToolTip(tip.map(|tip| ns(&tip)).as_deref());
+    fn set(&self, cell: Cell) {
         self.setAccessibilityLabel(Some(&ns(&cell.spoken())));
         self.ivars().replace(cell);
         self.setNeedsDisplay(true);
@@ -390,6 +384,13 @@ define_class!(
 
     // SAFETY: the signatures are those of the protocol.
     unsafe impl NSTableViewDelegate for TableView {
+        #[unsafe(method(tableView:mouseDownInHeaderOfTableColumn:))]
+        fn press_header(&self, _table: &NSTableView, column: &NSTableColumn) {
+            if let Some(index) = self.place(column) {
+                (self.ivars().hooks.borrow().header)(index);
+            }
+        }
+
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
         fn view_for(
             &self,
@@ -450,6 +451,7 @@ define_class!(
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let (row, column) = (self.rowAtPoint(point), self.columnAtPoint(point));
             let picked = self.picked();
+            if self.toggle_control(event) {return}
             if let (Ok(at), Ok(col)) = (usize::try_from(row), usize::try_from(column)) {
                 let columns = self.tableColumns();
                 let place = (col < columns.len()).then(|| self.place(&columns.objectAtIndex(col))).flatten();
@@ -472,7 +474,7 @@ define_class!(
 
         #[unsafe(method_id(menuForEvent:))]
         fn menu_for(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
-            self.row_menu(event)
+            if self.toggle_control(event) {None} else {self.row_menu(event)}
         }
 
         #[unsafe(method(keyDown:))]
@@ -512,8 +514,28 @@ impl TableView {
             view.setIdentifier(Some(&id));
             view
         });
-        view.set((self.ivars().hooks.borrow().cell)(row, place), column.width());
+        view.set((self.ivars().hooks.borrow().cell)(row, place));
         Some(Retained::into_super(view))
+    }
+
+    // AppKit can send Control-click straight to menuForEvent instead of mouseDown.
+    fn toggle_control(&self, event: &NSEvent) -> bool {
+        if !self.allowsMultipleSelection()
+            || event.r#type() != NSEventType::LeftMouseDown
+            || !event.modifierFlags().contains(NSEventModifierFlags::Control)
+        {
+            return false;
+        }
+        let row = self.rowAtPoint(self.convertPoint_fromView(event.locationInWindow(), None));
+        let Ok(i) = usize::try_from(row) else { return false };
+        focus(self);
+        if self.isRowSelected(row) {
+            self.deselectRow(row)
+        } else {
+            self.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), true)
+        }
+        self.tell();
+        true
     }
 
     fn row_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
@@ -522,7 +544,9 @@ impl TableView {
         let open = |row| (self.ivars().hooks.borrow().menu)(row);
         if self.ivars().look.header {
             focus(self);
-            self.select(Some(row), false);
+            if !self.isRowSelected(row as NSInteger) {
+                self.select(Some(row), false);
+            }
             self.tell();
             return open(row);
         }
@@ -700,7 +724,11 @@ impl Table {
             if column.isHidden() != title.is_empty() {
                 column.setHidden(title.is_empty());
             }
-            let side = if title == "Size" { NSTextAlignment::Right } else { NSTextAlignment::Left };
+            let side = if title.split_whitespace().next() == Some("Size") {
+                NSTextAlignment::Right
+            } else {
+                NSTextAlignment::Left
+            };
             column.headerCell().setAlignment(side);
         }
     }
@@ -714,6 +742,31 @@ impl Table {
 
     pub fn len(&self) -> usize {
         self.view.ivars().count.get()
+    }
+
+    pub fn selection(&self) -> Vec<usize> {
+        let selected = self.view.selectedRowIndexes();
+        let mut at = selected.firstIndex();
+        let mut rows = vec![];
+        while at < self.len() {
+            rows.push(at);
+            at = selected.indexGreaterThanIndex(at);
+        }
+        rows
+    }
+
+    pub fn restore_selection(&self, selected: &[usize]) {
+        if selected.len() < 2 {
+            if self.view.numberOfSelectedRows() > 1 {
+                self.view.select(self.picked(), false);
+            }
+            return;
+        }
+        let indices = NSMutableIndexSet::new();
+        for &i in selected {
+            indices.addIndex(i);
+        }
+        self.view.selectRowIndexes_byExtendingSelection(&indices, false);
     }
 
     pub fn picked(&self) -> Option<usize> {
@@ -795,7 +848,7 @@ impl Table {
                 let cell = view.viewAtColumn_row_makeIfNecessary(i as NSInteger, row as NSInteger, false);
                 let cell = cell.and_then(|cell| cell.downcast::<CellView>().ok());
                 if let Some((cell, place)) = cell.zip(view.place(&column)) {
-                    cell.set((hooks.cell)(row, place), column.width());
+                    cell.set((hooks.cell)(row, place));
                 }
             }
         }

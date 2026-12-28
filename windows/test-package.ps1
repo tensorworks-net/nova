@@ -33,6 +33,11 @@ function Test-Payload([string]$Folder) {
     if ($LASTEXITCODE) { throw 'CLI smoke test failed.' }
 }
 
+function Get-MachinePathEntries {
+    [Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+}
+
 try {
     Invoke-Installer a "TARGETDIR=`"$work\extract`""
     $exe = @(Get-ChildItem "$work\extract" -Recurse -Filter nova.exe)
@@ -43,17 +48,27 @@ try {
         $folder = "$env:ProgramFiles\Tensorworks\Nova"
         $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Nova.lnk'
         $hosted = $env:TF_BUILD -eq 'True' -or $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
-        if (!$hosted -or (Test-Path $folder) -or (Test-Path $shortcut)) {
+        $before = @(Get-MachinePathEntries)
+        if (!$hosted -or (Test-Path $folder) -or (Test-Path $shortcut) -or $before -contains $folder) {
             throw 'Installation tests require a clean CI agent.'
         }
+        $originalPath = $env:Path
         Invoke-Installer i
         try {
             Test-Payload $folder
             if (!(Test-Path $shortcut)) { throw 'Start menu shortcut missing.' }
+            # The running shell still has its original PATH after installation.
+            $env:Path = (Get-MachinePathEntries) -join ';'
+            if ($env:Path -ne (($before + $folder) -join ';')) { throw 'Expected Nova appended to the machine PATH.' }
+            if ((Get-Command nova-cli -CommandType Application).Path -ne "$folder\nova-cli.exe") {
+                throw 'nova-cli did not resolve to the installed executable.'
+            }
         } finally {
+            $env:Path = $originalPath
             Invoke-Installer x
         }
         if ((Test-Path $folder) -or (Test-Path $shortcut)) { throw 'Uninstall left files behind.' }
+        if (((Get-MachinePathEntries) -join ';') -ne ($before -join ';')) { throw 'Uninstall did not restore PATH.' }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

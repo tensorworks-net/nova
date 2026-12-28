@@ -392,6 +392,25 @@ pub(crate) fn opens(key: &Secret, mark: &Hash) -> bool {
     key.encryption_mark() == *mark
 }
 
+/// A background inventory must never prompt for a key.
+pub(crate) fn local_reader(base: &Path, mark: Option<&Hash>) -> Reader {
+    if let Some(mark) = mark {
+        if keystore::status().is_err() {
+            for dir in [base, profile(base)] {
+                let path = key_path(dir, mark);
+                if keystore::is_plain(&path) {
+                    if let Some(key) = read_secret(&path, keystore::ENCRYPTION).filter(|k| k.encryption_mark() == *mark)
+                    {
+                        return Reader::Key(Cipher::new(&key));
+                    }
+                }
+            }
+            return Reader::Sealed;
+        }
+    }
+    reader(base, mark)
+}
+
 pub(crate) fn reader(base: &Path, mark: Option<&Hash>) -> Reader {
     match mark {
         None => Reader::Plain,

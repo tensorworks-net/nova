@@ -44,9 +44,27 @@ fn loopback(port: &str) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-pub(super) fn open(loc: &Locator<'_>, size: u64, check: &Check<'_>) -> Result<Input, String> {
+pub(super) fn open(
+    loc: &Locator<'_>,
+    size: u64,
+    check: &Check<'_>,
+    route: &crate::ConnectionSettings,
+    address: &mut Option<String>,
+) -> Result<Input, String> {
+    if route.restricted() && !matches!(loc, Locator::Web(_) | Locator::G2(_)) {
+        return Err("External download clients cannot honor Nova’s connection settings. This bridge is blocked.".into());
+    }
     match loc {
         Locator::Web(url) => {
+            *address = Some(url.origin().ascii_serialization());
+            if route.restricted() {
+                if crate::torrent::swarm::proxy_tracker(url.as_str()).is_none() {
+                    return Err("Only public web mirrors are allowed.".into());
+                }
+                let http = route.http_blocking(client())?.build().map_err(err)?;
+                check()?;
+                return response(http.get(url.clone()).send().map_err(err)?, size);
+            }
             // Resolve once and pin the selected public address. No redirects,
             // credentials, proxies, local DNS overrides or automatic discovery.
             let peer = url
@@ -67,14 +85,15 @@ pub(super) fn open(loc: &Locator<'_>, size: u64, check: &Check<'_>) -> Result<In
         }
         Locator::G2(hash) => {
             let peers = setting("NOVA_G2_PEERS")?;
-            let http = client().build().map_err(err)?;
-            for address in peers.split(',').take(16) {
+            let http = route.http_blocking(client())?.build().map_err(err)?;
+            for endpoint in peers.split(',').take(16) {
                 check()?;
-                let peer = address.trim().parse::<SocketAddr>().map_err(err)?;
+                let peer = endpoint.trim().parse::<SocketAddr>().map_err(err)?;
                 if !public(peer) {
                     return Err("Expected a public Gnutella2 peer".into());
                 }
                 if let Ok(input) = g2(&http, peer, hash, size) {
+                    *address = Some(peer.to_string());
                     return Ok(input);
                 }
             }
@@ -115,6 +134,7 @@ pub(super) fn open(loc: &Locator<'_>, size: u64, check: &Check<'_>) -> Result<In
             })
         }
         Locator::Soulseek { user, path } => {
+            // slskd returns a local file. Reading it is not a live connection to the user.
             let base = loopback("NOVA_SLSKD_PORT")?;
             let dir = inbox("NOVA_SLSKD_DOWNLOADS")?;
             let sub = format!("nova-{}", blake3::hash(format!("{user}\0{path}\0{size}").as_bytes()).to_hex());

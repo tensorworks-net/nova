@@ -174,7 +174,11 @@ impl Discovery {
         if files.peering.is_none() && crate::access::private_only(files.base()) {
             return None;
         }
-        if !self.lan || !self.find_rate.lock().unwrap().allow(16) {
+        if !self.lan
+            || self.lifetime.lock().unwrap().is_none()
+            || !crate::connection::load(&self.profile).is_ok_and(|r| !r.restricted())
+            || !self.find_rate.lock().unwrap().allow(16)
+        {
             return None;
         }
         let socket = open_unicast(0, true).ok()?;

@@ -39,12 +39,33 @@ impl Bench {
         Self::with_bus(Bus(Arc::new(|_| {})))
     }
 
-    unsafe fn with_bus(bus: Bus) -> Self {
+    unsafe fn window(class: PCWSTR, ex: WINDOW_EX_STYLE, width: i32, height: i32) -> Self {
         BufferedPaintInit();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
         });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex,
+            class,
+            w!(""),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        // Windows skips drawing outside the screen, so keep it there but see-through.
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        Self { hwnd, failures: vec![] }
+    }
+
+    unsafe fn with_bus(bus: Bus) -> Self {
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             hInstance: GetModuleHandleW(null()),
@@ -53,29 +74,28 @@ impl Bench {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_CONTROLPARENT,
-            class.lpszClassName,
-            w!(""),
-            WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            1100,
-            700,
-            null_mut(),
-            null_mut(),
-            class.hInstance,
-            null(),
-        );
-        assert!(!hwnd.is_null());
-        // Windows skips drawing outside the screen, so keep it there but see-through.
-        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+        let bench = Self::window(class.lpszClassName, WS_EX_CONTROLPARENT, 1100, 700);
         APP.with(|app| {
-            app.get_or_init(|| Win::new(hwnd, bus, null_mut()));
+            app.get_or_init(|| Win::new(bench.hwnd, bus, null_mut()));
         });
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        ShowWindow(bench.hwnd, SW_SHOWNOACTIVATE);
         with_ui(|ui| ui.layout(true));
-        Self { hwnd, failures: vec![] }
+        bench
+    }
+
+    unsafe fn form(width: i32, height: i32) -> Self {
+        register_form();
+        Self::window(w!("NovaForm"), 0, width, height)
+    }
+
+    unsafe fn check_scroll(&mut self, list: HWND, name: &str) {
+        self.check(&format!("{name} before scrolling"));
+        for dx in [197, -113] {
+            let before = GetScrollPos(list, SB_HORZ);
+            SendMessageW(list, LVM_SCROLL, dx as usize, 0);
+            assert_eq!(GetScrollPos(list, SB_HORZ), before + dx, "{name} did not scroll");
+            self.check(&format!("{name} scroll {dx}"));
+        }
     }
 
     /// What is on screen now, children included.
@@ -253,6 +273,13 @@ fn every_step_paints_what_a_full_repaint_would() {
             SendMessageW(ui.pane.tree, LVM_SCROLL, 0, 5000);
         });
         b.check("open and scroll tree");
+        // Suppress the layered test window's automatic full redraw so a missed
+        // child invalidation cannot be hidden by the desktop.
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOREDRAW;
+        for height in [780, 640, 700] {
+            SetWindowPos(b.hwnd, null_mut(), 0, 0, 1100, height, flags);
+            b.check(&format!("scrolled tree at height {height}"));
+        }
         with_ui(|ui| {
             let node = ui.pane.rows.borrow()[2] as usize;
             album.borrow_mut().tree_mut().unwrap().open(node, false);
@@ -356,6 +383,12 @@ fn every_step_paints_what_a_full_repaint_would() {
         draw(&publish);
         b.check("nothing to publish");
         let mut peers = s.load(&Page::Peers);
+        draw(&peers);
+        with_ui(|ui| {
+            assert_ne!(IsWindowVisible(ui.table), 0);
+            assert_eq!(SendMessageW(ui.table, LVM_GETITEMCOUNT, 0, 0), 0);
+        });
+        b.check("empty peers table");
         let cells = ["5f1c", "192.168.1.20:4100", "3 ms", "2 s ago", "↓ 1.2 MiB/s   ↑ 0 B/s"].map(String::from);
         peers.rows.push(Row { cells, kind: Kind::Peer, ..Default::default() });
         draw(&peers);
@@ -422,6 +455,94 @@ fn a_quick_folder_read_keeps_the_last_frame_until_it_ends() {
 }
 
 #[test]
+fn transfers_repaint_behind_settings_and_forms_without_consuming_progress() {
+    struct Settings;
+    impl Pages for Settings {
+        fn names(&self) -> &'static [&'static str] {
+            &["General"]
+        }
+        fn hint(&self, _: usize) -> &str {
+            ""
+        }
+        fn fields(&self, _: usize) -> Vec<Field<'_>> {
+            vec![Field::Text("Name", "test")]
+        }
+        fn keep(&mut self, _: usize, _: Vec<String>) {}
+        fn press(&mut self, _: &dyn Ui, _: usize, _: &str) {}
+        fn check(&mut self, _: &dyn Ui) -> Result<(), usize> {
+            Ok(())
+        }
+    }
+    fn progress(done: u64) -> Active {
+        Active {
+            name: "sample".into(),
+            via: "Nova".into(),
+            status: "Downloading".into(),
+            amount: done,
+            total: Some(100),
+            percent: Some(Percent::of(done, 100)),
+            ..Default::default()
+        }
+    }
+    thread_local! {
+        static REPORT: Arc<std::sync::Mutex<Option<Active>>> = Arc::new(std::sync::Mutex::new(None));
+        static CHECKS: RefCell<Vec<(String, bool)>> = RefCell::default();
+    }
+    unsafe extern "system" fn inspect(owner: HWND, _: u32, timer: usize, _: u32) {
+        let cell = with_ui(|ui| ui.view.borrow().rows.borrow()[0].cell(2).to_owned());
+        let painted = SEEN.take().iter().any(|p| p.1);
+        let step = CHECKS.with_borrow_mut(|checks| {
+            checks.push((cell, painted));
+            checks.len()
+        });
+        if step == 1 {
+            // A second worker update replaces the report without another wake message.
+            REPORT.with(|r| *r.lock().unwrap() = Some(progress(60)));
+        } else {
+            KillTimer(owner, timer);
+            PostMessageW(GetWindow(owner, GW_ENABLEDPOPUP), WM_CLOSE, 0, 0);
+        }
+    }
+    let samples = samples();
+    let mut screen = samples.load(&Page::Transfers);
+    screen.rows = vec![progress(0).row(7, true)].into();
+    unsafe {
+        register_form();
+        let mut b = Bench::new();
+        with_ui(|ui| {
+            let (tx, rx) = mpsc::channel();
+            let inbox = ui.inbox.get_or_init(|| Inbox::new(rx));
+            ui.draw(&screen);
+            ui.flush();
+            assert_ne!(SetWindowSubclass(ui.table, Some(count), 99, 0), 0);
+            let report = REPORT.with(Arc::clone);
+            *report.lock().unwrap() = Some(progress(20));
+            tx.send(Event::Tick).unwrap();
+            tx.send(Event::Progress(7, report.clone())).unwrap();
+            SEEN.take();
+            assert_ne!(SetTimer(ui.hwnd, 90, 360, Some(inspect)), 0);
+            assert!(!ui.settings(&mut Settings, 0));
+            *report.lock().unwrap() = Some(progress(80));
+            SEEN.take();
+            assert_ne!(SetTimer(ui.hwnd, 90, 360, Some(inspect)), 0);
+            ui.form("Test", "Progress", &[], "OK");
+            tx.send(Event::Finished(7, Ok(crate::controller::Outcome::Message("Saved".into())))).unwrap();
+            assert_ne!(SetTimer(ui.hwnd, 90, 360, Some(inspect)), 0);
+            ui.form("Test", "Finishing", &[], "OK");
+            assert_eq!(CHECKS.take(), [20, 60, 80, 100].map(|n| (format!("{n} B / 100 B"), true)));
+            assert_eq!(ui.view.borrow().rows.borrow()[0].cell(1), "Complete");
+            assert!(matches!(inbox.next(), Some(Event::Tick)));
+            let Some(Event::Progress(7, latest)) = inbox.next() else { panic!() };
+            assert_eq!(latest.lock().unwrap().as_ref().unwrap().amount, 80);
+            assert!(matches!(inbox.next(), Some(Event::Finished(7, Ok(_)))));
+            b.check("downloaded");
+        });
+        DestroyWindow(b.hwnd);
+        assert!(b.failures.is_empty(), "{:?}", b.failures);
+    }
+}
+
+#[test]
 fn steady_progress_does_not_hold_back_painting() {
     let s = samples();
     let many = s.load(&s.many);
@@ -466,7 +587,7 @@ fn a_refresh_only_repaints_what_changed() {
             ui.selection_current(Some(folder));
             ui.detail(Some(&s.detail(&many, folder)));
             pump(Duration::from_millis(350));
-            let controls = [ui.nav, ui.table, ui.search, ui.bar, ui.refresh]
+            let controls = [ui.nav, ui.table, ui.search, ui.bar]
                 .into_iter()
                 .chain(ui.tools)
                 .chain(ui.row)
@@ -556,7 +677,7 @@ fn switching_pages_while_buttons_fade_leaves_nothing_behind() {
             let screen = &pages[round % pages.len()];
             with_ui(|ui| {
                 // Start a fade on every visible button, as hovering or enabling one does.
-                for h in ui.tools.into_iter().chain([ui.refresh]) {
+                for h in ui.tools {
                     SendMessageW(h, BM_SETSTATE, 1, 0);
                     UpdateWindow(h);
                     SendMessageW(h, BM_SETSTATE, 0, 0);
@@ -569,6 +690,61 @@ fn switching_pages_while_buttons_fade_leaves_nothing_behind() {
         }
         DestroyWindow(b.hwnd);
         assert!(b.failures.is_empty(), "\n{}", b.failures.join("\n"));
+    }
+}
+
+#[test]
+fn sidebar_right_press_highlights_before_the_menu_and_cancels_cleanly() {
+    thread_local! { static MENUS: Cell<usize> = const { Cell::new(0) }; }
+    unsafe extern "system" fn menus(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if msg == WM_CONTEXTMENU {
+            MENUS.set(MENUS.get() + 1);
+            return 0;
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+
+    let s = samples();
+    let screen = s.load(&s.many);
+    unsafe {
+        let b = Bench::new();
+        SetWindowSubclass(b.hwnd, Some(menus), 1, 0);
+        with_ui(|ui| {
+            ui.draw(&screen);
+            let at = |page: &Page| {
+                let row = ui.view.borrow().pages.iter().position(|(item, _)| item.page() == Some(page)).unwrap();
+                let mut r = RECT::default();
+                SendMessageW(ui.nav, LB_GETITEMRECT, row, &mut r as *mut _ as isize);
+                (((r.top + r.bottom) / 2) << 16 | 12) as isize
+            };
+            let target = at(&s.few);
+            let current = SendMessageW(ui.nav, LB_GETCURSEL, 0, 0);
+            let background = || {
+                let dc = GetDC(ui.nav);
+                let color = GetPixel(dc, ui.scale.get().px(5), (target >> 16) as i32);
+                ReleaseDC(ui.nav, dc);
+                color
+            };
+            let down = || SendMessageW(ui.nav, WM_RBUTTONDOWN, MK_RBUTTON as usize, target);
+            let up = |point| SendMessageW(ui.nav, WM_RBUTTONUP, 0, point);
+            down();
+            assert_eq!(ui.marked.borrow().as_ref(), Some(&s.few));
+            assert_eq!(background(), hex(SELECTED));
+            assert_eq!(MENUS.get(), 0);
+            up(target);
+            assert_eq!(MENUS.get(), 1);
+            assert_eq!(background(), LIGHT);
+            down();
+            up(at(&s.many));
+            assert!(ui.marked.borrow().is_none());
+            down();
+            ReleaseCapture();
+            assert!(ui.marked.borrow().is_none());
+            up(target);
+            assert_eq!(MENUS.get(), 1);
+            assert_eq!(SendMessageW(ui.nav, LB_GETCURSEL, 0, 0), current);
+        });
+        DestroyWindow(b.hwnd);
     }
 }
 
@@ -630,29 +806,229 @@ fn a_press_selects_before_the_button_is_released() {
 }
 
 #[test]
-fn a_dragged_slider_leaves_nothing_behind() {
+fn horizontal_scrolling_paints_history_and_checks_without_hover() {
+    use crate::history::{Line, Lines, Mark, View};
+    let mut view = View {
+        versions: vec![["Version 1".into(), "Today".into(), "20".into(), "a".repeat(64)]],
+        lines: Lines::of(
+            (0..20)
+                .map(|i| Line {
+                    fields: (0..8).map(|j| (format!("Field {j}"), format!("Value {i} / {j}"))).collect(),
+                    ..Line::new([Mark::Added, Mark::Changed, Mark::Removed][i % 3], format!("Track {i}"), "Change")
+                })
+                .collect(),
+            None,
+        ),
+        ..Default::default()
+    };
+    view.add_columns();
+    unsafe {
+        let mut b = Bench::form(620, history::HEIGHT);
+        let s = Scale(96);
+        let fonts = Fonts::new(s);
+        let panel = history::add(b.hwnd, s, fonts.normal, 10, (0, 0, 620), &view);
+        let list = GetDlgItem(panel, history::LINES as i32);
+        select_in(list, Some(2));
+        ShowWindow(b.hwnd, SW_SHOWNOACTIVATE);
+        b.check_scroll(list, "history changes");
+        for dir in [SB_PAGERIGHT, SB_PAGELEFT] {
+            SendMessageW(list, WM_HSCROLL, dir as usize, 0);
+            b.check(&format!("history scrollbar {dir}"));
+        }
+        DestroyWindow(panel);
+
+        let grid = crate::controller::Grid::new(
+            &[("Name", 520), ("Public key", 400)],
+            [["Owner".into(), "a".repeat(64)], ["Writer".into(), "b".repeat(64)]],
+        );
+        let fields = [Field::Checks("Allowed keys", &grid, &[true, false])];
+        let list = add_fields(b.hwnd, s, fonts.form(), &fields, (0, 0, 620), &mut vec![])[0];
+        b.check_scroll(list, "checks");
+        DestroyWindow(b.hwnd);
+        assert!(b.failures.is_empty(), "\n{}", b.failures.join("\n"));
+    }
+}
+
+#[test]
+fn horizontal_scrolling_paints_the_main_list_and_panes() {
+    let s = samples();
+    let many = s.load(&s.many);
+    let folder = many.rows.iter().position(|r| r.file.as_ref().unwrap().file.is_folder()).unwrap();
     unsafe {
         let mut b = Bench::new();
-        register_form();
-        let form = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("NovaForm"),
-            w!(""),
-            WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            500,
-            60,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        SetLayeredWindowAttributes(form, 0, 0, LWA_ALPHA);
-        let owner = std::mem::replace(&mut b.hwnd, form);
+        with_ui(|ui| {
+            ui.draw(&many);
+            ui.select(Some(folder));
+            ui.selection_current(Some(folder));
+            ui.detail(Some(&s.detail(&many, folder)));
+            for (list, name) in [(ui.table, "index"), (ui.pane.tree, "files"), (ui.pane.fields, "metadata")] {
+                if list == ui.pane.fields {
+                    ui.show_tab(Tab::Metadata);
+                }
+                let width = SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0);
+                SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, width + 330);
+                b.check_scroll(list, name);
+            }
+        });
+        DestroyWindow(b.hwnd);
+        assert!(b.failures.is_empty(), "\n{}", b.failures.join("\n"));
+    }
+}
+
+#[test]
+fn single_line_inputs_center_the_text_and_caret() {
+    use crate::metadata::{encode, Table};
+    unsafe {
+        for dpi in [96, 120, 144, 192] {
+            let s = Scale(dpi);
+            let fonts = Fonts::new(s);
+            let mut b = Bench::form(s.px(690), s.px(440));
+            let picks = crate::filters::sample();
+            let (_, entries) = crate::filters::read("name:*Sky rating>=8", &picks);
+            let table = encode(&entries);
+            let fields = [
+                Field::Text("Name", "Testing"),
+                Field::Secret("Password"),
+                Field::Path("Location", "Testing"),
+                Field::Table(Table::Filters, &table, picks),
+            ];
+            let controls = add_fields(b.hwnd, s, fonts.form(), &fields, (10, 8, 636), &mut vec![]);
+            SetWindowTextW(controls[1], w!("Testing"));
+            let search = edit_box(b.hwnd, SEARCH, WS_VISIBLE | ES_AUTOHSCROLL as u32);
+            set_font(search, fonts.compact);
+            s.place(search, 10, 390, 300, 25);
+            SendMessageW(search, EM_SETCUEBANNER, 1, w!("Search files") as isize);
+            let panel = controls[3];
+            let combo = FindWindowExW(panel, null_mut(), w!("ComboBox"), null());
+            let inner = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+            let value = FindWindowExW(panel, null_mut(), w!("Edit"), null());
+            ShowWindow(b.hwnd, SW_SHOWNOACTIVATE);
+            b.check(&format!("inputs-{dpi}"));
+            assert!(b.failures.is_empty(), "{:?}", b.failures);
+            for (input, outer) in [
+                (controls[0], controls[0]),
+                (controls[1], controls[1]),
+                (controls[2], controls[2]),
+                (search, search),
+                (inner, combo),
+                (value, value),
+            ] {
+                assert!(!input.is_null());
+                let mut r = RECT::default();
+                GetWindowRect(outer, &mut r);
+                let mut origin = POINT::default();
+                ClientToScreen(input, &mut origin);
+                let font = SendMessageW(input, WM_GETFONT, 0, 0) as HFONT;
+                let height = font_height(input, font);
+                let mut rect = RECT::default();
+                SendMessageW(input, EM_GETRECT, 0, &mut rect as *mut _ as isize);
+                let top = origin.y + rect.top - r.top;
+                let bottom = r.bottom - origin.y - rect.top - height;
+                assert!(top >= 0 && (top - bottom).abs() <= 1, "{dpi} dpi: {top}/{bottom}");
+                assert!(rect.bottom - rect.top >= height);
+                SetFocus(input);
+                let mut caret = POINT::default();
+                assert_ne!(GetCaretPos(&mut caret), 0);
+                assert_eq!(caret.y, rect.top);
+                let mut bounds = RECT::default();
+                GetWindowRect(input, &mut bounds);
+                let point = |y: i32| ((y as u16 as isize) << 16) | (bounds.left + 12) as u16 as isize;
+                for y in [bounds.top + 1, bounds.bottom - 2] {
+                    assert_eq!(SendMessageW(input, WM_NCHITTEST, 0, point(y)), HTCLIENT as isize);
+                }
+            }
+            DestroyWindow(b.hwnd);
+        }
+    }
+}
+
+#[test]
+fn changing_text_selections_paints_one_complete_frame() {
+    use crate::metadata::{encode, Entry, Picks, Table};
+    thread_local! { static FRAMES: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) }; }
+    unsafe extern "system" fn observe(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        if msg == WM_PAINT {
+            let shot = Bench { hwnd: h, failures: vec![] }.pixels().2;
+            FRAMES.with(|f| f.borrow_mut().push(shot));
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+    unsafe {
+        let form = Bench::form(560, 700);
+        let s = Scale(96);
+        let fonts = Fonts::new(s);
+        let value = "one two three four five six seven eight";
+        let lines = format!("{value}\n").repeat(30);
+        let rows = [Entry { name: value.into(), ..Default::default() }];
+        let table = encode(&rows);
+        let fields = [
+            Field::Text("Search", value),
+            Field::Path("File", value),
+            Field::Secret("Password"),
+            Field::Read(&lines),
+            Field::Table(Table::Values, &table, Picks::new(Table::Values, &rows, None)),
+        ];
+        let mut edits = add_fields(form.hwnd, s, fonts.form(), &fields, (5, 5, 550), &mut vec![]);
+        SetWindowTextW(edits[2], wide(value).as_ptr());
+        let combo = FindWindowExW(edits[4], null_mut(), w!("ComboBox"), null());
+        edits[4] = FindWindowExW(combo, null_mut(), w!("Edit"), null());
+        ShowWindow(form.hwnd, SW_SHOWNOACTIVATE);
+        for (i, &edit) in edits.iter().enumerate() {
+            let original = text(edit);
+            assert!(!original.is_empty());
+            SetFocus(edit);
+            HideCaret(edit);
+            pump(Duration::from_millis(40));
+            let field = Bench { hwnd: edit, failures: vec![] };
+            assert_ne!(SetWindowSubclass(edit, Some(observe), 99, 0), 0);
+            let change = |msg, w, l| {
+                let before = field.pixels().2;
+                FRAMES.take();
+                SendMessageW(edit, msg, w, l);
+                let frames = FRAMES.take();
+                if i == 3 && msg == WM_MOUSEMOVE {
+                    assert!(frames.is_empty(), "dragging through license text repainted the entire field");
+                } else {
+                    assert_eq!(frames.len(), 1, "field {i}, message {msg:x}");
+                    assert!(frames[0] == before, "the previous selection changed before painting");
+                }
+                let after = field.pixels().2;
+                assert!(after != before, "selection did not move");
+                RedrawWindow(edit, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+                assert!(field.pixels().2 == after, "selection changed on repaint");
+            };
+            change(EM_SETSEL, 2, 14);
+            change(EM_SETSEL, 8, 18);
+            change(WM_KEYDOWN, VK_HOME as usize, 1);
+            let at = |x: isize| (10 << 16) | x;
+            SendMessageW(edit, WM_LBUTTONDOWN, MK_LBUTTON as usize, at(55));
+            for x in [130, 97, 21] {
+                change(WM_MOUSEMOVE, MK_LBUTTON as usize, at(x));
+                FRAMES.take();
+                SendMessageW(edit, WM_MOUSEMOVE, MK_LBUTTON as usize, at(x));
+                assert!(FRAMES.take().is_empty(), "field {i} repainted a stationary selection at {x}");
+            }
+            if i == 3 {
+                SendMessageW(edit, WM_MOUSEMOVE, MK_LBUTTON as usize, (250 << 16) | 30);
+                assert!(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
+            }
+            SendMessageW(edit, WM_LBUTTONUP, 0, at(21));
+            assert_eq!(GetFocus(), edit);
+            assert_eq!(text(edit), original);
+            ShowCaret(edit);
+        }
+        DestroyWindow(form.hwnd);
+    }
+}
+
+#[test]
+fn a_dragged_slider_leaves_nothing_behind() {
+    unsafe {
+        let mut b = Bench::form(500, 60);
+        let form = b.hwnd;
         let track = slider(form, SLIDER, &Limit::speed());
         MoveWindow(track, 10, 10, 340, 30, 1);
-        let edit = child(form, w!("EDIT"), 10, WS_VISIBLE, WS_EX_CLIENTEDGE);
+        let edit = edit_box(form, 10, WS_VISIBLE);
         MoveWindow(edit, 370, 10, 112, 31, 1);
         SetWindowTextW(edit, w!("Max"));
         ShowWindow(form, SW_SHOWNOACTIVATE);
@@ -676,7 +1052,6 @@ fn a_dragged_slider_leaves_nothing_behind() {
         }
         assert!(b.failures.is_empty(), "{:#?}", b.failures);
         DestroyWindow(form);
-        DestroyWindow(owner);
     }
 }
 
@@ -704,25 +1079,13 @@ fn the_metadata_tab_copies_searches_and_edits() {
             select_in(ui.pane.fields, Some(2));
             rx.try_iter().for_each(drop);
             assert!(ui.field_key(VK_RETURN));
+            // The controller sends the selected query back to the search box.
+            let Event::SearchValue(query) = rx.try_recv().unwrap() else { panic!("expected a metadata search") };
+            ui.searched(&query);
             assert_eq!(text(ui.search), "rating=8");
             detail.borrow_mut().own = true;
             assert!(ui.field_key(VK_RETURN));
             assert!(rx.try_iter().any(|e| matches!(e, Event::Run(Action::Fields, Some(1)))));
-            let mut value = vec![0u16; 400];
-            let mut tip = NMLVGETINFOTIPW { pszText: value.as_mut_ptr(), cchTextMax: 400, ..Default::default() };
-            tip.hdr = NMHDR { hwndFrom: ui.pane.fields, idFrom: FIELDS, code: LVN_GETINFOTIPW };
-            for (row, long) in [(1, true), (2, false)] {
-                tip.iItem = row;
-                ui.notify(&tip as *const _ as isize);
-                assert_eq!(value[0] != 0, long, "only a value that is cut off has a tip");
-            }
-            let iri = "https://schema.org/genre";
-            detail.borrow_mut().metadata[2].property = iri.into();
-            ui.detail_changed();
-            tip.iItem = 2;
-            ui.notify(&tip as *const _ as isize);
-            let end = value.iter().position(|c| *c == 0).unwrap();
-            assert_eq!(String::from_utf16_lossy(&value[..end]), iri);
             for tab in [Tab::Related, Tab::Details] {
                 ui.show_tab(tab);
                 assert_ne!(IsWindowVisible(ui.pane.fields), 0);
@@ -766,9 +1129,31 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
             let mut rect = RECT::default();
             GetWindowRect(field(ui, 0), &mut rect);
             assert_eq!(rect.bottom - rect.top, ui.scale.get().px(31));
-            assert_eq!(IsWindowVisible(ui.refresh), 0);
         });
         b.check("create page");
+        let check_keys = |empty| {
+            with_ui(|ui| {
+                let list = ui.form.borrow().as_ref().unwrap().keys.as_ref().unwrap().list;
+                let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+                let band = GetDC(header);
+                let color = GetPixel(band, 2, 2);
+                ReleaseDC(header, band);
+                assert_eq!(color, rgb(232, 238, 247));
+                if empty {
+                    let body = list_body(list, header);
+                    let dc = GetDC(list);
+                    for i in 0..3 {
+                        let mut r = RECT::default();
+                        SendMessageW(header, HDM_GETITEMRECT, i, &mut r as *mut _ as isize);
+                        for x in r.right - 1..=r.right {
+                            assert_eq!(GetPixel(dc, x, body.top + 5), rgb(255, 255, 255));
+                        }
+                    }
+                    ReleaseDC(list, dc);
+                }
+            })
+        };
+        check_keys(true);
         with_ui(|ui| {
             SetWindowTextW(field(ui, 0), w!("Deals"));
             let keys = ui.form.borrow().as_ref().unwrap().keys.clone().unwrap();
@@ -779,6 +1164,7 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
             ui.draw(create);
         });
         b.check("create page with a peering key");
+        check_keys(false);
         with_ui(|ui| {
             ui.remake_form(&create.catalog);
             rx.try_iter().for_each(drop);
@@ -809,7 +1195,7 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
             ui.draw(create);
             assert_eq!(text(field(ui, 0)), "");
             ui.draw(library);
-            assert!(ui.form.borrow().is_none() && IsWindowVisible(ui.refresh) != 0);
+            assert!(ui.form.borrow().is_none());
         });
         b.check("library after a form");
         DestroyWindow(b.hwnd);
@@ -835,6 +1221,12 @@ fn buttons_of_an_entry_fit_beside_its_tabs() {
         });
         b.check("entry buttons");
         with_ui(|ui| {
+            let (tabs, filter) = (ui.child_bounds(ui.pane.tabs), ui.child_bounds(ui.pane.filter));
+            assert!(tabs.right <= filter.left || tabs.bottom <= filter.top);
+        });
+        SetWindowPos(b.hwnd, null_mut(), 0, 0, scale.px(1200), scale.px(520), SWP_NOMOVE | SWP_NOZORDER);
+        with_ui(|ui| {
+            ui.layout(true);
             let line: Vec<_> = [ui.pane.tabs, ui.pane.filter]
                 .into_iter()
                 .chain(ui.row.into_iter().filter(|&h| IsWindowVisible(h) != 0))
@@ -842,8 +1234,229 @@ fn buttons_of_an_entry_fit_beside_its_tabs() {
                 .collect();
             assert!(line.len() >= 3);
             assert!(line.windows(2).all(|w| w[0].right <= w[1].left && w[1].bottom <= ui.pane.body.get().top));
+            // Squeeze the pane from the left, keeping the action buttons in place.
+            let body = ui.pane.body.get();
+            let mut layout = Layout { parent: ui.hwnd, changes: vec![] };
+            let area = RECT {
+                left: line[1].left - (line[0].right - line[0].left) + 1,
+                top: ui.pane.top.get() - scale.px(pane::GAP),
+                right: body.right + 1,
+                bottom: body.bottom + 1,
+            };
+            ui.pane.place(&mut layout, scale, area);
+            layout.apply(false);
+            let filter = ui.child_bounds(ui.pane.filter);
+            assert!(ui.child_bounds(ui.pane.tabs).bottom <= filter.top);
+            assert!(line[2..].iter().all(|r| r.bottom <= filter.top));
+            assert_eq!((filter.left, filter.right), (area.left, area.right));
+            assert!(filter.bottom <= ui.child_bounds(ui.pane.tree).top);
+            ui.layout(true);
+            assert_eq!(ui.pane.body.get().top, body.top);
+            assert_eq!(ui.child_bounds(ui.pane.filter).top, line[1].top);
         });
         DestroyWindow(b.hwnd);
         assert!(b.failures.is_empty(), "\n{}", b.failures.join("\n"));
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop and WebView2; run alone with --ignored --nocapture"]
+fn preview_splitter_drag() {
+    let s = samples();
+    let screen = s.load(&s.many);
+    let hit = screen.rows.iter().filter_map(|r| r.file.clone()).find(|f| !f.file.is_folder()).unwrap();
+    let library = crate::preview::Library::load(s.node.directory());
+    let session = crate::preview::Session::open(s.node.clone(), &library, hit, None).unwrap();
+    unsafe {
+        let mut b = Bench::new();
+        with_ui(|ui| {
+            ui.draw(&screen);
+            let folder = screen.rows.iter().position(|r| r.file.as_ref().unwrap().file.is_folder()).unwrap();
+            ui.select(Some(folder));
+            ui.selection_current(Some(folder));
+            ui.detail(Some(&s.detail(&screen, folder)));
+            ui.preview.keep(s._dir.path().to_owned());
+            ui.preview.show(session).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !with_ui(|ui| ui.preview.ready_for_drag()) {
+            assert!(Instant::now() < deadline, "WebView2 did not load the preview");
+            pump(Duration::from_millis(25));
+        }
+        pump(Duration::from_millis(350));
+        with_ui(|ui| {
+            let scale = ui.scale.get();
+            let window = ui.window().0;
+            let mut timings = Vec::new();
+            let mut changes = 0;
+            let mut previous = ui.preview.width(window);
+            ui.preview.test_grab();
+            let start = Instant::now();
+            for n in 0..120i32 {
+                let width = 280 + 5 * (30 - (n % 60 - 30).abs());
+                let before = Instant::now();
+                ui.drag_preview(scale.px(window - width));
+                pump(Duration::ZERO);
+                timings.push(before.elapsed());
+                let actual = ui.preview.width(window);
+                changes += usize::from(actual != previous);
+                previous = actual;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            ui.drop_side();
+            timings.sort_unstable();
+            eprintln!(
+                "120 pointer moves: {changes} layouts in {:?}, median {:?}, p95 {:?}, total UI time {:?}",
+                start.elapsed(),
+                timings[60],
+                timings[113],
+                timings.iter().sum::<Duration>()
+            );
+            assert_eq!(ui.preview.width(window), 285);
+            ui.preview.check_edges(ui.child_bounds(ui.bar).top);
+        });
+        b.check("preview shrink");
+        with_ui(|ui| {
+            // A burst can end before the timer runs. Capture loss must still
+            // apply the last point and leave no delayed resize behind.
+            let window = ui.window().0;
+            ui.preview.test_grab();
+            ui.preview_frame.set(Some(Instant::now()));
+            for width in 290..=320 {
+                ui.drag_preview(ui.scale.get().px(window - width));
+            }
+            ui.drop_side();
+            assert_eq!(ui.preview.width(window), 320);
+            assert!(ui.preview_pending.get().is_none());
+            ui.preview.check_edges(ui.child_bounds(ui.bar).top);
+        });
+        b.check("preview expand");
+        with_ui(|ui| {
+            let tracked = [ui.pane.tabs, ui.pane.tree, ui.preview.test_panel()];
+            for hwnd in tracked {
+                assert_ne!(IsWindowVisible(hwnd), 0);
+                SetWindowSubclass(hwnd, Some(count), 98, 0);
+            }
+            let hwnd = b.hwnd;
+            // Isolate Nova’s paints from the layered test window’s full redraw.
+            let resize = |w, h| {
+                SetWindowPos(hwnd, null_mut(), 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOREDRAW);
+            };
+            for axis in ["height", "width", "splitter"] {
+                resize(1350, 780);
+                ui.flush();
+                SEEN.with(|s| s.borrow_mut().clear());
+                let mut timings = vec![];
+                let mut pending = 0;
+                ui.preview.test_grab();
+                for n in 0..60 {
+                    let offset = 4 * (15 - (n % 30 - 15i32).abs());
+                    let start = Instant::now();
+                    match axis {
+                        "height" => resize(1350, 780 + offset),
+                        "width" => resize(1350 + offset, 780),
+                        _ => {
+                            ui.preview_pending.set(Some(ui.scale.get().px(ui.window().0 - 320 - offset)));
+                            ui.resize_preview();
+                        }
+                    }
+                    pending += usize::from(tracked.iter().any(|&h| GetUpdateRect(h, null_mut(), 0) != 0));
+                    ui.flush();
+                    timings.push(start.elapsed());
+                    ui.preview.check_edges(ui.child_bounds(ui.bar).top);
+                }
+                ui.drop_side();
+                timings.sort_unstable();
+                let paints = tracked.map(|h| {
+                    SEEN.with(|s| s.borrow().iter().filter(|&&(id, paint)| id == h as usize && paint).count())
+                });
+                eprintln!(
+                    "{axis}: median {:?}, p95 {:?}, paints [tabs, tree, preview] {paints:?}, pending {pending}",
+                    timings[30], timings[56]
+                );
+                assert_eq!(pending, 0, "unfinished controls during {axis} resize");
+                b.check(axis);
+            }
+            for height in [880, 660, 780] {
+                resize(1350, height);
+                b.check(&format!("preview at height {height}"));
+            }
+            for hwnd in tracked {
+                RemoveWindowSubclass(hwnd, Some(count), 98);
+            }
+        });
+
+        for (width, height) in [(1350, 780), (1100, 650)] {
+            SetWindowPos(b.hwnd, null_mut(), 0, 0, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+            with_ui(|ui| ui.preview.check_edges(ui.child_bounds(ui.bar).top));
+            b.check("resize with preview");
+        }
+        with_ui(|ui| {
+            let surfaces = ui.preview.test_surfaces();
+            let edge = ui.child_bounds(surfaces[0]).left;
+            for h in surfaces {
+                SetWindowSubclass(h, Some(count), 99, 0);
+            }
+            for page in [Page::Transfers, Page::Create, Page::Follow, Page::Peers, Page::Library, s.many.clone()] {
+                let next = s.load(&page);
+                SEEN.with(|s| s.borrow_mut().clear());
+                ui.draw(&next);
+                let paints = SEEN.with(|s| s.borrow().len());
+                if paints > 0 {
+                    b.failures.push(format!("{page:?} repainted the preview {paints} times"));
+                }
+                if let Some(form) = &*ui.form.borrow() {
+                    let right = ui.child_bounds(form.panel).right;
+                    if right > edge {
+                        b.failures.push(format!("{page:?} extends to {right} over preview at {edge}"));
+                    }
+                }
+                // Debug output for an index contains quotes, illegal in Windows capture filenames.
+                if matches!(page, Page::Index(_)) {
+                    b.check("switch to index");
+                } else {
+                    b.check(&format!("switch to {page:?}"));
+                }
+            }
+            for h in surfaces {
+                RemoveWindowSubclass(h, Some(count), 99);
+            }
+        });
+        assert!(b.failures.is_empty(), "{:?}", b.failures);
+        with_ui(|ui| ui.preview.end());
+        pump(Duration::from_millis(500));
+        DestroyWindow(b.hwnd);
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop and WebView2"]
+fn concurrent_previews_keep_separate_browser_processes() {
+    let s = samples();
+    let screen = s.load(&s.many);
+    let hit = screen.rows.iter().filter_map(|r| r.file.clone()).find(|f| !f.file.is_folder()).unwrap();
+    let library = crate::preview::Library::load(s.node.directory());
+    unsafe {
+        let b = Bench::new();
+        let mut previews = Vec::new();
+        for _ in 0..2 {
+            let preview = preview::Preview::new(b.hwnd);
+            preview.keep(s._dir.path().to_owned());
+            let session = crate::preview::Session::open(s.node.clone(), &library, hit.clone(), None).unwrap();
+            preview.show(session).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !preview.ready_for_drag() {
+                assert!(Instant::now() < deadline, "preview {} did not load", previews.len() + 1);
+                pump(Duration::from_millis(25));
+            }
+            previews.push(preview);
+        }
+        assert_ne!(previews[0].browser_pid(), previews[1].browser_pid());
+        for preview in &previews {
+            assert!(preview.ready_for_drag());
+            preview.end();
+        }
+        pump(Duration::from_millis(500));
+        DestroyWindow(b.hwnd);
     }
 }

@@ -110,7 +110,12 @@ fn greet(files: &FileStore, peer: Endpoint, cancel: Option<&crate::DownloadCance
         let discovery = discovery.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         Wire::Internet(Box::new(discovery.open_stream(peer)?))
     } else {
-        let socket = TcpStream::connect_timeout(&peer.addr, CONNECT_TIMEOUT)?;
+        let route = crate::connection::load(files.base())?;
+        let socket = if route.restricted() {
+            route.blocking(&peer.addr.ip().to_string(), peer.addr.port(), IO_TIMEOUT)?
+        } else {
+            TcpStream::connect_timeout(&peer.addr, CONNECT_TIMEOUT)?
+        };
         socket.set_nodelay(true)?;
         Wire::Tcp(socket)
     };
@@ -153,8 +158,10 @@ fn request_ticket(channel: &mut Channel) -> io::Result<Ticket> {
 }
 
 /// The connections being served. Once all are taken, a newcomer replaces one of the host with the most.
-#[derive(Default)]
-pub(crate) struct Slots(Mutex<Clients>);
+pub(crate) struct Slots {
+    clients: Mutex<Clients>,
+    seeds: crate::seeding::Session,
+}
 
 #[derive(Default)]
 struct Clients {
@@ -194,7 +201,7 @@ impl Clients {
 
 impl Slots {
     fn admit(self: &Arc<Self>, ip: IpAddr, stream: Option<&TcpStream>) -> Option<Slot> {
-        let mut clients = self.0.lock().unwrap();
+        let mut clients = self.clients.lock().unwrap();
         let mine = clients.held(ip);
         if mine >= MAX_PER_HOST && !ip.is_loopback() {
             return None;
@@ -213,12 +220,17 @@ impl Slots {
     }
 }
 
-#[cfg(test)]
 impl Slots {
-    /// End every connection, as when the process is killed.
+    pub(crate) fn checkpoint(&self) {
+        self.seeds.checkpoint();
+    }
+
+    /// End incoming sessions when changing routes.
     pub(crate) fn close(&self) {
-        for client in std::mem::take(&mut self.0.lock().unwrap().open).into_values() {
-            let _ = client.stream.unwrap().shutdown(std::net::Shutdown::Both);
+        for client in std::mem::take(&mut self.clients.lock().unwrap().open).into_values() {
+            if let Some(stream) = client.stream {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 }
@@ -226,7 +238,7 @@ impl Slots {
 impl Slot {
     /// Note whether the client waits for a reply. False if it lost its slot.
     fn busy(&self, busy: bool) -> bool {
-        let mut clients = self.slots.0.lock().unwrap();
+        let mut clients = self.slots.clients.lock().unwrap();
         let Some(client) = clients.open.get_mut(&self.key) else { return false };
         client.idle = (!busy).then(Instant::now);
         true
@@ -235,7 +247,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.slots.0.lock().unwrap().open.remove(&self.key);
+        self.slots.clients.lock().unwrap().open.remove(&self.key);
     }
 }
 
@@ -251,6 +263,7 @@ pub struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        self.slots.checkpoint();
         let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
     }
 }
@@ -265,14 +278,21 @@ impl Server {
     }
 
     fn bind(files: FileStore, direct: bool) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let ip = if crate::connection::load(files.base())?.restricted() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let listener = TcpListener::bind((ip, 0))?;
         Self::listen(files, direct, listener)
     }
 
     pub(crate) fn listen(files: FileStore, direct: bool, listener: TcpListener) -> io::Result<Self> {
         let port = listener.local_addr()?.port();
         let (identity, lease) = Identity::start(files.base()).map_err(io::Error::other)?;
-        let slots = Arc::<Slots>::default();
+        let seeds = crate::seeding::Session::start(files.base()).map_err(io::Error::other)?;
+        seeds.migrate(&files).map_err(io::Error::other)?;
+        let slots = Arc::new(Slots { clients: Mutex::default(), seeds });
         let server = Self {
             files: files.clone(),
             slots: slots.clone(),
@@ -291,6 +311,9 @@ impl Server {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             };
+            if !crate::connection::load(files.base()).is_ok_and(|r| !r.restricted()) {
+                continue;
+            }
             let Some(slot) = slots.admit(addr.ip(), Some(&stream)) else { continue };
             let files = files.clone();
             let identity = identity.clone();
@@ -430,10 +453,14 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
             }
             let Some(joined) = channel.admit(&files, &root) else { return };
             (channel, files) = joined;
+            if slot.slots.seeds.migrate(&files).is_err() {
+                return;
+            }
             (first, member) = (false, true);
             continue;
         }
-        if !member && crate::access::private_only(files.base()) {
+        let Ok(settings) = crate::extensions::load(crate::access::profile(files.base())) else { return };
+        if !member && settings.private_peers_only {
             return;
         }
         first = false;
@@ -447,20 +474,35 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
                 return;
             }
         }
+        let mut transfer = slot.slots.seeds.reply(files.base(), settings.torrent.seeding_limits());
         let plain = |reply| (compression::NONE, reply);
         let (codec, reply) = if start == u64::MAX {
             plain(crate::distributed::respond(&files, &root, &body).unwrap_or_default())
         } else if start == BATCH {
-            plain(ahead::answer(&files, &body))
+            plain(ahead::answer(&files, &body, &mut transfer))
         } else if start == BLOCK_FRAGMENT {
-            crate::replication::fragment(files.base(), &root, len, accepted).unwrap_or_default()
+            crate::replication::fragment(files.base(), &root, len, accepted)
+                .filter(|(size, _)| transfer.allow_fragment(&root, len, *size))
+                .map(|(_, part)| part)
+                .unwrap_or_default()
         } else if start == TICKET {
             plain(identity.issue_ticket().encode())
         } else if len == 0 {
-            let whole = files.encode_whole(&root).ok().flatten();
+            let whole = files
+                .whole_payload(&root)
+                .ok()
+                .flatten()
+                .filter(|(origin, (size, _))| transfer.allow(&root, *size, *origin))
+                .map(|(_, whole)| whole);
             plain(whole.map_or(vec![], |(size, encoded)| [size.to_be_bytes().as_slice(), &encoded].concat()))
         } else {
-            files.payload(&root, start, len, accepted).ok().flatten().unwrap_or_default()
+            files
+                .payload(&root, start, len, accepted)
+                .ok()
+                .flatten()
+                .filter(|(origin, _)| transfer.allow(&root, len, *origin))
+                .map(|(_, part)| part)
+                .unwrap_or_default()
         };
         let (codec, reply) =
             if codec == compression::NONE && compression::accepts(accepted, compression::ZSTD) && limits.compress() {
@@ -479,6 +521,7 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
         if channel.send(&prefix, None).is_err() || channel.send(&reply, bulk.then_some(up)).is_err() {
             return;
         }
+        transfer.sent();
     }
 }
 
@@ -510,6 +553,7 @@ pub struct Fetcher {
     limits: Arc<Limits>,
     peers: Vec<Endpoint>,
     connections: HashMap<Endpoint, Line>,
+    route: Option<crate::ConnectionSettings>,
     pub(crate) last_source: Option<Endpoint>,
     /// Peers that broke off or sent damaged data during the last request.
     pub(crate) failed: Vec<Endpoint>,
@@ -526,6 +570,7 @@ impl Fetcher {
             files,
             peers,
             connections: HashMap::new(),
+            route: None,
             last_source: None,
             failed: vec![],
             asking: Default::default(),
@@ -709,6 +754,11 @@ impl Fetcher {
             };
             replies.into_iter().map(unpack).collect()
         };
+        let route = crate::connection::load(self.files.base())?;
+        if self.route.as_ref() != Some(&route) {
+            self.connections.clear();
+            self.route = Some(route);
+        }
         if let Some(line) = self.connections.get_mut(&peer) {
             match send(line) {
                 Ok(replies) => return Ok(replies),
@@ -906,7 +956,7 @@ impl Fetcher {
                 return None;
             }
             let part = match peer {
-                None => crate::replication::fragment(self.files.base(), address, offset, 0).map(|(_, part)| part),
+                None => crate::replication::fragment(self.files.base(), address, offset, 0).map(|(_, (_, part))| part),
                 Some(p) => self.request(p, address, BLOCK_FRAGMENT, offset).ok().flatten(),
             }?;
             if part.len() as u64 != (block.size - offset).min(RANGE_BYTES) {
@@ -1051,7 +1101,9 @@ mod tests {
 
     #[test]
     fn one_host_cannot_take_every_slot_or_stall_a_reply() {
-        let slots = Arc::<Slots>::default();
+        let dir = tempfile::tempdir().unwrap();
+        let slots =
+            Arc::new(Slots { clients: Mutex::default(), seeds: crate::seeding::Session::start(dir.path()).unwrap() });
         let host = |n: u8| IpAddr::from([10, 0, 0, n]);
         let held: Vec<_> = (0..MAX_CLIENTS).filter_map(|_| slots.admit(host(1), None)).collect();
         assert_eq!(held.len(), MAX_PER_HOST);
@@ -1063,9 +1115,9 @@ mod tests {
         assert_eq!(new.len(), 4);
         assert!(new.iter().all(|s| s.busy(true)), "a newcomer replaced itself");
         assert_eq!(held.iter().chain(&more).filter(|s| !s.busy(true)).count(), 4);
-        assert_eq!(slots.0.lock().unwrap().open.len(), MAX_CLIENTS);
+        assert_eq!(slots.clients.lock().unwrap().open.len(), MAX_CLIENTS);
         drop((held, more, new));
-        assert!(slots.0.lock().unwrap().open.is_empty());
+        assert!(slots.clients.lock().unwrap().open.is_empty());
         // One slot each: only a client that keeps quiet gives way.
         let crowd: Vec<_> = (0..MAX_CLIENTS).filter_map(|i| slots.admit(host(i as u8), None)).collect();
         assert!(crowd.iter().all(|s| s.busy(true)));

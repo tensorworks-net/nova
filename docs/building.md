@@ -41,8 +41,10 @@ from NuGet and checks its SHA-256 hash.
 `target/windows` contains `nova.exe`, `nova-cli.exe`, the MSI, the license and
 SHA-256 checksums. The local build is unsigned. The test extracts the MSI to a
 temporary folder, compares the contents and runs the extracted CLI. The MSI
-installs both programs under `Program Files\Tensorworks\Nova` and adds a Start
-menu shortcut. It leaves profiles and startup preferences with each user.
+installs both programs under `Program Files\Tensorworks\Nova`, adds a Start
+menu shortcut and appends that folder to the system `PATH`. The installation
+test on a clean CI agent checks that `nova-cli` resolves there and that
+uninstall restores `PATH`. Profiles and startup preferences stay with each user.
 Increase the three-part workspace version before distributing a new MSI.
 
 ## macOS builds
@@ -72,10 +74,10 @@ Shortcuts use Command where Windows and Linux use Control.
 
 ## Regenerate the icons
 
-The desktop artwork lives in `crates/nova-desktop/icons/nova.svg`. It switches to
-a simpler drawing through 24 pixels. Run `crates/nova-desktop/icons/render.sh`
-with GdkPixbuf and ImageMagick installed to rebuild the Windows icon, Linux
-PNG and menu bar template. Supply an output directory as the first argument
+The desktop artwork lives in `crates/nova-desktop/icons/nova.svg`. Run
+`crates/nova-desktop/icons/render.sh` with GdkPixbuf and ImageMagick installed
+to rebuild the Windows icon, desktop and README PNGs, and menu bar template.
+Supply an output directory as the first argument
 to also export the browser icons. Run `python3 mac/icon.py` with Chrome
 installed to rebuild the macOS app icon.
 

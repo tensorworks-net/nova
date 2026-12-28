@@ -118,10 +118,7 @@ impl State {
             };
             for column in 0..columns {
                 let Some((_, text)) = self.cell(list, row, column) else { break };
-                let mut r = RECT::default();
-                SendMessageW(header, HDM_GETITEMRECT, column, &mut r as *mut RECT as isize);
-                MapWindowPoints(header, list, (&mut r as *mut RECT).cast(), 2);
-                r = RECT { left: r.left + s.px(6), top: draw.rc.top, right: r.right - s.px(6), bottom: draw.rc.bottom };
+                let Some(mut r) = cell_rect(header, draw.rc, column, s) else { continue };
                 if list == self.lines && column == 0 {
                     let sign = self.view.borrow().lines.get(row).map_or("", |l| l.mark.sign());
                     draw_text(dc, self.font, INK, RECT { right: r.left + s.px(12), ..r }, sign, true);

@@ -263,7 +263,6 @@ fn command(cmd: Command, shortcuts: bool) -> Retained<NSMenuItem> {
     let item = item(&cmd.label().replace('&', ""), move || App::with(|app| app.command(cmd)));
     let letter = match cmd {
         // Function keys usually need another key on a Mac.
-        Command::Refresh => Some("r"),
         Command::About => None,
         _ => cmd.shortcut().and_then(|s| s.strip_prefix("Ctrl+")),
     };
@@ -305,6 +304,7 @@ impl Menus {
                 command(Command::Quit, true),
             ],
         );
+        add_menu(&bar, "File", &[command(Command::OpenLink, true)]);
         // Text boxes get these keys from the menu.
         let redo = standard("Redo", sel!(redo:), "");
         key(&redo, "z", NSEventModifierFlags::Command | NSEventModifierFlags::Shift);

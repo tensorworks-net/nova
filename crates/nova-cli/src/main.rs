@@ -1,7 +1,8 @@
+mod settings;
 use clap::{Parser, Subcommand, ValueEnum};
 use nova_core::{
     query::bytes, replication::Policy, FetchOutcome, IndexKeys as KeySet, KeyBackup, KeyLock, Nova, Protection,
-    SearchMode, Secret, BITTORRENT, FORWARD, SEED,
+    SearchMode, Secret, BITTORRENT, FORWARD,
 };
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal};
@@ -47,6 +48,18 @@ enum Command {
         /// Enable or disable peer count estimates.
         #[arg(long, value_name = "on|off")]
         estimate: Option<Switch>,
+        /// Answer public libp2p reachability checks.
+        #[arg(long, value_name = "on|off")]
+        autonat: Option<Switch>,
+        /// Forward public libp2p traffic for up to 30 seconds per circuit.
+        #[arg(long, value_name = "on|off")]
+        relay: Option<Switch>,
+        /// Maximum simultaneous relay circuits (1-16).
+        #[arg(long)]
+        relay_connections: Option<u16>,
+        /// Data budget per relay circuit in KiB (64-4096).
+        #[arg(long)]
+        relay_kib: Option<u16>,
     },
     /// Manage the peer ID offline.
     PeerId {
@@ -116,6 +129,24 @@ enum Command {
         #[arg(long, default_value = "{}")]
         fields: String,
     },
+    /// Create a v1 .torrent file from a file or folder, without overwriting anything.
+    CreateTorrent {
+        data: PathBuf,
+        output: PathBuf,
+        /// Tracker URL to include. Repeat to add more.
+        #[arg(long)]
+        tracker: Vec<String>,
+        /// Restrict discovery to the torrent's tracker.
+        #[arg(long)]
+        private: bool,
+        /// Also add to this index and verify the data for seeding.
+        #[arg(long, value_name = "INDEX")]
+        seed: Option<String>,
+    },
+    /// Add a .torrent file to an index and verify a local file or folder for seeding.
+    SeedTorrent { index: String, torrent: PathBuf, data: PathBuf },
+    /// Show live BitTorrent peers, trackers, ratio and time left for an index entry.
+    TorrentStatus { index: String, file: u64 },
     /// Import v1, hybrid or v2 torrents with the bridge enabled.
     Import {
         index: String,
@@ -289,6 +320,15 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+    /// Download a .torrent file or magnet link directly without an index.
+    DownloadTorrent {
+        source: String,
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// File or subfolder to take from a folder, repeatable. Defaults to everything.
+        #[arg(long, value_name = "PATH")]
+        only: Vec<String>,
+    },
     /// Download by index and file ID.
     Download {
         index: String,
@@ -299,10 +339,23 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         only: Vec<String>,
     },
-    /// Show or clear transfer history.
+    /// Show transfer history, move a download or remove a transfer.
     History {
-        #[arg(long)]
+        /// Clear finished transfer history and keep downloaded files.
+        #[arg(long, conflicts_with_all = ["move_from", "delete"])]
         clear: bool,
+        /// Move the download at its recorded path, keeping its name.
+        #[arg(long = "move", value_name = "SAVED_PATH", requires = "to", conflicts_with = "delete")]
+        move_from: Option<PathBuf>,
+        /// Existing destination directory for --move.
+        #[arg(long, value_name = "FOLDER", requires = "move_from")]
+        to: Option<PathBuf>,
+        /// Remove one transfer and stop seeding its downloaded files on BitTorrent.
+        #[arg(long, value_name = "SAVED_PATH")]
+        delete: Option<PathBuf>,
+        /// Also permanently delete this transfer's downloaded files.
+        #[arg(long, requires = "delete")]
+        delete_files: bool,
     },
     /// List extension settings.
     Settings,
@@ -355,21 +408,54 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         number: usize,
     },
-    /// Enable or disable the BitTorrent bridge, or show its settings.
-    Bittorrent {
-        #[arg(required_if_eq_any([("seed", "true"), ("forward", "true")]))]
-        state: Option<Switch>,
-        /// Seed downloads for as long as Nova runs.
+    /// View or change app-wide proxy, network binding and UPnP settings.
+    Connection {
+        /// Request UPnP port mappings for Nova and enabled bridges.
         #[arg(long)]
-        seed: bool,
-        /// Ask the router to open the ports.
-        #[arg(long, conflicts_with = "seed")]
+        upnp: Option<Switch>,
+        /// Include available network interfaces and their IP addresses.
+        #[arg(long)]
+        list_interfaces: bool,
+        #[command(flatten)]
+        route: settings::ConnectionArgs,
+    },
+    /// Set shared Nova and BitTorrent seeding limits. Zero disables a limit.
+    SeedingLimits {
+        /// Uploaded file copies.
+        #[arg(long, alias = "seed-ratio")]
+        ratio: Option<f64>,
+        /// Total time available for seeding.
+        #[arg(long, alias = "seed-minutes")]
+        minutes: Option<u32>,
+        /// Time since the last upload.
+        #[arg(long)]
+        inactive_minutes: Option<u32>,
+        /// Require every enabled limit instead of any one.
+        #[arg(long)]
+        require_all: Option<Switch>,
+    },
+    /// Configure the BitTorrent bridge. Seeding limits apply to Nova as well.
+    Bittorrent {
+        #[arg(required_if_eq("forward", "true"))]
+        state: Option<Switch>,
+        /// Legacy alias for connection --upnp. Applies to Nova and enabled bridges.
+        #[arg(long)]
         forward: bool,
         /// Where peers connect. Nova uses the next port too.
         #[arg(long)]
         port: Option<u16>,
+        /// Set the profile-wide upload ratio limit. Zero clears it.
+        #[arg(long)]
+        seed_ratio: Option<f64>,
+        /// Set the profile-wide active seeding time. Zero clears it.
+        #[arg(long)]
+        seed_minutes: Option<u32>,
+        #[command(flatten)]
+        policy: settings::TorrentArgs,
+        #[command(flatten, next_help_heading = "App-wide connection")]
+        route: settings::ConnectionArgs,
     },
-    /// List the torrents to seed, or stop one and delete Nova's copy of it.
+    /// List seeded torrents or stop sharing one while keeping its files.
     Seeding {
         #[arg(long, value_name = "INFOHASH")]
         stop: Option<String>,
@@ -396,7 +482,7 @@ enum ReplicationAction {
     },
 }
 
-#[derive(ValueEnum, Clone)]
+#[derive(ValueEnum, Clone, Copy)]
 enum Switch {
     On,
     Off,
@@ -543,6 +629,27 @@ fn resolved(record: Option<nova_core::ResolvedEntry>) -> Result<Value, String> {
     Ok(value)
 }
 
+fn download(
+    node: &Nova,
+    hit: &nova_core::Hit,
+    output: Option<PathBuf>,
+    only: Vec<String>,
+    mut progress: impl FnMut(&str, u64, u64) + Send,
+) -> Result<Value, String> {
+    let mut live = nova_core::live::Reporter::start(node.directory(), hit);
+    let paths = node.download(hit, &only, output.as_deref(), |p| {
+        if let Some(writer) = &mut live {
+            writer.report(&p);
+        }
+        if let Some(f) = p.folder {
+            progress(&f.name, f.done, f.total)
+        } else {
+            progress(&p.name, p.done, p.total)
+        }
+    })?;
+    Ok(json!({"paths":paths}))
+}
+
 fn run(mut args: Args) -> Result<Value, String> {
     use Command::*;
     let dir = match args.data_dir {
@@ -576,8 +683,23 @@ fn run(mut args: Args) -> Result<Value, String> {
     if let Follow { version: text, .. } | Replicate { index: text, .. } = &mut args.command {
         *text = target(std::mem::take(text))?.to_string();
     }
-    if let Peers { estimate: Some(value) } = &args.command {
-        node.set_peer_estimation(matches!(value, Switch::On))?;
+    if let Peers { estimate, autonat, relay, relay_connections, relay_kib } = &args.command {
+        let before = node.peer_assistance()?;
+        let mut help = before;
+        if let Some(value) = autonat {
+            help.autonat = matches!(value, Switch::On);
+        }
+        if let Some(value) = relay {
+            help.relay = matches!(value, Switch::On);
+        }
+        help.max_circuits = relay_connections.unwrap_or(help.max_circuits);
+        help.circuit_kib = relay_kib.unwrap_or(help.circuit_kib);
+        if help != before {
+            node.set_peer_assistance(help)?;
+        }
+        if let Some(value) = estimate {
+            node.set_peer_estimation(matches!(value, Switch::On))?;
+        }
     }
     if matches!(
         args.command,
@@ -614,11 +736,19 @@ fn run(mut args: Args) -> Result<Value, String> {
         }
     }
     let mut last = None;
+    let mut first = None;
     let mut progress = |label: &str, done: u64, total: u64| {
         if io::stderr().is_terminal()
             && (done == total || last.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(500)))
         {
-            eprintln!("{}  {done}/{total}", label.escape_debug());
+            let (start, initial) = *first.get_or_insert_with(|| (Instant::now(), done));
+            let speed = done.saturating_sub(initial) as f64 / start.elapsed().as_secs_f64().max(0.1);
+            let eta = if speed >= 1. && done < total {
+                format!("  ~{:.0} s left", (total - done) as f64 / speed)
+            } else {
+                String::new()
+            };
+            eprintln!("{}  {done}/{total}{eta}", label.escape_debug());
             last = Some(Instant::now());
         }
     };
@@ -632,7 +762,11 @@ fn run(mut args: Args) -> Result<Value, String> {
             }
         }
         Peers { .. } => {
-            let mut result = json!({"peer_id":node.peer_id(),"peers":node.peers()});
+            let mut result = json!({
+                "peer_id": node.peer_id(),
+                "peers": node.peers(),
+                "peer_assistance": node.peer_assistance()?,
+            });
             if let Some(estimate) = node.peer_estimate() {
                 result["estimate"] = json!(estimate);
             }
@@ -649,7 +783,19 @@ fn run(mut args: Args) -> Result<Value, String> {
         }
         Keys { action: None } => {
             let keystore = node.keystore().map_or_else(|e| e, |()| "in use".into());
-            return Ok(json!({"keystore":keystore,"keys":node.all_keys()?}));
+            let keys: Vec<_> = node
+                .all_keys()?
+                .iter()
+                .map(|key| {
+                    let mut value = json!(key);
+                    value["algorithm"] = json!(key.kind.algorithm());
+                    if key.kind == nova_core::KeyKind::Signing {
+                        value["public_key"] = json!(key.public());
+                    }
+                    value
+                })
+                .collect();
+            return Ok(json!({"keystore":keystore,"keys":keys}));
         }
         Keys { action: Some(action) } => return keys(&node, action),
         Keygen { name, passphrase, passphrase_stdin, ask, unprotected } => {
@@ -878,8 +1024,16 @@ fn run(mut args: Args) -> Result<Value, String> {
         }
         Download { index, file, output, only } => {
             let hit = node.file(&index, file)?;
-            let paths = node.download(&hit, &only, output.as_deref(), |p| progress(&p.name, p.done, p.total))?;
-            return Ok(json!({"paths":paths}));
+            return download(&node, &hit, output, only, progress);
+        }
+        DownloadTorrent { source, output, only } => {
+            let torrent = if source.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("magnet:")) {
+                node.fetch_torrent(&nova_core::Magnet::parse(&source)?, &nova_core::DownloadCancel::new())?
+            } else {
+                node.read_torrent(source.as_ref())?
+            };
+            let hit = node.torrent_download(&torrent)?;
+            return download(&node, &hit, output, only, progress);
         }
         PrivateOnly { state } => {
             if let Some(state) = state {
@@ -926,27 +1080,117 @@ fn run(mut args: Args) -> Result<Value, String> {
             node.attach_nzb(&index, file, path.as_deref(), &nzb, number)?;
             return Ok(json!({"attached":true}));
         }
-        Bittorrent { state, seed, forward, port } => {
+        CreateTorrent { data, output, tracker, private, seed } => {
+            let torrent = nova_core::Torrent::create(&data, &output, &tracker, private)?;
+            let entry = if let Some(id) = seed {
+                let hit = node.add_torrent(&id, &torrent)?.0;
+                node.seed_existing(&hit, &data)?;
+                Some(hit.file.id)
+            } else {
+                None
+            };
+            return Ok(
+                json!({"path":output,"infohash":torrent.infohash(),"files":torrent.files,"size":torrent.size,"entry":entry}),
+            );
+        }
+        SeedTorrent { index, torrent, data } => {
+            let torrent = node.read_torrent(&torrent)?;
+            let (hit, _) = node.add_torrent(&index, &torrent)?;
+            node.seed_existing(&hit, &data)?;
+            return Ok(json!({"infohash":torrent.infohash(),"entry":hit.file.id,"size":torrent.size}));
+        }
+        TorrentStatus { index, file } => {
+            let status = node.torrent_status(&node.file(&index, file)?)?.ok_or("This entry is not a torrent.")?;
+            return Ok(json!(status));
+        }
+        Connection { list_interfaces, route, upnp } => {
+            let mut connection = node.connection_settings()?;
+            route.apply(&mut connection)?;
+            if let Some(value) = upnp {
+                connection.upnp = matches!(value, Switch::On);
+            }
+            let mut result = json!({"connection":connection});
+            if list_interfaces {
+                result["interfaces"] = json!(nova_core::ConnectionSettings::interfaces());
+            }
+            node.set_connection_settings(connection)?;
+            return Ok(result);
+        }
+        SeedingLimits { ratio, minutes, inactive_minutes, require_all } => {
+            let before = node.seeding_limits()?;
+            let mut limits = before;
+            if let Some(value) = ratio {
+                limits.seed_ratio = value;
+            }
+            if let Some(value) = minutes {
+                limits.seed_minutes = value;
+            }
+            if let Some(value) = inactive_minutes {
+                limits.inactive_minutes = value;
+            }
+            if let Some(value) = require_all {
+                limits.require_all = matches!(value, Switch::On);
+            }
+            if before != limits {
+                node.set_seeding_limits(limits)?;
+            }
+            return Ok(json!(limits));
+        }
+        Bittorrent { state, forward, port, seed_ratio, seed_minutes, route, policy } => {
+            let before = node.torrent_settings()?;
+            let mut options = before.clone();
+            if let Some(ratio) = seed_ratio {
+                options.seed_ratio = ratio;
+            }
+            if let Some(minutes) = seed_minutes {
+                options.seed_minutes = minutes;
+            }
+            route.apply(&mut options.connection)?;
+            policy.apply(&mut options)?;
+            options.validate()?;
+            if port.is_some_and(|p| !nova_core::TORRENT_PORTS.contains(&p)) {
+                return Err("Choose a port from 1024 to 65534.".into());
+            }
+            if before != options {
+                node.set_torrent_settings(options.clone())?;
+            }
             if let Some(state) = state {
                 let on = matches!(state, Switch::On);
-                match (seed, forward) {
-                    (true, _) => node.set_option(BITTORRENT, SEED, on)?,
-                    (_, true) => node.set_option(BITTORRENT, FORWARD, on)?,
-                    _ => node.set_extension(BITTORRENT, on)?,
+                if forward {
+                    node.set_option(BITTORRENT, FORWARD, on)?;
+                    options.connection.upnp = on;
+                } else {
+                    node.set_extension(BITTORRENT, on)?;
                 }
             }
             if let Some(port) = port {
                 node.set_torrent_port(port)?;
             }
-            return Ok(json!({"extensions":node.extensions()?,"port":node.torrent_port()?}));
+            let mut torrent = json!(options);
+            // The fetched cache is local and can contain personal tracker keys.
+            torrent.as_object_mut().unwrap().remove("tracker_list");
+            torrent["proxy"] = json!(options.connection.proxy);
+            return Ok(
+                json!({"extensions":node.extensions()?,"port":node.torrent_port()?,"torrent":torrent,"connection":options.connection}),
+            );
         }
         Seeding { stop: Some(infohash) } => {
             let freed = node.stop_seeding_torrent(&infohash, None)?;
             return Ok(json!({"freed":freed}));
         }
         Seeding { stop: None } => return Ok(json!(node.seeded()?)),
-        History { clear: true } => node.clear_history(&[])?,
-        History { clear: false } => return Ok(json!(node.history()?)),
+        History { clear: true, .. } => node.clear_history(&[])?,
+        History { move_from: Some(path), to: Some(folder), .. } => {
+            let new = std::path::absolute(folder).map_err(|e| e.to_string())?;
+            node.change_transfer(&node.transfer_at(&path)?, &nova_core::TransferChange::SetLocation(new))?;
+        }
+        History { delete: Some(path), delete_files, .. } => {
+            node.change_transfer(
+                &node.transfer_at(&path)?,
+                &nova_core::TransferChange::Delete { files: delete_files },
+            )?;
+        }
+        History { .. } => return Ok(json!(node.history()?)),
     }
     Ok(json!({"ok":true}))
 }

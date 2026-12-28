@@ -70,7 +70,7 @@ impl FolderFile {
     }
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     path.len() <= MAX_PATH && !path.contains('\0') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
@@ -237,12 +237,29 @@ pub(crate) fn open(
 }
 
 /// Links could escape the chosen folder or loop, so they are left out.
-fn scan(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>, skipped: &mut usize) -> Result<(), String> {
+pub(crate) fn scan(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    skipped: &mut usize,
+) -> Result<(), String> {
     for item in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = item.path();
         let name = item.file_name().into_string().map_err(|_| format!("{} is not valid Unicode", path.display()))?;
         let kind = item.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+        // Managed storage may be underneath a folder selected for publication.
+        if (kind.is_dir()
+            && (name == ".nova-published"
+                || name.starts_with(".nova-boundary-")
+                || name
+                    .strip_prefix("nova-preservation-")
+                    .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))))
+            || (kind.is_file() && name.ends_with(".nova-part"))
+        {
+            *skipped += 1;
+            continue;
+        }
         let name = format!("{prefix}{name}");
         if kind.is_dir() {
             scan(&path, &format!("{name}/"), out, skipped)?;

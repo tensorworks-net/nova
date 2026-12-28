@@ -1,5 +1,5 @@
 use crate::rows::Rows;
-use crate::view::{DownloadState, Row};
+use crate::view::{DownloadState, Percent, Row};
 use nova_core::{BlockGroup, BlockMap};
 use std::sync::Arc;
 
@@ -18,11 +18,11 @@ pub const METER_HEIGHT: i32 = 20;
 pub struct Meter(pub [(&'static str, Color, u128); 3]);
 
 impl Meter {
-    pub fn coverage(chunks: u64, records: u64, total: u128) -> Self {
-        let held = u128::from(chunks) + u128::from(records);
+    pub fn coverage(chunks: u64, metadata: u64, total: u128) -> Self {
+        let held = u128::from(chunks) + u128::from(metadata);
         Self([
             ("Chunks held", COMPLETE, chunks.into()),
-            ("Records held", ACTIVE, records.into()),
+            ("Metadata held", ACTIVE, metadata.into()),
             ("Not held locally", (174, 189, 210), total.saturating_sub(held)),
         ])
     }
@@ -145,18 +145,19 @@ impl Allocation {
 }
 
 /// The filled width and color of a progress bar.
-pub fn bar(percent: u8, state: Option<DownloadState>, width: i32) -> (i32, Color) {
+pub fn bar(percent: Percent, state: Option<DownloadState>, width: i32) -> (i32, Color) {
     let color = match state {
         Some(DownloadState::InProgress) => ACTIVE,
         Some(DownloadState::Complete) => COMPLETE,
         None => (104, 120, 143),
     };
-    (width * i32::from(percent) / 100, color)
+    let fill = width * i32::from(percent.tenths()) / 1000;
+    (if percent.tenths() > 0 && width > 0 { fill.max(1) } else { fill }, color)
 }
 
 #[derive(Clone, Default)]
 pub struct Bar {
-    pub percent: u8,
+    pub percent: Percent,
     pub state: Option<DownloadState>,
     pub chart: Chart,
     pub held: Option<&'static str>,
@@ -164,7 +165,7 @@ pub struct Bar {
 
 impl Bar {
     pub fn label(&self) -> String {
-        self.held.map(str::to_owned).unwrap_or_else(|| format!("{}%", self.percent))
+        self.held.map(str::to_owned).unwrap_or_else(|| self.percent.to_string())
     }
 
     /// Draw the blocks in file order. Adjacent runs of the same color share
@@ -226,9 +227,12 @@ fn tile_widths(group: BlockGroup, width: i32) -> (i32, i32, i32) {
 pub fn selection(old: &Rows, selected: Option<usize>, new: &Rows) -> Option<usize> {
     let map = |row: &Row| row.chart.as_ref().map(|c| c.id());
     if let Some(i) = selected {
+        if let Some(position) = old.get(i).and_then(|row| new.position(&row.key())) {
+            return Some(position);
+        }
         if let Some(id) = old.get(i).and_then(map) {
             let same = new.places().find(|(_, row)| map(row) == Some(id)).map(|(n, _)| n);
-            if let Some(n) = same.or_else(|| new.position(&old.get(i)?.key())) {
+            if let Some(n) = same {
                 return Some(n);
             }
         } else if i < new.len() && new.get(i).is_none_or(|row| row.chart.is_none()) {
@@ -290,7 +294,7 @@ mod tests {
     fn block_runs_fill_the_available_width() {
         let unit = BlockMap::folder(1, 1, 0).block_bytes();
         let chart = Some(Arc::new(BlockMap::folder(1, 4 * unit, unit)));
-        let bar = Bar { percent: 25, chart, ..Default::default() };
+        let bar = Bar { percent: Percent::whole(25), chart, ..Default::default() };
         assert_eq!(bar.segments(100), [(0, 25, COMPLETE), (25, 75, TRACK)]);
         assert!(bar.segments(0).is_empty());
         for width in 1..100 {

@@ -127,6 +127,48 @@ fn cancelled_peer_download_keeps_only_resumable_ranges_and_retry_completes() {
 }
 
 #[test]
+fn native_downloads_are_served_in_place_even_after_relocation_and_restart() {
+    use tensorworks_nova::TransferChange;
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let owner = Nova::open(base.join("owner")).unwrap();
+    let index = owner.create_index("Shared").unwrap();
+    let input = base.join("sample");
+    let data = vec![23; 2_500_000];
+    fs::write(&input, &data).unwrap();
+    owner.add_files(&index.id, &[input], &Default::default()).unwrap();
+    let hit = owner.file(&index.id, 1).unwrap();
+    let profile = base.join("reader");
+    let mut reader = Nova::open(&profile).unwrap();
+    let out = base.join("out");
+    reader.set_downloads_dir(Some(&out)).unwrap();
+    let server = owner.serve_direct().unwrap();
+    reader.set_peers(vec![([127, 0, 0, 1], server.port).into()]);
+    let path = reader.download(&hit, &[], None, |_| {}).unwrap().remove(0);
+    drop(server);
+    let object = profile.join("files").join(hit.file.root.as_ref().unwrap());
+    assert!(!object.exists());
+    let dest = base.join("moved");
+    fs::create_dir(&dest).unwrap();
+    reader.change_transfer(&reader.transfer_at(&path).unwrap(), &TransferChange::SetLocation(dest.clone())).unwrap();
+    assert!(!path.exists());
+    drop(reader);
+    let reader = Nova::open(&profile).unwrap();
+    let server = reader.serve_direct().unwrap();
+    let mut third = Nova::open(base.join("third")).unwrap();
+    third.set_peers(vec![([127, 0, 0, 1], server.port).into()]);
+    let copy = third.download(&hit, &[], Some(&base.join("copy")), |_| {}).unwrap();
+    assert_eq!(fs::read(&copy[0]).unwrap(), data);
+    assert!(!object.exists());
+    let target = reader.transfer_at(&dest.join("sample")).unwrap();
+    reader.change_transfer(&target, &TransferChange::Delete { files: true }).unwrap();
+    assert!(!dest.join("sample").exists());
+    assert!(!object.with_extension("locations").exists());
+    assert!(!object.with_extension("obao").exists());
+    assert!(reader.download(&hit, &[], Some(&out), |_| {}).is_err());
+}
+
+#[test]
 fn upload_and_download_limits_pace_transfers() {
     use tensorworks_nova::Bandwidth;
     let base = tempdir().unwrap();
@@ -386,4 +428,33 @@ fn a_suspended_peer_download_resumes_committed_blocks_with_one_history_entry() {
     let history = reader.history().unwrap();
     assert_eq!(history.len(), 1);
     assert!(history[0].error.is_none());
+}
+
+#[test]
+fn old_native_partials_resume_on_the_download_drive_and_publications_use_it_too() {
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let profile = base.join("reader");
+    let out = base.join("out");
+    let owner = Nova::open(base.join("owner")).unwrap();
+    owner.set_downloads_dir(Some(&out)).unwrap();
+    let index = owner.create_index("Files").unwrap();
+    let input = base.join("original");
+    let data = vec![17; 1_100_000];
+    fs::write(&input, &data).unwrap();
+    owner.add_files(&index.id, &[input], &Default::default()).unwrap();
+    let hit = owner.file(&index.id, 1).unwrap();
+    let root = hit.file.root.as_ref().unwrap();
+    assert!(!owner.directory().join("files").join(root).exists());
+    assert!(fs::read_dir(out.join(".nova-published"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.metadata().unwrap().len() == hit.file.size));
+    let reader = Nova::open(&profile).unwrap();
+    let legacy = profile.join("files").join(format!("{root}.download"));
+    fs::write(&legacy, &data).unwrap();
+    let paths = reader.download(&hit, &[], Some(&out), |p| assert_eq!(p.done, p.total)).unwrap();
+    assert_eq!(fs::read(&paths[0]).unwrap(), data);
+    assert!(!legacy.exists());
+    assert!(!profile.join("files").join(root).exists());
 }

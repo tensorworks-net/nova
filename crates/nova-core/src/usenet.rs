@@ -148,7 +148,7 @@ impl Nova {
             return Err("Missing verification data".into());
         }
         let cancel = DownloadCancel::new();
-        let mut tmp = tempfile::NamedTempFile::new_in(self.dir.join("files")).map_err(err)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(self.files.publication_dir().map_err(err)?).map_err(err)?;
         let mut out = Vec::new();
         let mut offset = 0;
         let mut sum = blake3::Hasher::new();
@@ -184,6 +184,7 @@ impl Nova {
         file: &FileEntry,
         mirrors: &Mirrors,
         version: Option<Hash>,
+        party: &crate::transfers::Party,
         cancel: &DownloadCancel,
         mut report: impl FnMut(u64),
     ) -> Result<PathBuf, String> {
@@ -207,12 +208,20 @@ impl Nova {
                 continue;
             }
             let result = map.load(self, &mut source).and_then(|data| {
-                self.restore_articles(&root, file.size, &data, mirrors.torrent.as_ref(), cancel, &mut report, || {
-                    Server::connect(self.directory())
-                })
+                self.restore_articles(
+                    &root,
+                    file.size,
+                    &data,
+                    mirrors.torrent.as_ref(),
+                    party.native_partial(self, &root, -2)?,
+                    cancel,
+                    &mut report,
+                    || Server::connect(self.directory()),
+                )
             });
             match result {
-                Ok(path) => return Ok(path),
+                Ok(path) if self.native_file(&root, -2).as_ref() == Some(&path) => return Ok(path),
+                Ok(_) => return Err("The Usenet partial was replaced. Nova left it untouched.".into()),
                 Err(e) => error = e,
             }
         }
@@ -226,6 +235,7 @@ impl Nova {
         size: u64,
         mut map: &[u8],
         torrent: Option<&TorrentSource>,
+        path: PathBuf,
         cancel: &DownloadCancel,
         report: &mut impl FnMut(u64),
         mut connect: impl FnMut() -> Result<B, String>,
@@ -239,18 +249,17 @@ impl Nova {
         if total != size || size == 0 {
             return Err("Article map does not cover file".into());
         }
-        let stored = self.files.path(root);
-        let path = stored.with_extension("usenet");
         let mut output =
             std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
         output.try_lock().map_err(|_| "Another Usenet download is running")?;
         let mut partials = vec![output.try_clone().map_err(err)?];
-        if let Ok(f) = std::fs::File::open(stored.with_extension("download")) {
+        if let Some(f) = self.native_file(root, -1).and_then(|p| std::fs::File::open(p).ok()) {
             partials.push(f);
         }
         if let Some(t) = torrent {
             let key = format!("{}-{}.pieces", hex::encode(&t.info_root), t.file()?);
-            if let Ok(f) = std::fs::File::open(self.dir.join("files").join(key)) {
+            if let Ok(f) = std::fs::File::open(self.partial_file(t).unwrap_or_else(|| self.dir.join("files").join(key)))
+            {
                 partials.push(f);
             }
         }
@@ -285,7 +294,8 @@ impl Nova {
         drop(partials);
         drop(output);
         check_cancel(cancel)?;
-        self.files.finish_download(&path, root, cancel)
+        self.files.verify(&path, Some(root), Some(cancel)).map_err(err)?;
+        Ok(path)
     }
 }
 

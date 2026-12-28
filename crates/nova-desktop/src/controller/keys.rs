@@ -1,17 +1,17 @@
 //! The dialogs behind Settings > Keys. A change returns the ID of the key to select, or an empty one.
-use super::{Field, Nova, Ui};
+use super::{Field, Grid, Nova, Pages, Ui};
 use nova_core::{KeyBackup, KeyKind, KeyLock, Protection, StoredKey};
 use zeroize::Zeroizing;
 
-const COPY_PUBLIC: &str = "Copy public key";
+const USE_HELLO: &str = if cfg!(target_os = "macos") { "Use Touch ID…" } else { "Use Windows Hello…" };
 const COPY_SECRET: &str = "Copy secret key";
 const START_ASKING: &str = if cfg!(target_os = "macos") {
     "Ask with Touch ID or password before each publish"
 } else {
     "Ask with Windows Hello before each publish"
 };
-const STOP_ASKING: &str = "Stop asking before each publish";
-const DROP_PASSPHRASE: &str = "Remove the passphrase and use the system keystore";
+const STOP_ASKING: &str = "Stop asking to publish";
+const DROP_PASSPHRASE: &str = "Remove passphrase…";
 const FILE_NAME: &str = "nova-keys.json";
 
 pub(super) fn wait<T: Send>(ui: &dyn Ui, work: impl FnOnce() -> T + Send) -> T {
@@ -138,53 +138,133 @@ pub(super) fn generate(ui: &dyn Ui, node: &Nova) -> Option<String> {
     }
 }
 
+struct KeyDetails<'a> {
+    node: &'a Nova,
+    key: &'a StoredKey,
+    facts: Vec<[String; 2]>,
+    indexes: Grid,
+    actions: Vec<&'static str>,
+    copy_public: bool,
+    note: &'static str,
+    changed: bool,
+}
+
+const ID_COPIED: &str = "Key ID copied";
+const PUBLIC_COPIED: &str = "Public key copied";
+
+impl Pages for KeyDetails<'_> {
+    fn title(&self) -> &str {
+        "Key details"
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        &["Key details"]
+    }
+
+    fn saves(&self) -> bool {
+        false
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let rows = if self.key.kind == KeyKind::Signing { 550 } else { 505 };
+        (824, rows + if self.actions.is_empty() { 0 } else { 44 })
+    }
+
+    fn hint(&self, _: usize) -> &str {
+        self.note
+    }
+
+    fn fields(&self, _: usize) -> Vec<Field<'_>> {
+        let mut fields =
+            vec![Field::Facts(&self.facts), Field::Copyable("Key ID", &self.key.id, self.note == ID_COPIED)];
+        if self.key.kind == KeyKind::Signing {
+            fields.push(Field::Copyable("Public key", self.key.public(), self.note == PUBLIC_COPIED));
+        }
+        if !self.actions.is_empty() {
+            fields.push(Field::Buttons(&self.actions));
+        }
+        if self.indexes.rows.is_empty() {
+            fields.push(Field::Path("Indexes", "None on this device"));
+        } else {
+            fields.push(Field::List("Indexes", &self.indexes, 0, 120));
+        }
+        fields
+    }
+
+    fn keep(&mut self, _: usize, values: Vec<String>) {
+        self.copy_public = self.key.kind == KeyKind::Signing && values.get(2).is_some_and(|v| v == Field::COPY);
+    }
+
+    fn press(&mut self, ui: &dyn Ui, _: usize, button: &str) {
+        let key = self.key;
+        self.note = "";
+        if button == Field::COPY {
+            let (value, note) =
+                if self.copy_public { (key.public(), PUBLIC_COPIED) } else { (key.id.as_str(), ID_COPIED) };
+            if ui.try_copy(value) {
+                self.note = note;
+            }
+        } else if self.actions.contains(&button) {
+            if button == COPY_SECRET {
+                match self.node.key_text(&key.id) {
+                    Ok(text) => {
+                        if ui.try_copy(&text) {
+                            self.note = "Secret key copied · treat it like a password";
+                        }
+                    }
+                    Err(e) => ui.alert(self.title(), &e),
+                }
+            } else {
+                self.changed = protect(ui, self.node, key, button).is_some();
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.changed
+    }
+
+    fn check(&mut self, _: &dyn Ui) -> Result<(), usize> {
+        Ok(())
+    }
+}
+
 pub(super) fn details(ui: &dyn Ui, node: &Nova, key: &StoredKey) -> Option<String> {
+    let [kind, name, protection] = cells(key);
+    let mut facts = vec![
+        ["Name".into(), name],
+        ["Type".into(), kind],
+        ["Algorithm".into(), key.kind.algorithm().into()],
+        ["Protection".into(), protection],
+    ];
     let mut actions = vec![];
     if key.kind == KeyKind::Signing {
-        actions.push(COPY_PUBLIC);
         if key.readable {
             match key.protection {
                 Protection::Hello => actions.push(STOP_ASKING),
-                _ if node.hello_available() => actions.push(START_ASKING),
+                _ if node.hello_available() => actions.push(USE_HELLO),
                 _ => (),
             }
             if key.protection == Protection::Passphrase && node.keystore().is_ok() {
                 actions.push(DROP_PASSPHRASE);
             }
         }
-    } else if key.readable {
-        actions.push(COPY_SECRET);
-    }
-    let label = if key.kind == KeyKind::Signing { "Public key" } else { "Key ID" };
-    let indexes = super::Grid::indexes(
-        key.index_refs.iter().map(|(name, root)| (name.as_str(), root.as_deref().unwrap_or_default())),
-    );
-    let mut fields = vec![Field::Path(label, key.public())];
-    if !actions.is_empty() {
-        fields.push(Field::Choice("Action", actions.iter().map(|a| a.to_string()).collect()));
-    }
-    if indexes.rows.is_empty() {
-        fields.push(Field::Path("Indexes", "None on this device"));
     } else {
-        fields.push(Field::List("Indexes", &indexes, 0, 130));
-    }
-    let v = ui.form("Key details", &describe(key), &fields, if actions.is_empty() { "OK" } else { "Continue" })?;
-    if actions.is_empty() {
-        return None;
-    }
-    let lock = match v.get(1)?.as_str() {
-        COPY_PUBLIC => {
-            ui.copy(key.public());
-            return None;
+        facts.push(["Public key".into(), "None (shared secret)".into()]);
+        if key.readable {
+            actions.push(COPY_SECRET);
         }
-        COPY_SECRET => {
-            match node.key_text(&key.id) {
-                Ok(text) => ui.copy(&text),
-                Err(e) => ui.alert("Key details", &e),
-            }
-            return None;
-        }
-        START_ASKING => {
+    }
+    let indexes =
+        Grid::indexes(key.index_refs.iter().map(|(name, root)| (name.as_str(), root.as_deref().unwrap_or_default())));
+    let mut details = KeyDetails { node, key, facts, indexes, actions, copy_public: false, note: "", changed: false };
+    ui.settings(&mut details, 0);
+    details.changed.then(|| key.id.clone())
+}
+
+fn protect(ui: &dyn Ui, node: &Nova, key: &StoredKey, button: &str) -> Option<()> {
+    let lock = match button {
+        USE_HELLO => {
             let warning = if cfg!(target_os = "macos") {
                 "Resetting your keychain also removes access to this key. Export a backup first."
             } else {
@@ -195,17 +275,23 @@ pub(super) fn details(ui: &dyn Ui, node: &Nova, key: &StoredKey) -> Option<Strin
             }
             KeyLock::Hello
         }
-        _ => KeyLock::Keystore,
+        STOP_ASKING | DROP_PASSPHRASE => KeyLock::Keystore,
+        _ => return None,
     };
     let passphrase = if key.protection == Protection::Passphrase {
-        let v = ui.form("Unlock key", &describe(key), &[Field::Secret("Passphrase")], "Unlock")?;
+        let hint = if button == DROP_PASSPHRASE {
+            "Enter the current passphrase to remove it and use the system keystore.".into()
+        } else {
+            describe(key)
+        };
+        let v = ui.form("Unlock key", &hint, &[Field::Secret("Passphrase")], "Unlock")?;
         Some(Zeroizing::new(v.into_iter().next()?))
     } else {
         None
     };
     let name = key.name.as_deref()?;
     match wait(ui, || node.protect_key(name, passphrase.as_ref().map(|p| p.as_str()), lock)) {
-        Ok(_) => Some(key.id.clone()),
+        Ok(_) => Some(()),
         Err(e) => {
             ui.alert("Signing key", &e);
             None

@@ -8,12 +8,14 @@ use crate::detail::{Chosen, Detail, Shared, Tab, Tree};
 use crate::metadata::{Act as Field, Shown, FIELD_COLUMNS};
 use crate::view::{Action, Tone};
 use objc2::rc::Retained;
+use objc2::sel;
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::cell::{Cell as Value, RefCell};
 use std::rc::Rc;
 
 const HEAD: f64 = 34.;
+const FILTER_WIDTH: f64 = 180.;
 pub const LOWER: f64 = 130.;
 const STEP: f64 = 16.;
 
@@ -31,8 +33,6 @@ pub struct Links {
     pub options: DownloadOptions,
     /// The selected row of the list above.
     pub selected: Box<dyn Fn() -> Option<usize>>,
-    /// Search the list above.
-    pub search: Box<dyn Fn(&str)>,
 }
 
 pub struct Pane {
@@ -41,6 +41,8 @@ pub struct Pane {
     pub buttons: Retained<NSStackView>,
     tabs: Retained<NSSegmentedControl>,
     filter: Retained<NSSearchField>,
+    fit_filter: Rc<dyn Fn()>,
+    _resize: Retained<Act>,
     watch: RefCell<Option<Retained<Typed>>>,
     files: Table,
     fields: Table,
@@ -65,12 +67,11 @@ impl Pane {
         let tabs = NSSegmentedControl::new(main());
         tabs.setFont(Some(&font(SMALL)));
         head.addArrangedSubview(&tabs);
-        head.addArrangedSubview(&spring());
+        let room = spring();
+        head.addArrangedSubview(&room);
         let filter = NSSearchField::new(main());
         dress(&filter);
         filter.setPlaceholderString(Some(&ns("Filter files")));
-        width(&filter, 180.);
-        head.addArrangedSubview(&filter);
         let buttons = line(5.);
         head.addArrangedSubview(&buttons);
         height(&head, HEAD);
@@ -81,6 +82,54 @@ impl Pane {
         body.setContentHuggingPriority_forOrientation(1., NSLayoutConstraintOrientation::Vertical);
         inside(&panel, &all, [0.; 4]);
         panel.heightAnchor().constraintGreaterThanOrEqualToConstant(LOWER).setActive(true);
+
+        // The spring measures the gap between the tabs and the current
+        // actions. Keep the search field out of that measurement, even
+        // while it has focus, and let it fill a second row when needed.
+        filter.setTranslatesAutoresizingMaskIntoConstraints(false);
+        panel.addSubview(&filter);
+        let inline = [
+            filter.widthAnchor().constraintEqualToConstant(FILTER_WIDTH),
+            filter.trailingAnchor().constraintEqualToAnchor(&room.trailingAnchor()),
+        ];
+        let below = [
+            filter.leadingAnchor().constraintEqualToAnchor(&head.leadingAnchor()),
+            filter.trailingAnchor().constraintEqualToAnchor(&head.trailingAnchor()),
+        ];
+        let center = filter.centerYAnchor().constraintEqualToAnchor(&head.centerYAnchor());
+        center.setActive(true);
+        let fit_filter: Rc<dyn Fn()> = {
+            let (room, filter) = (room.clone(), filter.clone());
+            Rc::new(move || {
+                let wrap = !filter.isHidden() && room.bounds().size.width < FILTER_WIDTH;
+                let (on, off) = if wrap { (&below, &inline) } else { (&inline, &below) };
+                if on[0].isActive() {
+                    return;
+                }
+                for constraint in off {
+                    constraint.setActive(false);
+                }
+                let extra = if wrap { HEAD } else { 0. };
+                all.setCustomSpacing_afterView(extra, &head);
+                center.setConstant(extra);
+                for constraint in on {
+                    constraint.setActive(true);
+                }
+            })
+        };
+        let fit = fit_filter.clone();
+        let resize = Act::new(move || fit());
+        room.setPostsFrameChangedNotifications(true);
+        // SAFETY: Act accepts the notification as the sender of run: and
+        // the pane retains the observer for the lifetime of these views.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &resize,
+                sel!(run:),
+                Some(NSViewFrameDidChangeNotification),
+                Some(&room),
+            );
+        }
 
         let columns = [("Name", 270.), ("Size", 100.), ("Progress", 178.), ("Priority", 96.)];
         let files = Table::new(&columns, LIST, Hooks::default());
@@ -107,6 +156,8 @@ impl Pane {
             buttons,
             tabs,
             filter,
+            fit_filter,
+            _resize: resize,
             watch: RefCell::default(),
             files,
             fields,
@@ -249,15 +300,10 @@ impl Pane {
                 let Some((shown, _)) = weak.upgrade().and_then(|pane| pane.field(row)) else {
                     return Cell::default();
                 };
-                match col {
-                    0 => {
-                        let tip = format!("{}\n{}", shown.name, shown.property);
-                        Cell { tip: (!shown.property.is_empty()).then_some(tip), ..Cell::text(shown.name) }
-                    }
-                    _ => {
-                        let line = shown.line();
-                        Cell { tip: (line != shown.value).then_some(shown.value), ..Cell::text(line) }
-                    }
+                if col == 0 {
+                    Cell::text(shown.name)
+                } else {
+                    Cell::text(shown.line())
                 }
             });
             let weak = own();
@@ -295,10 +341,10 @@ impl Pane {
         match act {
             Field::Open => self.links.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
             Field::Copy => copy(&shown.value),
-            Field::Relationship(id) => self.links.bus.send(Event::CopyMetadata(id, shown.key.clone())),
-            Field::FullMetadata(id) => self.links.bus.send(Event::CopyMetadata(id, None)),
+            Field::Relationship(id) => self.links.bus.send(shown.relationship(id)),
+            Field::FullMetadata(id) => self.links.bus.send(Event::CopyMetadata(id, crate::metadata::Export::Full)),
             Field::CopyUrl => copy(&shown.urls.join("\n")),
-            Field::Search => (self.links.search)(shown.query.as_deref().unwrap_or_default()),
+            Field::Search => self.links.bus.send(Event::SearchValue(shown.query.clone().unwrap_or_default())),
             Field::Edit => self.links.bus.send(Event::Run(Action::Fields, (self.links.selected)())),
         }
     }
@@ -432,6 +478,7 @@ impl Pane {
         }
         self.tabs.setHidden(tab.is_none());
         self.filter.setHidden(!(tree && folder));
+        (self.fit_filter)();
         let fields = matches!(tab, Some(Tab::Details | Tab::Related)) || (tab == Some(Tab::Metadata) && fields);
         self.files.frame.setHidden(!tree);
         self.fields.frame.setHidden(!fields);

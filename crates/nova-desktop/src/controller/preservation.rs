@@ -1,6 +1,7 @@
 //! The window for an index that this device helps preserve.
 use super::{size, Controller, Event, Field, Kept, Limit, Nova, Outcome, Pages, Progress, Ui};
 use crate::graph::Meter;
+use crate::history::{count, number};
 use crate::limit::space;
 use crate::view::{short, Action};
 use nova_core::replication::{Policy, PreservationGroup, Status, STOPPED};
@@ -53,17 +54,10 @@ struct Preservation {
     ending: Option<Ending>,
 }
 
-/// A count with a comma between thousands.
-fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut text = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
+pub(super) fn held_counts(metadata: u64, chunks: u64) -> String {
+    let entries = count(metadata, "metadata entry", "metadata entries");
+    let chunks = count(chunks, "file chunk", "file chunks");
+    format!("{entries} · {chunks}")
 }
 
 /// What it is doing in a word or two. `running` is how far a pass is now.
@@ -92,7 +86,7 @@ fn state(x: &Status, running: Option<u8>) -> &'static str {
 
 fn coverage(x: &Status, running: Option<u8>) -> (&'static str, String, Option<Meter>) {
     let held = |enabled: bool, n: u64, total: u64| if enabled { (n.min(total), total) } else { (0, 0) };
-    let (records, metadata) = held(x.policy.metadata, x.metadata_held, x.metadata_total);
+    let (entries, metadata) = held(x.policy.metadata, x.metadata_held, x.metadata_total);
     let (chunks, content) = held(x.policy.content, x.chunks_held, x.chunks_total);
     let total = u128::from(metadata) + u128::from(content);
     let goal = running.unwrap_or(x.percent);
@@ -100,16 +94,16 @@ fn coverage(x: &Status, running: Option<u8>) -> (&'static str, String, Option<Me
     if total == 0 {
         return (title, format!("{goal}% of goal"), None);
     }
-    let local = (u128::from(records) + u128::from(chunks)) * 100 / total;
+    let local = (u128::from(entries) + u128::from(chunks)) * 100 / total;
     let value =
         if local == u128::from(goal) { format!("{local}%") } else { format!("{local}% held · {goal}% of goal") };
-    (title, value, Some(Meter::coverage(chunks, records, total)))
+    (title, value, Some(Meter::coverage(chunks, entries, total)))
 }
 
 fn status_facts(x: &Status) -> Vec<[String; 2]> {
     let held = |on: bool, held, total| {
         if on {
-            format!("{} of {}", count(held), count(total))
+            format!("{} of {}", number(held), number(total))
         } else {
             "Not hosted".into()
         }
@@ -117,7 +111,7 @@ fn status_facts(x: &Status) -> Vec<[String; 2]> {
     let limit = x.policy.budget.map_or_else(|| ", no limit".into(), |n| format!(" of {}", crate::limit::amount(n)));
     let mut facts = vec![
         ["Storage used".into(), space(x.used) + &limit],
-        ["Records".into(), held(x.policy.metadata, x.metadata_held, x.metadata_total)],
+        ["Metadata".into(), held(x.policy.metadata, x.metadata_held, x.metadata_total)],
         ["File chunks".into(), held(x.policy.content, x.chunks_held, x.chunks_total)],
         ["Version".into(), short(&x.version).into()],
     ];
@@ -130,8 +124,8 @@ fn status_facts(x: &Status) -> Vec<[String; 2]> {
 fn health_facts(x: &Status) -> Vec<[String; 2]> {
     let mut facts = vec![
         ["Target".into(), format!("{} copies", x.policy.target)],
-        ["Below target".into(), count(x.below_target)],
-        ["No other copy reported".into(), count(x.no_peer_claims)],
+        ["Below target".into(), number(x.below_target)],
+        ["No other copy reported".into(), number(x.no_peer_claims)],
     ];
     for (name, n) in [
         ("Files from bridges", x.bridged),
@@ -139,7 +133,7 @@ fn health_facts(x: &Status) -> Vec<[String; 2]> {
         ("Failed downloads", x.failed),
     ] {
         if n > 0 {
-            facts.push([name.into(), count(n)]);
+            facts.push([name.into(), number(n)]);
         }
     }
     if let Some(g) = &x.group {
@@ -149,16 +143,16 @@ fn health_facts(x: &Status) -> Vec<[String; 2]> {
                 format!("{} in {} failure domains · {} agree", g.members, g.domains, g.matching_peers),
             ],
             ["Group gaps".into(), {
-                let [below, gone, unchecked] = [g.below_domains, g.unavailable, g.unchecked].map(count);
+                let [below, gone, unchecked] = [g.below_domains, g.unavailable, g.unchecked].map(number);
                 format!("{below} below target · {gone} unavailable · {unchecked} unchecked")
             }],
             [
                 "Chunks assigned here".into(),
-                format!("{} · {} extra kept", count(g.assigned_chunks), count(g.retained_chunks)),
+                format!("{} · {} extra kept", number(g.assigned_chunks), number(g.retained_chunks)),
             ],
             [
                 "Handoffs".into(),
-                format!("{} verified · {} failed", count(g.verified_handoffs), count(g.failed_handoffs)),
+                format!("{} verified · {} failed", number(g.verified_handoffs), number(g.failed_handoffs)),
             ],
         ]);
     }
@@ -187,7 +181,7 @@ impl Preservation {
             copies: status.filter(|x| x.observed > 0).map(|x| {
                 let enough = x.observed.saturating_sub(x.below_target);
                 (
-                    format!("{} of {}", count(enough), count(x.observed)),
+                    format!("{} of {}", number(enough), number(x.observed)),
                     Meter::health(x.observed, x.below_target, x.no_peer_claims),
                 )
             }),
@@ -433,7 +427,7 @@ impl Controller {
                         position: 1,
                         count: 1,
                     },
-                    Some(Kept { records: s.metadata_held, chunks: s.chunks_held, percent: s.percent }),
+                    Some(Kept { metadata: s.metadata_held, chunks: s.chunks_held, percent: s.percent }),
                 )
             });
             let status = match result {
@@ -441,11 +435,10 @@ impl Controller {
                 result => result?,
             };
             Ok(Outcome::Message(format!(
-                "{} used · {} records · {} chunks · {} failures",
+                "{} used · {} · {}",
                 size(status.used),
-                status.metadata_held,
-                status.chunks_held,
-                status.failed
+                held_counts(status.metadata_held, status.chunks_held),
+                count(status.failed, "failure", "failures")
             )))
         });
         self.active.get_mut(&job).unwrap().index_id = root;
@@ -518,8 +511,18 @@ mod tests {
     }
 
     #[test]
+    fn preservation_counts_name_the_items_held() {
+        assert_eq!(held_counts(0, 0), "0 metadata entries · 0 file chunks");
+        assert_eq!(held_counts(1, 1), "1 metadata entry · 1 file chunk");
+        assert_eq!(held_counts(1_234, 2), "1,234 metadata entries · 2 file chunks");
+        let mut status = Status::default();
+        status.policy.metadata = false;
+        assert_eq!(status_facts(&status)[1], ["Metadata", "Not hosted"]);
+    }
+
+    #[test]
     fn counts_and_sizes_are_easy_to_read() {
-        assert_eq!([0, 999, 1000, 1_234_567].map(count), ["0", "999", "1,000", "1,234,567"]);
+        assert_eq!([0, 999, 1000, 1_234_567].map(number), ["0", "999", "1,000", "1,234,567"]);
         assert_eq!([12, 999_960, 3_300_000_000].map(space), ["12 B", "1.0 MB", "3.3 GB"]);
     }
 

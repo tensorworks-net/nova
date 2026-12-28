@@ -201,8 +201,15 @@ impl Nova {
         pieces: Option<&Pieces<'_>>,
         mirrors: &mut Mirrors,
     ) -> Result<Hash, String> {
-        let root =
-            self.fetch_exact(&Locator::parse(uri)?, size, expected, pieces, &DownloadCancel::new(), &mut |_| {})?;
+        let cancel = DownloadCancel::new();
+        let (root, tmp) = self.fetch_exact(
+            &Locator::parse(uri)?,
+            size,
+            &self.files.publication_dir().map_err(err)?,
+            &cancel,
+            &mut |_| {},
+        )?;
+        self.adopt_mirror(tmp, root, size, expected, pieces, &cancel)?;
         let link = Link { uri: uri.into(), file: root.to_vec().into() };
         if !mirrors.links.contains(&link) {
             mirrors.links.push(link)
@@ -214,6 +221,7 @@ impl Nova {
         &self,
         file: &FileEntry,
         mirrors: &Mirrors,
+        party: &crate::transfers::Party,
         cancel: &DownloadCancel,
         mut progress: impl FnMut(&'static str, u64),
     ) -> Result<PathBuf, String> {
@@ -233,8 +241,12 @@ impl Nova {
             }
             let label = extensions::info(locator.id()).ok_or("Unknown bridge")?.name;
             progress(label, 0);
-            match self.fetch_exact(&locator, file.size, Some(root), None, cancel, &mut |n| progress(label, n)) {
-                Ok(_) => return Ok(self.files.path(&root)),
+            match self.fetch_exact(&locator, file.size, party.destination, cancel, &mut |n| progress(label, n)) {
+                Ok((hash, tmp)) if hash == root => {
+                    self.files.verify(tmp.path(), Some(&root), Some(cancel)).map_err(err)?;
+                    return tmp.into_temp_path().keep().map_err(err);
+                }
+                Ok(_) => failures.push(format!("{label}: Mirror failed file verification")),
                 Err(e) => failures.push(format!("{label}: {e}")),
             }
         }
@@ -246,19 +258,26 @@ impl Nova {
         &self,
         locator: &Locator<'_>,
         size: u64,
-        expected: Option<Hash>,
-        pieces: Option<&Pieces<'_>>,
+        dir: &std::path::Path,
         cancel: &DownloadCancel,
         progress: &mut impl FnMut(u64),
-    ) -> Result<Hash, String> {
+    ) -> Result<(Hash, tempfile::NamedTempFile), String> {
         locator.check(self, cancel)?;
-        if !(1..=crate::protocol::MAX_FILE_SIZE).contains(&size) || (expected.is_none() && pieces.is_none()) {
+        if !(1..=crate::protocol::MAX_FILE_SIZE).contains(&size) {
             return Err("A known file size and independent verification hashes are required".into());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(self.dir.join("files")).map_err(err)?;
-        let check = || locator.check(self, cancel);
-        let mut input = transport::open(locator, size, &check)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+        let route = self.connection_settings()?;
+        let check = || {
+            if self.connection_settings()? != route {
+                return Err("Connection changed. Retry the download.".into());
+            }
+            locator.check(self, cancel)
+        };
+        let mut address = None;
+        let mut input = transport::open(locator, size, &check, &route, &mut address)?;
         let limits = crate::throttle::Limits::of(self.directory());
+        let peer = address.map(|addr| limits.traffic.bridge(locator.id(), addr));
         let mut sum = blake3::Hasher::new();
         let mut done = 0;
         let mut next_check = 1 << 20;
@@ -278,6 +297,9 @@ impl Nova {
             if done > size {
                 return Err("Oversized mirror response".into());
             }
+            if let Some(p) = &peer {
+                p.received(n)
+            }
             tmp.write_all(&buf[..n]).map_err(err)?;
             sum.update(&buf[..n]);
             std::thread::sleep(limits.down().spend(n));
@@ -285,8 +307,10 @@ impl Nova {
         }
         check()?;
         let root = *sum.finalize().as_bytes();
-        self.adopt_mirror(tmp, root, size, expected, pieces, cancel)?;
-        Ok(root)
+        if done != size {
+            return Err("Incomplete mirror response".into());
+        }
+        Ok((root, tmp))
     }
 }
 
@@ -331,7 +355,8 @@ mod tests {
             "http://169.254.169.254/x",
             "http://10.2.3.4/x",
         ] {
-            assert!(transport::open(&Locator::parse(address).unwrap(), 1, &|| Ok(())).is_err());
+            assert!(transport::open(&Locator::parse(address).unwrap(), 1, &|| Ok(()), &Default::default(), &mut None)
+                .is_err());
         }
     }
 

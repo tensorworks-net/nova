@@ -10,6 +10,8 @@ mod settings;
 #[cfg(test)]
 mod tests;
 mod torrents;
+mod transfers;
+mod watch;
 
 use crate::detail::{Detail, FileActivity, Files, Shared, Tree};
 use crate::filters;
@@ -73,7 +75,15 @@ impl Grid {
 }
 
 #[derive(Clone)]
+pub enum Editor {
+    Text,
+    Password,
+    Choice(Vec<String>),
+}
+#[derive(Clone)]
 pub enum Field<'a> {
+    Heading(&'a str),
+    Row(&'a str, &'a str, Editor),
     Text(&'a str, &'a str),
     Folder {
         label: &'a str,
@@ -95,6 +105,8 @@ pub enum Field<'a> {
     Checks(&'a str, &'a Grid, &'a [bool]),
     Buttons(&'a [&'a str]),
     Check(&'a str, bool),
+    /// Applies the new state immediately and redraws the current page.
+    Toggle(&'a str, bool),
     /// Rows of names, types and values, encoded by [`metadata::encode`].
     Table(Table, &'a str, metadata::Picks),
     /// Heading, value and the counts for each segment when known.
@@ -108,6 +120,14 @@ pub enum Field<'a> {
 impl Field<'_> {
     pub const COPY: &'static str = "Copy";
 
+    pub fn pressed(&self, value: &str) -> Option<String> {
+        match self {
+            Self::Buttons(_) | Self::Copyable(..) if !value.is_empty() => Some(value.to_owned()),
+            Self::Toggle(label, active) if (value == "true") != *active => Some(label.to_string()),
+            _ => None,
+        }
+    }
+
     pub fn is_search(fields: &[Self]) -> bool {
         matches!(fields, [Self::Text(..), Self::Table(Table::Filters, ..)])
     }
@@ -115,15 +135,16 @@ impl Field<'_> {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn copy_caption(copied: bool) -> &'static str {
         if copied {
-            "✓"
+            "Copied"
         } else {
-            "📋 Copy"
+            Self::COPY
         }
     }
 
     /// The same field with another value.
     pub fn with<'b>(&'b self, value: &'b str) -> Field<'b> {
         match self {
+            Field::Row(label, _, editor) => Field::Row(label, value, editor.clone()),
             Field::Text(label, _) => Field::Text(label, value),
             Field::Table(table, _, picks) => Field::Table(*table, value, picks.clone()),
             Field::Folder { label, reset, default, .. } => Field::Folder { label, value, reset, default },
@@ -168,6 +189,9 @@ pub fn read_height(text: &str, most: i32) -> i32 {
 }
 
 pub trait Ui {
+    fn transfer_selection(&self) -> Vec<usize> {
+        vec![]
+    }
     fn quit(&self);
     fn draw(&self, screen: &Screen);
     fn transfer(&self, index: usize, row: &Row);
@@ -182,7 +206,7 @@ pub trait Ui {
     fn searched(&self, _: &str) {}
     /// Select a row and scroll to it.
     fn pick(&self, _: usize) {}
-    fn status(&self, text: &str, peers: usize);
+    fn status(&self, text: &str, network: NetworkStatus);
     fn form(&self, title: &str, hint: &str, fields: &[Field], ok: &str) -> Option<Vec<String>>;
     /// Show a window with a side menu. True means the user saved.
     fn settings(&self, pages: &mut dyn Pages, section: usize) -> bool;
@@ -225,6 +249,10 @@ impl Bus {
 pub enum Event {
     Quit,
     Go(Page),
+    /// Primary button pressed in a visible column of the main list.
+    Sort(usize),
+    /// File > Open link explicitly requests a download for a live entry.
+    OpenLink,
     /// Follow a Nova URL that another program opened.
     Open(String),
     /// Show a page while the keyboard stays in the sidebar.
@@ -233,6 +261,8 @@ pub enum Event {
     /// The button of a page's form, with its values.
     Submit(Page, Zeroizing<Vec<String>>),
     Search(String),
+    /// Explicit selection in a metadata menu, even on pages without a search box.
+    SearchValue(String),
     Run(Action, Option<usize>),
     Select(Option<usize>),
     /// Rows of a long list arrived.
@@ -248,7 +278,7 @@ pub enum Event {
     OnPage(Page, Action),
     Listed(u64, Result<Box<Tree>, String>),
     /// Copy one metadata property or all of them for the selection that opened the menu.
-    CopyMetadata(u64, Option<String>),
+    CopyMetadata(u64, metadata::Export),
     /// What an entry refers to, and its metadata with names. The links come later.
     Relationships(u64, Option<Vec<metadata::Shown>>, Vec<metadata::Shown>),
     /// Preservation of an index has begun.
@@ -257,6 +287,13 @@ pub enum Event {
     Preserved(u64, BTreeMap<String, u8>),
     Resolved(u64, bool, Result<Option<Box<nova_core::ResolvedEntry>>, String>),
     Tick,
+    External(Vec<Row>),
+    ProfileChanged {
+        catalog: bool,
+        history: bool,
+    },
+    Locations(u64, Vec<Option<PathBuf>>),
+    TorrentActivity(u64, Vec<metadata::Shown>),
     Loaded(u64, Result<Box<Screen>, String>),
     Prepared(Box<Screen>),
     Finished(u64, Result<Outcome, String>),
@@ -333,7 +370,7 @@ impl Pace {
 
 /// How far a preservation job is.
 struct Kept {
-    records: u64,
+    metadata: u64,
     chunks: u64,
     percent: u8,
 }
@@ -342,6 +379,8 @@ struct DownloadJob {
     key: String,
     /// Its ID in the queue that outlives a restart.
     queued: i64,
+    /// Apply after the worker has released its current output.
+    change: Option<nova_core::TransferChange>,
     /// Identifies a folder by index, entry and file list.
     folder: Option<(String, u64, String)>,
     /// Chosen files and directories in the folder. Empty means all.
@@ -350,7 +389,7 @@ struct DownloadJob {
     cancel: DownloadCancel,
     /// By path within a folder, or by download key.
     saved: BTreeMap<String, PathBuf>,
-    progress: BTreeMap<String, crate::graph::Bar>,
+    progress: BTreeMap<String, (crate::graph::Bar, u64)>,
 }
 
 impl DownloadJob {
@@ -403,12 +442,17 @@ fn sync_tree(tree: &mut Tree, hit: &Hit, jobs: &BTreeMap<u64, DownloadJob>, queu
 
 fn list_files(node: &Nova, hit: &Hit) -> Result<Box<Tree>, String> {
     let files = node.folder_files(hit)?;
+    let saved = locations(node, hit, &files);
+    Ok(Box::new(Tree::new(hit.file.name.clone(), files, saved)))
+}
+
+fn locations(node: &Nova, hit: &Hit, files: &[nova_core::FolderFile]) -> Vec<Option<PathBuf>> {
     let mut saved = Vec::with_capacity(files.len());
     for part in files.chunks(1000) {
         let hits: Vec<_> = part.iter().map(|f| Hit { file: hit.file.member(f), ..hit.clone() }).collect();
         saved.extend(node.download_paths(&hits).unwrap_or_else(|_| vec![None; hits.len()]));
     }
-    Ok(Box::new(Tree::new(hit.file.name.clone(), files, saved)))
+    saved
 }
 
 /// Apply the same controls to a transfer and its corresponding library entry.
@@ -426,11 +470,12 @@ fn controls(row: &mut Row, queue: &schedule::Queue, download: bool) {
     if let Some(held) = row.held {
         if row.file.is_none() {
             row.cells[1] = held.into();
-            if let Some(speed) = row.metrics.first_mut() {
-                speed.clear();
+            row.eta = None;
+            for metric in row.metrics.iter_mut().take(2) {
+                metric.clear();
             }
         }
-        row.facts.retain(|[name, _]| name != "Speed" && name != "Status");
+        row.facts.retain(|[name, _]| !matches!(name.as_str(), "Speed" | "Status" | "Time left"));
         row.facts.insert(0, ["Status".into(), held.into()]);
     }
 }
@@ -536,9 +581,16 @@ fn read_metadata(typed: &str, old: &Metadata, config: &nova_core::protocol::Conf
     Ok(fields)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    Show,
+    Download,
+}
+
 /// Keep an explicit version pinned across navigation and the signer approval prompt.
 #[derive(Clone)]
 pub struct LinkedEntry {
+    mode: LinkMode,
     id: u64,
     version: Option<String>,
 }
@@ -559,12 +611,8 @@ pub enum Outcome {
     /// Show a page, and one file or folder in it.
     Go(Page, Option<LinkedEntry>, String),
     Trust(Target, String),
-    /// Show a torrent that was opened, and download it.
-    Torrent {
-        hit: Box<Hit>,
-        download: bool,
-        status: String,
-    },
+    /// Queue a standalone torrent once its metadata has been verified.
+    Torrent(Box<Hit>),
     FirstPublish {
         index_id: String,
         private: bool,
@@ -582,7 +630,7 @@ enum Want {
     Rest,
 }
 
-type Read = (u64, Location, Option<Arc<Catalog>>, Want);
+type Read = (u64, Location, Option<Arc<Catalog>>, Want, ProgressOrder);
 
 fn reader(node: Arc<Nova>, bus: Bus, latest: Arc<AtomicU64>, local: bool) -> mpsc::Sender<Read> {
     let (tx, rx) = mpsc::channel::<Read>();
@@ -599,11 +647,11 @@ fn reader(node: Arc<Nova>, bus: Bus, latest: Arc<AtomicU64>, local: bool) -> mps
             });
         }
         while let Ok(request) = rx.recv() {
-            let (generation, loc, cache, want) = rx.try_iter().last().unwrap_or(request);
+            let (generation, loc, cache, want, live) = rx.try_iter().last().unwrap_or(request);
             let stop = || latest.load(Ordering::Acquire) != generation;
             if want == Want::Rest {
                 let Some(catalog) = cache else { continue };
-                match Screen::list(&node, &loc, &catalog, 0, &stop) {
+                match Screen::list(&node, &loc, &catalog, 0, &stop, &live) {
                     Ok(Some(list)) => bus.send(Event::Whole(generation, Ok(list))),
                     Ok(None) => (),
                     Err(e) => bus.send(Event::Whole(generation, Err(e))),
@@ -617,11 +665,11 @@ fn reader(node: Arc<Nova>, bus: Bus, latest: Arc<AtomicU64>, local: bool) -> mps
                 Some(SearchMode::Verify) => true,
                 Some(SearchMode::Distributed) => false,
             };
-            if want == Want::First && one_pass {
+            if want == Want::First && (one_pass || loc.sort.is_some()) {
                 want = Want::Whole(0);
             }
             let result = match want {
-                Want::Whole(at) => Screen::load_whole(&node, loc, cache, at, &stop).transpose(),
+                Want::Whole(at) => Screen::load_whole(&node, loc, cache, at, &stop, &live).transpose(),
                 _ => Some(Screen::load(&node, loc, cache)),
             };
             let Some(result) = result.map(|r| r.map(Box::new)) else { continue };
@@ -634,12 +682,16 @@ fn reader(node: Arc<Nova>, bus: Bus, latest: Arc<AtomicU64>, local: bool) -> mps
 const NOT_HERE: &str = "The linked file is not in this index";
 
 pub struct Controller {
+    watcher: mpsc::SyncSender<()>,
+    changed: Option<bool>,
     node: Arc<Nova>,
     bus: Bus,
     reads: mpsc::Sender<Read>,
     peer_reads: mpsc::Sender<Read>,
     navigation: navigation::Navigation,
     generation: u64,
+    reading: bool,
+    order_dirty: bool,
     /// The generation, for the threads that read lists.
     latest: Arc<AtomicU64>,
     /// The selected row, and whether it still has to be read.
@@ -651,6 +703,7 @@ pub struct Controller {
     /// Recently viewed folders, including file lists still being read.
     folders: VecDeque<Shared>,
     next_detail: u64,
+    reading_torrent: Option<u64>,
     relationships: mpsc::Sender<(u64, Hit)>,
     next_job: u64,
     active: BTreeMap<u64, Active>,
@@ -667,7 +720,7 @@ pub struct Controller {
     /// Folders whose files show in Transfers.
     open: HashSet<i64>,
     /// A link that came before the first page.
-    link: Option<String>,
+    link: Option<(String, LinkMode)>,
     /// The page and entry that a link leads to, until its row is there.
     sought: Option<(Page, LinkedEntry)>,
     shields: Shields,
@@ -714,12 +767,16 @@ impl Controller {
         let latest = Arc::<AtomicU64>::default();
         let relationships = metadata::reader(node.clone(), bus.clone());
         let mut this = Self {
+            watcher: watch::start(node.directory().into(), bus.clone()),
+            changed: None,
             reads: reader(node.clone(), bus.clone(), latest.clone(), true),
             peer_reads: reader(node.clone(), bus.clone(), latest.clone(), false),
             navigation: navigation::Navigation::new(node.clone(), bus.clone()),
             node,
             bus,
             generation: 0,
+            reading: false,
+            order_dirty: false,
             latest,
             selected: None,
             waiting: false,
@@ -728,6 +785,7 @@ impl Controller {
             detail: None,
             folders: VecDeque::new(),
             next_detail: 0,
+            reading_torrent: None,
             relationships,
             next_job: 0,
             active: BTreeMap::new(),
@@ -754,21 +812,55 @@ impl Controller {
         this
     }
 
+    fn apply_changes(&mut self) {
+        if self.reading || self.target.page.has_form() || self.current.as_ref().is_some_and(|s| s.more && !s.rows.open)
+        {
+            return;
+        }
+        if let Some(full) = self.changed.take() {
+            if full {
+                self.read_shields();
+            }
+            self.refresh(full);
+        }
+    }
     fn refresh(&mut self, full: bool) {
         self.generation += 1;
+        self.reading = true;
+        self.order_dirty = false;
         self.latest.store(self.generation, Ordering::Release);
         let cache = if full { None } else { self.navigation.catalog.clone() };
         // A list that is on the screen stays until all of the new one is there, so it keeps its place.
-        let shown = self.current.as_ref().filter(|s| s.location == self.target && s.searchable() && !s.more);
+        let shown = self.current.as_ref().filter(|s| s.location.same_list(&self.target) && s.searchable() && !s.more);
         // Peers were only asked for the best matches, unless the list was scrolled to its end.
         let shown = shown.filter(|s| s.location.remote != Some(SearchMode::Distributed) || s.rows.len() > RANKED);
-        let want = shown.map_or(Want::First, |s| Want::Whole(s.rows.middle()));
+        let want = shown.map_or(Want::First, |s| {
+            Want::Whole(if s.location.sort == self.target.sort { s.rows.middle() } else { 0 })
+        });
         self.read(cache, want);
     }
 
     fn read(&self, cache: Option<Arc<Catalog>>, want: Want) {
         let reads = if self.target.remote.is_some() { &self.peer_reads } else { &self.reads };
-        let _ = reads.send((self.generation, self.target.clone(), cache, want));
+        let mut live = ProgressOrder::default();
+        if self.target.page != Page::Peers
+            && self.target.page != Page::Transfers
+            && self.target.sort.is_some_and(|s| s.column == PROGRESS)
+        {
+            for (&id, active) in &self.active {
+                let value = active.progress_value().unwrap_or_default();
+                if let Some(index) = &active.index_id {
+                    live.indexes.entry(index.clone()).or_insert(value);
+                }
+                if let Some(job) = self.downloads.get(&id) {
+                    for saved in job.saved.keys() {
+                        live.files.entry(saved.clone()).or_insert(Percent::FULL);
+                    }
+                    live.files.entry(job.key.clone()).or_insert(value);
+                }
+            }
+        }
+        let _ = reads.send((self.generation, self.target.clone(), cache, want, live));
     }
 
     /// Read what follows the first rows of a list.
@@ -785,11 +877,15 @@ impl Controller {
             if !self.active.is_empty() || !self.open.is_empty() || screen.rows.is_empty() {
                 self.arrange(&mut screen);
             }
+            // The two preservation columns disappear when the last preservation job ends.
+            screen.location.sort = screen.location.sort.filter(|s| !screen.columns[s.column].is_empty());
         } else if screen.searchable() {
             sync_downloads(&mut screen.rows, &self.downloads, &self.active, &self.queue);
         }
         self.target = screen.location.clone();
-        if self.current.as_ref().is_some_and(|s| s.location != screen.location) && self.detail.take().is_some() {
+        if self.current.as_ref().is_some_and(|s| !s.location.same_list(&screen.location))
+            && self.detail.take().is_some()
+        {
             ui.detail(None);
         }
         if self.current.is_none() && self.queue.all_action() == Action::ResumeAll {
@@ -861,6 +957,27 @@ impl Controller {
     fn redraw_downloads(&mut self, ui: &dyn Ui) {
         if let Some(screen) = &mut self.current {
             if sync_downloads(&mut screen.rows, &self.downloads, &self.active, &self.queue) {
+                ui.draw(screen);
+            }
+        }
+    }
+
+    /// Coalesce changes to live values so a fast download cannot continuously move rows.
+    fn update_order(&mut self, ui: &dyn Ui) {
+        if self.reading || !std::mem::take(&mut self.order_dirty) {
+            return;
+        }
+        let Some(screen) = self.current.as_mut() else { return };
+        let Some(sort) = screen.location.sort else { return };
+        if screen.location.page == Page::Transfers {
+            let mut screen = self.current.take().unwrap();
+            self.arrange(&mut screen);
+            ui.draw(&screen);
+            self.current = Some(screen);
+        } else if screen.searchable() && sort.column == PROGRESS {
+            if screen.rows.is_long() {
+                self.refresh(false);
+            } else if screen.rows.order_progress(sort.descending) {
                 ui.draw(screen);
             }
         }
@@ -1183,24 +1300,41 @@ impl Controller {
 
     /// An existing subscription can be newer than the version being opened.
     /// Never ask the follow code to replace it with an older head.
-    fn link_target(&self, text: &str) -> Result<Option<(String, Option<LinkedEntry>)>, String> {
+    fn link_target(&self, text: &str, mode: LinkMode) -> Result<Option<(String, Option<LinkedEntry>)>, String> {
         if let Some((version, id)) = nova_core::parse_version_url(text) {
             let index = self.node.version_index(&version)?.unwrap_or_else(|| version.clone());
-            return Ok(Some((index, Some(LinkedEntry { id, version: Some(version) }))));
+            return Ok(Some((index, Some(LinkedEntry { id, version: Some(version), mode: LinkMode::Show }))));
         }
-        Ok(nova_core::parse_url(text).map(|(root, entry)| (root, entry.map(|id| LinkedEntry { id, version: None }))))
+        Ok(nova_core::parse_url(text)
+            .map(|(root, entry)| (root, entry.map(|id| LinkedEntry { id, version: None, mode }))))
     }
 
-    /// Go where a Nova URL leads, or add a torrent.
-    fn open(&mut self, ui: &dyn Ui, url: String) {
+    fn prompt_link(&mut self, ui: &dyn Ui) {
+        let hint = "File and folder links start a download. Index links open the index.";
+        let Some(values) = ui.form("Open link", hint, &[Field::Text("Magnet or Nova link", "")], "Open") else {
+            return;
+        };
+        let text = values[0].trim();
+        // The shell also accepts local torrent paths. This dialog accepts only links.
+        if !(crate::system::is_magnet(text) || text.starts_with("nova:")) {
+            return ui.alert("Open link", "Enter a magnet: or nova: link.");
+        }
+        let Some(url) = crate::system::opened(text) else {
+            return ui.alert("Open link", "This link is too long.");
+        };
+        self.open(ui, url, LinkMode::Download);
+    }
+
+    /// Go where a Nova URL leads, or start a torrent download.
+    fn open(&mut self, ui: &dyn Ui, url: String, mode: LinkMode) {
         let Some(screen) = &self.current else {
-            self.link = Some(url);
+            self.link = Some((url, mode));
             return;
         };
         if crate::system::is_torrent(&url) {
             return self.open_torrent(ui, &url);
         }
-        let (id, entry) = match self.link_target(&url) {
+        let (id, entry) = match self.link_target(&url, mode) {
             Ok(Some(target)) => target,
             Ok(None) => return ui.alert("Open link", "This link is incomplete, or not one to an index or file."),
             Err(e) => return ui.alert("Open link", &e),
@@ -1229,9 +1363,14 @@ impl Controller {
         let Some((page @ Page::Index(id), entry)) = &self.sought else { return };
         let screen = self.current.as_ref().filter(|s| s.location.page == *page && s.location.is_whole());
         if entry.version.is_none() {
-            if let Some(row) = screen.and_then(|s| s.rows.position(&RowKey::Entry(id.clone(), entry.id as i64))) {
+            let key = RowKey::Entry(id.clone(), entry.id as i64);
+            if let Some(row) = screen.and_then(|s| s.rows.position(&key)) {
                 ui.pick(row);
+                let download = entry.mode == LinkMode::Download;
                 self.sought = None;
+                if download {
+                    self.download_link(ui, row, key);
+                }
                 return;
             }
             if screen.is_some_and(|s| s.more) {
@@ -1248,6 +1387,36 @@ impl Controller {
             });
         }
         self.sought = None;
+    }
+
+    /// The linked row can be far outside the loaded part of a large index.
+    fn download_link(&mut self, ui: &dyn Ui, at: usize, expected: RowKey) {
+        let Some(screen) = &self.current else { return };
+        let row = if let Some(row) = screen.rows.arc(at) {
+            row.clone()
+        } else {
+            let rows = screen.rows.clone();
+            match keys::wait(ui, move || rows.selected_rows(&[at]).map(|mut rows| rows.pop())) {
+                Ok(Some(row)) => row,
+                Ok(None) => return ui.alert("Open link", NOT_HERE),
+                Err(e) => return ui.alert("Open link", &e),
+            }
+        };
+        if row.key() != expected {
+            return ui.alert("Open link", NOT_HERE);
+        }
+        let Some(hit) = &row.file else { return };
+        let key = hit.file.download_key(&hit.index_id);
+        if self.downloads.values().any(|job| job.key == key) {
+            self.status = "Already queued".into();
+        } else if row.saved.is_some() {
+            self.status = "Already downloaded".into();
+        } else if row.actions.contains(&Action::Download) {
+            self.status = format!("Queued {}", hit.file.name);
+            self.download(ui, hit.clone(), vec![], None);
+        } else {
+            self.status = "This entry is not available for download".into();
+        }
     }
 
     fn show_record(&mut self, ui: &dyn Ui, record: &nova_core::ResolvedEntry) {
@@ -1314,7 +1483,7 @@ impl Controller {
                 name: name.into(),
                 status: "Working…".into(),
                 via: via.into(),
-                percent: (!matches!(via, "" | "Preservation")).then_some(0),
+                percent: (!matches!(via, "" | "Preservation")).then_some(Percent::default()),
                 kind: if matches!(via, "Index" | "Preservation") { Kind::Index } else { Kind::File },
                 ..Default::default()
             },
@@ -1328,7 +1497,7 @@ impl Controller {
             if transfer {
                 queue.wait(id);
             }
-            let mut last = None;
+            let mut last: Option<(Instant, bool)> = None;
             let mut pace = Pace::default();
             // Coalesce progress updates to keep the UI responsive.
             let latest = Arc::new(Mutex::new(None));
@@ -1336,37 +1505,34 @@ impl Controller {
                 if checkpoint {
                     queue.wait(id);
                 }
+                // Never coalesce the first received byte away behind a zero-byte report.
+                let started = p.done > 0;
                 if p.blocks.is_none()
-                    && last.is_some_and(|t: Instant| t.elapsed() < Duration::from_millis(200))
+                    && last.is_some_and(|(t, was_started)| {
+                        (was_started || !started) && t.elapsed() < Duration::from_millis(200)
+                    })
                     && p.done != p.total
                 {
                     return;
                 }
-                last = Some(Instant::now());
+                last = Some((Instant::now(), started));
                 // Several files of a folder can arrive at once.
                 let pace = pace.at(p.via, p.folder.as_ref().map_or(p.done, |f| f.done));
                 let mut speed = String::new();
-                let share = if p.total == 0 { 100 } else { (u128::from(p.done) * 100 / u128::from(p.total)).min(100) };
+                let share = Percent::of(p.done, p.total);
                 let file = if p.count > 1 { format!("File {} of {}  ", p.position, p.count) } else { String::new() };
-                let (status, size, note, percent) = match p.via {
-                    // The total is the storage allocation, which can be far larger than the index.
-                    "Preservation" => {
-                        let amount = if p.total == 0 {
-                            format!("{} used", size(p.done))
-                        } else {
-                            format!("{} / {}", size(p.done), size(p.total))
-                        };
-                        ("Transferring".into(), amount.clone(), amount, preservation.as_ref().map(|k| k.percent))
-                    }
-                    "Index" => {
-                        let amount = format!("{} / {} files", p.done, p.total);
-                        ("Transferring".into(), amount.clone(), amount, Some(share as u8))
-                    }
-                    nova_core::WAITING => (p.via.into(), size(p.total), String::new(), Some(share as u8)),
+                let (status, note, percent) = match p.via {
+                    // The preservation total is a storage allocation, not the size of the index.
+                    "Preservation" => (
+                        "Transferring".into(),
+                        downloaded(p.via, p.done, p.total),
+                        preservation.as_ref().map(|k| Percent::whole(k.percent)),
+                    ),
+                    "Index" => ("Transferring".into(), downloaded(p.via, p.done, p.total), Some(share)),
+                    nova_core::WAITING => (p.via.into(), String::new(), Some(share)),
                     _ => {
                         speed = format!("{}/s", size(pace));
-                        let status = "Downloading".to_owned();
-                        (status, size(p.total), format!("{file}{share}%"), Some(share as u8))
+                        ("Downloading".into(), format!("{file}{share}"), Some(share))
                     }
                 };
                 let kind = match p.via {
@@ -1375,16 +1541,24 @@ impl Controller {
                     _ => Kind::File,
                 };
                 let chart = p.blocks.map(Arc::new);
+                let remaining = p
+                    .folder
+                    .as_ref()
+                    .map_or_else(|| p.total.saturating_sub(p.done), |f| f.total.saturating_sub(f.done));
+                let eta = (pace > 0 && !speed.is_empty()).then(|| remaining.div_ceil(pace));
                 let folder = p.folder;
                 let active = Active {
                     name: p.name,
                     index_id: None,
                     speed,
-                    preservation: preservation.map(|k| (k.records, k.chunks)),
+                    rate: pace,
+                    amount: p.done,
+                    eta,
+                    preservation: preservation.map(|k| (k.metadata, k.chunks)),
                     status,
                     via: if p.via == nova_core::WAITING { "Nova" } else { p.via }.into(),
                     note,
-                    size,
+                    total: Some(p.total),
                     percent,
                     kind,
                     folder,
@@ -1431,7 +1605,7 @@ impl Controller {
             }
             Page::Follow => {
                 let (text, light) = (v[0].trim(), v[1] == "true");
-                let (id, entry) = match self.link_target(text) {
+                let (id, entry) = match self.link_target(text, LinkMode::Show) {
                     Ok(target) => target.unwrap_or_else(|| (text.into(), None)),
                     Err(e) => return ui.alert("Follow index", &e),
                 };
@@ -1512,22 +1686,22 @@ impl Controller {
     }
 
     fn status(&self, ui: &dyn Ui) {
+        let network = NetworkStatus::from_peers(&self.node.peers());
         let text = if let Some((&id, active)) = self.active.iter().next_back() {
             if let Some(held) = self.queue.status(id, None).held {
-                ui.status(&format!("{}  ·  {held}", active.name), self.node.peers().len());
+                ui.status(&format!("{}  ·  {held}", active.name), network);
                 return;
             }
-            let extra = active.preservation.map_or_else(
-                || active.speed.clone(),
-                |(records, chunks)| format!("{records} records  ·  {chunks} chunks"),
-            );
+            let extra = active
+                .preservation
+                .map_or_else(|| active.speed.clone(), |(metadata, chunks)| preservation::held_counts(metadata, chunks));
             format!("{}  ·  {}  {extra}  {}", active.name, active.status, active.note)
         } else if let Some(e) = &self.offline {
             format!("Offline  ·  {e}")
         } else {
             self.status.clone()
         };
-        ui.status(&text, self.node.peers().len());
+        ui.status(&text, network);
     }
 
     pub fn handle(&mut self, event: Event, ui: &dyn Ui) {
@@ -1545,8 +1719,21 @@ impl Controller {
                 return;
             }
             Event::Go(page) => self.go(ui, page),
-            Event::Open(url) => self.open(ui, url),
-            Event::CopyMetadata(id, key) => {
+            Event::Sort(column) => {
+                let Some(screen) = self.current.as_ref() else { return };
+                if screen.location.page != self.target.page
+                    || self.target.page.has_form()
+                    || screen.columns.get(column).is_none_or(|name| name.is_empty())
+                {
+                    return;
+                }
+                // Use the requested order so repeated presses also work during a long read.
+                self.target.cycle(column);
+                self.refresh(false);
+            }
+            Event::OpenLink => self.prompt_link(ui),
+            Event::Open(url) => self.open(ui, url, LinkMode::Show),
+            Event::CopyMetadata(id, export) => {
                 let Some(hit) = self.detail.as_ref().and_then(|d| {
                     let d = d.borrow();
                     d.hit.clone().filter(|_| d.id == id)
@@ -1554,7 +1741,7 @@ impl Controller {
                     return;
                 };
                 let node = self.node.clone();
-                match keys::wait(ui, || node.entry_jsonld(&hit, key.as_deref())) {
+                match keys::wait(ui, || export.jsonld(&node, &hit)) {
                     Ok(json) if ui.try_copy(&json) => self.status = "JSON-LD copied to clipboard".into(),
                     Ok(_) => (),
                     Err(error) => ui.alert("Copy metadata", &error),
@@ -1590,11 +1777,102 @@ impl Controller {
                 self.navigation.remember(screen, &self.target);
                 return;
             }
-            Event::Tick => {
-                self.watch_passes(ui);
-                if self.target.page == Page::Peers {
-                    self.refresh(false);
+            Event::TorrentActivity(id, rows) => {
+                if self.reading_torrent == Some(id) {
+                    self.reading_torrent = None;
                 }
+                if let Some(shared) = &self.detail {
+                    let mut detail = shared.borrow_mut();
+                    if detail.id == id && detail.torrent != rows {
+                        detail.torrent = rows;
+                        drop(detail);
+                        ui.download_changed();
+                    }
+                }
+                return;
+            }
+            Event::External(rows) => {
+                // Only bytes changed. Keep the current search, scroll position and selection.
+                let Some(screen) = self.current.as_mut() else { return };
+                for (i, row) in screen.rows.arcs_mut().filter(|(_, r)| r.external.is_some() && r.job.is_none()) {
+                    let Some(hit) = row.file.as_ref().or(row.entry.as_ref()) else { continue };
+                    let Some(live) = rows.iter().find(|r| r.observes(hit)) else { continue };
+                    if row.file.is_some() {
+                        Arc::make_mut(row).observe(live);
+                    } else {
+                        let mut next = live.clone();
+                        next.group = row.group;
+                        next.actions.clone_from(&row.actions);
+                        *row = Arc::new(next);
+                    }
+                    ui.transfer(i, row);
+                    self.order_dirty |= self.target.sort.is_some();
+                }
+                self.follow_download(ui, None);
+                return;
+            }
+            Event::Locations(id, saved) => {
+                if let Some(detail) = self.detail.as_ref().filter(|d| d.borrow().id == id) {
+                    let mut guard = detail.borrow_mut();
+                    let d = &mut *guard;
+                    if let (Files::Tree(tree), Some(hit)) = (&mut d.files, &d.hit) {
+                        tree.locations(saved);
+                        sync_tree(tree, hit, &self.downloads, &self.queue);
+                    }
+                    drop(guard);
+                    self.follow_download(ui, None);
+                    ui.detail_changed();
+                }
+                return;
+            }
+            Event::ProfileChanged { catalog, history } => {
+                self.changed = Some(self.changed.unwrap_or(false) || catalog);
+                if history {
+                    self.folders.retain(|d| self.detail.as_ref().is_some_and(|s| Rc::ptr_eq(s, d)));
+                    if let Some(detail) = &self.detail {
+                        let d = detail.borrow();
+                        if let Some(hit) = d.hit.clone().filter(|h| {
+                            h.file.is_folder()
+                                && d.tree().is_some()
+                                && !self.downloads.values().any(|job| job.within(h))
+                        }) {
+                            let (id, node, bus) = (d.id, self.node.clone(), self.bus.clone());
+                            std::thread::spawn(move || {
+                                if let Ok(files) = node.folder_files(&hit) {
+                                    bus.send(Event::Locations(id, locations(&node, &hit, &files)));
+                                }
+                            });
+                        }
+                    }
+                }
+                self.apply_changes();
+                return;
+            }
+            Event::Tick => {
+                let _ = self.watcher.try_send(());
+                self.apply_changes();
+                self.refresh_torrent();
+                self.watch_passes(ui);
+                if self.target.page == Page::Peers && !self.reading {
+                    self.refresh(false);
+                } else {
+                    self.update_order(ui);
+                }
+            }
+            Event::SearchValue(query) => {
+                if query.is_empty() {
+                    return;
+                }
+                let page = match &self.target.page {
+                    Page::Index(id) => Page::Index(id.clone()),
+                    _ => Page::Library,
+                };
+                self.typing = false;
+                ui.searched(&query);
+                let changed = page != self.target.page;
+                let sort = if changed { None } else { self.target.sort };
+                self.target = Location { page, query, sort, ..Default::default() };
+                self.refresh(changed);
             }
             Event::Search(query) => {
                 if self.target.query == query || !matches!(self.target.page, Page::Library | Page::Index(_)) {
@@ -1607,6 +1885,7 @@ impl Controller {
             Event::Run(action, selected) => self.action(ui, action, selected),
             Event::Select(row) => {
                 self.select(ui, row);
+                self.refresh_torrent();
                 return;
             }
             Event::Resolved(generation, pinned, result) => {
@@ -1705,12 +1984,13 @@ impl Controller {
                 if generation != self.generation {
                     return;
                 }
+                self.reading = false;
                 match result {
                     Ok(screen) => {
                         self.present(ui, screen);
                         self.find(ui);
-                        if let Some(url) = self.link.take() {
-                            self.open(ui, url);
+                        if let Some((url, mode)) = self.link.take() {
+                            self.open(ui, url, mode);
                         }
                     }
                     Err(e) => {
@@ -1753,6 +2033,15 @@ impl Controller {
                 let changed_file = (map(entry).is_some() && map(entry) != map(&active))
                     || folder(entry) != folder(&active)
                     || entry.at() != active.at();
+                if let Some(sort) = self.target.sort {
+                    self.order_dirty |= match self.target.page {
+                        Page::Transfers => sort.changed(entry, &active),
+                        Page::Library | Page::Index(_) if sort.column == PROGRESS => {
+                            entry.progress_value() != active.progress_value()
+                        }
+                        _ => false,
+                    };
+                }
                 active.entry = entry.entry.take();
                 active.index_id = entry.index_id.take();
                 *entry = active;
@@ -1760,21 +2049,22 @@ impl Controller {
                 if let (Some(job), Some(folder)) = (self.downloads.get_mut(&id), &entry.folder) {
                     let bar = crate::graph::Bar {
                         chart: entry.chart.clone(),
-                        percent: entry.percent.unwrap_or(0),
+                        percent: entry.percent.unwrap_or_default(),
                         state: Some(DownloadState::InProgress),
                         held: None,
                     };
                     let beside = folder.beside.iter().map(|(path, done, total)| {
-                        let percent = percent(&share(*done, *total)).unwrap_or(0);
-                        (path, crate::graph::Bar { chart: None, percent, ..bar.clone() })
+                        let percent = Percent::of(*done, *total);
+                        (path, (crate::graph::Bar { chart: None, percent, ..bar.clone() }, *done))
                     });
-                    let bars = beside.chain((!folder.file.is_empty()).then_some((&folder.file, bar.clone())));
+                    let bars =
+                        beside.chain((!folder.file.is_empty()).then_some((&folder.file, (bar.clone(), entry.amount))));
                     let bars: Vec<_> = bars.filter(|(path, _)| !job.saved.contains_key(*path)).collect();
                     if !bars.is_empty() {
                         let shown = |d: &&Shared| d.borrow().hit.as_ref().is_some_and(|h| job.within(h));
                         let detail = self.detail.as_ref().filter(shown);
                         if let Some(tree) = detail.map(|d| d.borrow_mut()).as_mut().and_then(|d| d.tree_mut()) {
-                            bars.iter().for_each(|(path, bar)| tree.report(path, bar.clone()));
+                            bars.iter().for_each(|(path, (bar, done))| tree.report(path, bar.clone(), *done));
                         }
                         if detail.is_some() {
                             ui.download_changed();
@@ -1832,6 +2122,16 @@ impl Controller {
                     self.configuring = None;
                 }
                 if let Some(job) = self.downloads.remove(&id) {
+                    if let Some(change) = job.change {
+                        self.apply_transfer_change(
+                            ui,
+                            nova_core::TransferTarget::Queued(job.queued),
+                            change,
+                            result.is_ok(),
+                        );
+                        self.status(ui);
+                        return;
+                    }
                     if let Err(e) = self.node.forget_queued(job.queued) {
                         eprintln!("Download queue: {e}");
                     }
@@ -1864,13 +2164,15 @@ impl Controller {
                         self.sought = entry.map(|entry| (page.clone(), entry));
                         self.target = Location { page, ..Default::default() };
                     }
-                    Ok(Outcome::Torrent { hit, download, status }) => {
-                        self.status = status;
-                        let page = Page::Index(hit.index_id.clone());
-                        self.sought = Some((page.clone(), LinkedEntry { id: hit.file.id, version: None }));
-                        self.target = Location { page, ..Default::default() };
-                        if download {
-                            self.download(ui, *hit, vec![], None);
+                    Ok(Outcome::Torrent(hit)) => {
+                        let key=hit.file.download_key(&hit.index_id);
+                        if self.downloads.values().any(|job|job.key==key){
+                            self.status="Torrent already queued".into();
+                        } else if self.node.download_paths(std::slice::from_ref(&hit)).is_ok_and(|paths|paths.first().is_some_and(Option::is_some)){
+                            self.status="Torrent already downloaded".into();
+                        } else {
+                            self.status=format!("Queued {}",hit.file.name);
+                            self.download(ui,*hit,vec![],None);
                         }
                     }
                     Ok(Outcome::Trust(target,signer))=>{
@@ -1955,7 +2257,7 @@ impl Controller {
     /// Note down how a download is set and how far it is, for the next start.
     fn keep(&self, id: u64) {
         let Some((job, active)) = self.downloads.get(&id).zip(self.active.get(&id)) else { return };
-        let Some(saved) = self.queue.saved(id, percent(&active.progress()).unwrap_or(0)) else { return };
+        let Some(saved) = self.queue.saved(id, active.progress_value().unwrap_or_default()) else { return };
         if let Err(e) = self.node.set_queued(job.queued, &schedule::write(&saved)) {
             eprintln!("Download queue: {e}");
         }
@@ -1970,6 +2272,7 @@ impl Controller {
         let job = DownloadJob {
             key: hit.file.download_key(&hit.index_id),
             queued: item.id,
+            change: None,
             folder: hit.file.files.as_ref().map(|f| (hit.index_id.clone(), hit.file.id, f.root.clone())),
             only: item.only.iter().cloned().collect(),
             destination: destination.clone(),
@@ -1991,7 +2294,7 @@ impl Controller {
             total,
             beside: vec![],
         });
-        let (resumed, percent) = (item.resumed, saved.percent);
+        let (resumed, percent) = (item.resumed, saved.progress());
         let id = self.start_scheduled(&name, via, saved, move |id, n, report| {
             let folder = destination.get_or_init(|| n.downloads_dir()).clone()?;
             let mut worker = queue.worker(id, token.clone(), bus.clone());
@@ -2014,6 +2317,9 @@ impl Controller {
             }))
         });
         if let Some(active) = self.active.get_mut(&id) {
+            if !resumed && job.folder.is_none() {
+                active.total = Some(entry.0.file.size);
+            }
             active.entry = Some(entry);
             if job.folder.is_some() {
                 active.kind = Kind::Folder;
@@ -2101,17 +2407,38 @@ impl Controller {
         use Field::*;
         use Outcome::Message;
         let Some(s) = self.current.as_ref() else {
-            if a == Refresh {
-                self.refresh(true);
-            }
             return;
         };
         let row = selected.and_then(|i| s.rows.get(i));
+        // The desktop Delete key also goes through the transfer confirmation.
+        let a = if a == Remove && s.location.page == Page::Transfers { DeleteTransfer } else { a };
+        if s.location.page == Page::Transfers
+            && matches!(a, SetLocation | DeleteTransfer | Cancel | Pause | Resume | Priority(_))
+        {
+            let group = ui.transfer_selection();
+            if group.len() > 1 && selected.is_some_and(|i| group.contains(&i)) {
+                let rows = s.rows.clone();
+                match keys::wait(ui, move || rows.selected_rows(&group)) {
+                    Ok(rows) => self.batch_transfers(ui, a, &rows),
+                    Err(e) => ui.alert("Transfers", &e),
+                }
+                return;
+            }
+        }
         let id = match &s.location.page {
             Page::Index(id) => id.clone(),
             _ => String::new(),
         };
         match a {
+            SetLocation | DeleteTransfer => {
+                if s.location.page != Page::Transfers {
+                    return;
+                }
+                let Some(row) = row.filter(|r| !r.child && r.actions.contains(&a)) else { return };
+                if let Some((target, change)) = transfers::choose(ui, row, a) {
+                    self.change_transfer(ui, target, change);
+                }
+            }
             PauseAll | ResumeAll => {
                 if selected.is_some() {
                     return;
@@ -2202,7 +2529,6 @@ impl Controller {
             Settings => self.open_settings(),
             Preserve => self.preserve(ui, id),
             AdvancedSearch => self.advanced_search(ui),
-            Refresh => self.refresh(true),
             About => {
                 let hint = format!(
                     "Nova {} · Peer-to-peer file sharing\n{}",
@@ -2227,6 +2553,12 @@ impl Controller {
             Create => self.go(ui, Page::Create),
             Follow => self.go(ui, Page::Follow),
             Add => {}
+            CreateTorrent => self.create_torrent(ui, id),
+            SeedExisting => {
+                if let Some(hit) = row.filter(|r| r.actions.contains(&a)).and_then(|r| r.file.clone()) {
+                    self.seed_existing(ui, hit);
+                }
+            }
             AddFiles | AddFolder | Import => {
                 let paths = ui.files(a);
                 if paths.is_empty() {
@@ -2542,12 +2874,9 @@ impl Controller {
                     }
                     StopSeeding => {
                         let Some(hit) = row.file.clone() else { return };
-                        let text = format!(
-                            "Nova stops seeding “{}” and deletes its own copy of it. The files that you downloaded stay.",
-                            hit.file.name
-                        );
+                        let text = format!("Nova stops seeding “{}”. Your files stay in place.", hit.file.name);
                         if ui.confirm(StopSeeding.label(), &text, StopSeeding.label()) {
-                            self.job("Deleting Nova’s copy", move |n, _| {
+                            self.job("Stopping seeding", move |n, _| {
                                 let freed = n.stop_seeding(&hit)?;
                                 Ok(Message(format!("Stopped seeding  ·  {} freed", size(freed))))
                             });
@@ -2565,6 +2894,8 @@ impl Controller {
                             },
                             &if row.kind == Kind::Index {
                                 format!("Remove “{}” from this index? Your library keeps it.", hit.file.name)
+                            } else if torrent_kind(&hit.file).is_some() {
+                                format!("Remove “{}” from this index? Seeding stops if none of your other indexes list it. Your files stay on disk.", hit.file.name)
                             } else {
                                 format!("Remove “{}” from this index? The original will stay on disk.", hit.file.name)
                             },

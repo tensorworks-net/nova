@@ -40,7 +40,7 @@ pub(crate) fn object(base: &Path, key: &str) -> Option<Vec<u8>> {
     packed::unpack(key, stored(base, key)?)
 }
 /// A preserved range as it goes to a reader that accepts these codecs.
-pub(crate) fn range(base: &Path, root: &Hash, start: u64, len: u64, accepted: u8) -> Option<Payload> {
+pub(crate) fn range(base: &Path, root: &Hash, start: u64, len: u64, accepted: u8) -> Option<(u64, Payload)> {
     if !start.is_multiple_of(RANGE_BYTES) || len == 0 || len > RANGE_BYTES {
         return None;
     }
@@ -50,10 +50,10 @@ pub(crate) fn range(base: &Path, root: &Hash, start: u64, len: u64, accepted: u8
         return None;
     }
     if codec != compression::NONE && compression::accepts(accepted, codec) {
-        return Some((codec, payload.to_vec()));
+        return Some((size, (codec, payload.to_vec())));
     }
     let proof = compression::unpack(codec, payload.to_vec(), crate::files::MAX_ENCODED).ok()?;
-    crate::files::verified(root, size, start, &proof).is_ok().then_some((compression::NONE, proof))
+    crate::files::verified(root, size, start, &proof).is_ok().then_some((size, (compression::NONE, proof)))
 }
 /// A small file that is preserved as its only range.
 pub(crate) fn small(base: &Path, root: &Hash) -> Option<Vec<u8>> {
@@ -62,20 +62,21 @@ pub(crate) fn small(base: &Path, root: &Hash) -> Option<Vec<u8>> {
     let size = u64::from_be_bytes(size.try_into().unwrap());
     (size <= RANGE_BYTES).then(|| crate::files::verified(root, size, 0, proof).ok())?
 }
-pub(crate) fn fragment(base: &Path, address: &Hash, start: u64, accepted: u8) -> Option<Payload> {
+pub(crate) fn fragment(base: &Path, address: &Hash, start: u64, accepted: u8) -> Option<(u64, Payload)> {
     if !start.is_multiple_of(RANGE_BYTES) || start >= protocol::MAX_BLOCK {
         return None;
     }
     let key = format!("p{}", hex::encode(address));
     for dir in object_dirs(base) {
         let Ok(mut f) = fs::File::open(dir.join(&key)) else { continue };
-        let Some((codec, bytes)) = packed::fragment(&mut f, start).ok()? else { continue };
+        let Some((size, (codec, bytes))) = packed::fragment(&mut f, start).ok()? else { continue };
         if compression::accepts(accepted, codec) {
-            return Some((codec, bytes));
+            return Some((size, (codec, bytes)));
         }
-        return Some((compression::NONE, compression::unpack(codec, bytes, RANGE_BYTES as usize).ok()?));
+        return Some((size, (compression::NONE, compression::unpack(codec, bytes, RANGE_BYTES as usize).ok()?)));
     }
-    Some((compression::NONE, crate::pins::lookup(base, address)?.fragment(base, start)?))
+    let pin = crate::pins::lookup(base, address)?;
+    Some((pin.size(), (compression::NONE, pin.fragment(base, start)?)))
 }
 #[cfg(test)]
 pub(crate) fn has(base: &Path, key: &str) -> bool {
@@ -498,6 +499,7 @@ impl Pool {
         for (d, n) in drives.iter_mut().zip(charged) {
             d.used = n;
         }
+        storage::charge_other_scopes(base, &mut drives)?;
         Ok(Self {
             dir,
             datasets,
@@ -962,6 +964,7 @@ impl Pass<'_> {
             self.expect_items(work.iter().rev().map(|x| &x.item));
             let mut reranked = HashSet::new();
             let mut any_fit = false;
+            let mut seeds = Vec::new();
             while let Some(x) = work.pop() {
                 self.proceed()?;
                 if self.interrupted() {
@@ -1011,6 +1014,11 @@ impl Pass<'_> {
                     }
                 }
                 if !pinned {
+                    match &x.item {
+                        Item::Range { root, size, .. } => seeds.push((hash(root)?, *size)),
+                        Item::Block { block, .. } => seeds.push((block.address()?, block.size)),
+                        Item::File { .. } => (),
+                    }
                     paths.get_mut(&x.prefix).unwrap().3.push(x.position);
                 }
                 if let Some(group) = self.group {
@@ -1029,6 +1037,7 @@ impl Pass<'_> {
                     self.checkpoint = std::time::Instant::now();
                 }
             }
+            crate::seeding::remember(self.files.base(), seeds)?;
             for (p, (_, _, coordinator, mut saved)) in paths {
                 if let Some(peer) = coordinator {
                     if !saved.is_empty() {
@@ -1321,6 +1330,9 @@ impl Nova {
         mut report: impl FnMut(&Status),
     ) -> Result<Status, String> {
         let node = self.of(id);
+        if let Some(location) = self.initial_preservation()? {
+            self.set_preservation_locations(&[location])?;
+        }
         let _lock = lock(&self.profile)?;
         let (peers, mended) = (|| self.addresses(), Default::default());
         let upkeep =
@@ -1503,7 +1515,7 @@ impl Nova {
             }
         }
         if cap < protected {
-            return Err("Limit cannot fit existing group copies and policy records. Increase it or remove a contribution first.".into());
+            return Err("Limit cannot fit existing group copies and preservation settings. Increase it or remove a contribution first.".into());
         }
         save(&settings, &n)?;
         for (base, d) in ordinary {

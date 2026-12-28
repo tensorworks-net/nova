@@ -7,6 +7,8 @@ mod bencode;
 mod blocks;
 mod bridges;
 mod compression;
+mod connection;
+pub use connection::{ConnectionSettings, ProxyPassword, ProxyType};
 mod contents;
 mod database;
 mod discovery;
@@ -41,6 +43,10 @@ mod queue;
 pub use queue::Queued;
 pub mod replication;
 mod search;
+mod seeding;
+pub use seeding::SeedingLimits;
+pub mod live;
+mod router;
 pub mod semantic;
 mod sync;
 mod throttle;
@@ -57,7 +63,7 @@ pub use contents::{Contents, MAX_READ};
 pub use discovery::{DiscoveryConfig, Peer, PeerEstimate};
 pub use distributed::{Coverage, Mode as SearchMode};
 pub use drive::drive_size;
-pub use extensions::{DownloadLocation, ExtensionState, OptionState, BITTORRENT, FORWARD, SEED, USENET};
+pub use extensions::{DownloadLocation, ExtensionState, OptionState, PeerAssistance, BITTORRENT, FORWARD, USENET};
 pub use fields::SearchField;
 pub use folder::{covers, Added, FolderFile};
 pub use hello::NAME as CONFIRMATION;
@@ -74,13 +80,15 @@ pub use search::{Hit, SearchPage};
 pub use sync::IndexUpdate;
 pub use throttle::{Bandwidth, MIN_BANDWIDTH};
 pub use torrent::{
+    activity::TorrentStatus,
     magnet::{Magnet, Torrent},
+    options::{PeerProtocol, SeedAction, TorrentSettings},
     seeder::Seeding,
     seeding::{Seeded, TORRENT_PORTS},
 };
 pub use transfers::{
-    DownloadCancel, FolderProgress, FolderTransfer, Past, PastFolder, Progress, Transfer, Turn, DOWNLOAD_CANCELLED,
-    WAITING,
+    DownloadCancel, FolderProgress, FolderTransfer, Past, PastFolder, Progress, Transfer, TransferChange,
+    TransferTarget, Turn, DOWNLOAD_CANCELLED, WAITING,
 };
 pub use url::{parse_url, parse_version_url, url, version_url};
 
@@ -301,6 +309,11 @@ impl Nova {
         Ok(())
     }
 
+    /// Connected libp2p peers that do not advertise the Nova protocol.
+    pub fn other_libp2p_peers(&self) -> usize {
+        self.network.as_ref().map_or(0, |n| n.discovery.other_libp2p_peers())
+    }
+
     /// Estimates must never affect placement or routing.
     pub fn peer_estimate(&self) -> Option<PeerEstimate> {
         let d = &self.network.as_ref()?.discovery;
@@ -404,15 +417,34 @@ impl Nova {
         let node = self.of(id);
         let _lock = write_lock(&node.dir)?;
         let path = local_index(&node.dir, id)?;
-        fs::remove_file(path).map_err(|e| e.to_string())?;
+        node.remove_listing(&path, None)?;
         let _ = fs::remove_file(index::published_file(&node.dir, id));
         Ok(())
+    }
+
+    fn remove_listing(&self, path: &Path, file: Option<u64>) -> Result<(), String> {
+        let seeds = self.unlisted_seeds(path, file)?;
+        let remove = || match file {
+            Some(id) => index::remove_file(path, id),
+            None => fs::remove_file(path).map_err(|e| e.to_string()),
+        };
+        if seeds.is_empty() {
+            return remove();
+        }
+        // If removing the listing fails, roll back the seed changes. Never delete the stored contents here.
+        let mut db = torrent::ledger::open(&self.profile)?;
+        let tx = db.transaction().map_err(protocol::err)?;
+        for hash in seeds {
+            torrent::ledger::retire_in(&tx, &hash)?;
+        }
+        remove()?;
+        tx.commit().map_err(protocol::err)
     }
 
     pub fn remove_file(&self, id: &str, file_id: u64) -> Result<(), String> {
         let node = self.of(id);
         let _lock = write_lock(&node.dir)?;
-        index::remove_file(&local_index(&node.dir, id)?, file_id)
+        node.remove_listing(&local_index(&node.dir, id)?, Some(file_id))
     }
 
     pub fn remove_selected(&self, hit: &Hit) -> Result<(), String> {
@@ -420,9 +452,9 @@ impl Nova {
         let _lock = write_lock(&node.dir)?;
         let path = local_index(&node.dir, &hit.index_id)?;
         if self.file(&hit.index_id, hit.file.id)?.file != hit.file {
-            return Err("The index changed. Refresh and select the file again.".into());
+            return Err("The index changed. Select the file again.".into());
         }
-        index::remove_file(&path, hit.file.id)
+        node.remove_listing(&path, Some(hit.file.id))
     }
 
     /// Add files, and folders as single entries.
@@ -500,6 +532,16 @@ impl Nova {
         fields: &serde_json::Map<String, serde_json::Value>,
         mut added: Added,
     ) -> Result<Added, String> {
+        seeding::remember(
+            &self.dir,
+            rows.iter()
+                .flat_map(|(entry, members)| {
+                    entry.root.map(|root| (root, entry.size)).into_iter().chain(
+                        members.iter().filter_map(|m| Some((m.root.as_deref()?.as_slice().try_into().ok()?, m.size))),
+                    )
+                })
+                .filter(|(root, _)| self.files.has(root)),
+        )?;
         let mut new = Vec::new();
         for (mut entry, files) in rows {
             if !files.is_empty() || (entry.root.is_none() && entry.source.as_ref().is_some_and(|s| s.is_folder())) {

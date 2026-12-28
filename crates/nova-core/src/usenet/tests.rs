@@ -62,7 +62,16 @@ fn only_verified_content_reaches_native_storage() {
     assert_eq!(fs::read(&path).unwrap(), b"abcdef");
     fs::remove_file(&path).unwrap();
     let restore = |expected: &Hash, map: &[u8], feed: Feed| {
-        node.restore_articles(expected, 6, map, None, &DownloadCancel::new(), &mut |_| {}, || Ok(feed))
+        node.restore_articles(
+            expected,
+            6,
+            map,
+            None,
+            node.files.object(expected).with_extension("usenet"),
+            &DownloadCancel::new(),
+            &mut |_| {},
+            || Ok(feed),
+        )
     };
     assert!(restore(&root, &map, Feed(b"abcdeg")).is_err());
     assert!(!node.files.has(&root));

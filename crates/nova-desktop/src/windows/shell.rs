@@ -77,12 +77,12 @@ pub(super) struct Tray {
     pub taskbar_created: u32,
     hwnd: HWND,
     icon: HICON,
-    peers: Cell<Option<usize>>,
+    network: Cell<Option<NetworkStatus>>,
 }
 
 impl Tray {
     pub unsafe fn new(hwnd: HWND, icon: HICON) -> Self {
-        Self { taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")), hwnd, icon, peers: Cell::new(None) }
+        Self { taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")), hwnd, icon, network: Cell::new(None) }
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -94,11 +94,7 @@ impl Tray {
         data.uCallbackMessage = CALLBACK;
         data.hIcon = self.icon;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        let tip = match self.peers.get() {
-            None => "Nova".to_owned(),
-            Some(1) => "Nova · 1 peer online".to_owned(),
-            Some(n) => format!("Nova · {n} peers online"),
-        };
+        let tip = self.network.get().unwrap_or_default().tooltip();
         for (dst, src) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
@@ -115,8 +111,8 @@ impl Tray {
         ready
     }
 
-    pub unsafe fn update(&self, peers: usize) {
-        if self.peers.replace(Some(peers)) != Some(peers) {
+    pub unsafe fn update(&self, network: NetworkStatus) {
+        if self.network.replace(Some(network)) != Some(network) {
             self.install();
         }
     }

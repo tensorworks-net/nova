@@ -9,7 +9,7 @@ use crate::{
     bridges::Provider,
     entry::{Source, TorrentSource},
     files::FileStore,
-    merkle, DownloadCancel, Hit, Nova, Turn, BITTORRENT, SEED,
+    merkle, DownloadCancel, Hit, Nova, Turn, BITTORRENT,
 };
 use sha1::{Digest, Sha1};
 use std::{
@@ -111,6 +111,34 @@ fn stored(node: &Nova) -> u64 {
 }
 
 #[test]
+fn a_standalone_torrent_folder_survives_restart_without_an_index_or_original_torrent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let files = [("one.bin".into(), bytes(1, 50_000)), ("more/two.bin".into(), bytes(2, 42_000))];
+    let origin = origin(root, &files, 16384);
+    let profile = root.join("standalone");
+    let out = root.join("out");
+    let reader = node(&profile, vec![origin.peer]);
+    let torrent = reader.read_torrent(&origin.torrent).unwrap();
+    let hit = reader.torrent_download(&torrent).unwrap();
+    reader.enqueue(&hit, &[], Some(&out), String::new());
+    drop(reader);
+    fs::remove_file(&origin.torrent).unwrap();
+    let reader = node(&profile, vec![origin.peer]);
+    let item = reader.queued().unwrap().pop().unwrap();
+    assert!(item.resumed && item.hit.is_standalone_torrent());
+    assert_eq!(reader.folder_files(&item.hit).unwrap().len(), 2);
+    let paths = reader.download(&item.hit, &[], item.folder.as_deref(), |_| {}).unwrap();
+    assert_eq!(paths.len(), 2);
+    for (path, data) in files {
+        assert_eq!(fs::read(out.join("shared").join(path)).unwrap(), data);
+    }
+    assert!(reader.indexes().unwrap().is_empty());
+    assert_eq!(reader.download_paths(&[hit]).unwrap(), [Some(out.join("shared"))]);
+    origin.rt.block_on(origin.bridge.stop());
+}
+
+#[test]
 fn files_of_a_torrent_arrive_together_and_are_seeded_after_a_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -140,11 +168,14 @@ fn files_of_a_torrent_arrive_together_and_are_seeded_after_a_restart() {
     for (path, data) in &files {
         assert!(fs::read(out.join("shared").join(path)).unwrap() == *data, "{path}");
     }
+    for dir in [out.join("shared"), out.join("shared/small")] {
+        assert!(!fs::read_dir(dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "nova-part")));
+    }
     assert!(together > 0, "files came one by one");
     assert!(last > 0);
-    // One copy in the store, one in the downloads folder, and none for the client.
+    // Only the download holds payload bytes.
     assert!(!first.join(TORRENTS_DIR).join(hit.file.fields["infohash"].as_str().unwrap()).exists());
-    let info = stored(&reader) - total as u64;
+    let info = stored(&reader);
     assert!(info < 20_000, "{info} bytes besides the files");
     drop(reader);
     origin.rt.block_on(origin.bridge.stop());
@@ -170,20 +201,20 @@ fn files_of_a_torrent_arrive_together_and_are_seeded_after_a_restart() {
     assert!(uploaded >= total as u64, "{uploaded} of {total}");
 
     // Settings apply at once, also those of another process.
-    seeder.set_option(BITTORRENT, SEED, false).unwrap();
+    seeder.set_extension(BITTORRENT, false).unwrap();
     until("still seeding", || seeder.seeding().is_empty());
     assert!(!seeder.are_seeded(std::slice::from_ref(&hit)).unwrap()[0] && seeder.seeded().unwrap().len() == 1);
-    seeder.set_option(BITTORRENT, SEED, true).unwrap();
+    seeder.set_extension(BITTORRENT, true).unwrap();
     until("not seeding again", || !seeder.seeding().is_empty());
 
     // Ending it frees the space, and the downloads stay.
     let member = seeder.folder_files(&hit).unwrap().into_iter().find(|f| f.path == "big.bin").unwrap();
     let one = Hit { file: hit.file.member(&member), ..hit.clone() };
     assert!(seeder.contents(&one, None).unwrap().read(0, 1000).unwrap() == files[40].1[..1000]);
-    assert_eq!(seeder.stop_seeding(&one).unwrap(), 6_000_000);
-    until("the file is still seeded", || seeder.seeding()[0].size == total as u64 - 6_000_000);
+    assert_eq!(seeder.stop_seeding(&one).unwrap(), 0);
+    until("the file is still seeded", || seeder.seeding().first().is_some_and(|s| s.size == total as u64 - 6_000_000));
     assert_eq!(seeder.are_seeded(&[one.clone(), hit.clone()]).unwrap(), [false, true]);
-    assert_eq!(seeder.stop_seeding(&hit).unwrap(), total as u64 - 6_000_000);
+    assert_eq!(seeder.stop_seeding(&hit).unwrap(), 0);
     until("still seeding", || seeder.seeding().is_empty());
     assert_eq!(stored(&seeder), info);
     assert_eq!(fs::read(out.join("shared/big.bin")).unwrap().len(), 6_000_000);
@@ -305,7 +336,11 @@ fn an_interrupted_torrent_goes_on_where_it_stopped() {
     // A fast computer has all of it by the first look.
     if let Err(error) = result {
         assert_eq!(error, crate::DOWNLOAD_CANCELLED);
-        assert!(dir.join(TORRENTS_DIR).join(hit.file.fields["infohash"].as_str().unwrap()).exists());
+        assert!(fs::read_dir(out.join("shared")).unwrap().flatten().any(|f| f
+            .path()
+            .extension()
+            .is_some_and(|e| e == "nova-part")
+            && f.metadata().unwrap().len() > 0));
     }
     drop(reader);
     let reader = node(&dir, vec![origin.peer]);
@@ -362,7 +397,7 @@ fn v2_seed(dir: &Path, numbers: &[usize]) -> (FileStore, TorrentSource, Layout) 
         let data: Vec<u8> =
             (0..(end - start) as usize).map(|i| ((i * 101 + i / 256 + i / 65536 * 13) % 251) as u8).collect();
         let (root, size) = store.import_bytes(&data).unwrap();
-        ledger::hold(dir, &source, n as u64, &root, size, true).unwrap();
+        ledger::hold(dir, &source, n as u64, &root, size).unwrap();
     }
     (store, source, layout)
 }
@@ -509,4 +544,307 @@ fn private_torrents_keep_their_trackers_here_and_are_not_published() {
     fs::write(&path, torrent(false, &["https://other.example/?passkey=1"])).unwrap();
     assert_eq!(add(&node, &path).file.id, open.file.id);
     assert_eq!(ledger::with_trackers(node.directory(), &source(&open)).trackers.len(), 3);
+    // Re-importing also picks up new public trackers without duplicating old ones.
+    let extra = "https://second.example/announce";
+    fs::write(&path, torrent(false, &[extra, "udp://open.example:1"])).unwrap();
+    let again = add(&node, &path);
+    assert_eq!(again.file.id, open.file.id);
+    assert_eq!(source(&again).trackers, source(&open).trackers);
+    let merged = ledger::with_trackers(node.directory(), &source(&again));
+    assert_eq!(merged.trackers.len(), 4);
+    assert!(merged.trackers.iter().any(|url| url == extra));
+}
+
+#[test]
+fn deleting_a_transfer_withdraws_only_its_saved_members_even_after_restart() {
+    use crate::TransferChange;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let profile = root.join("profile");
+    let out = root.join("out");
+    let data = root.join("album");
+    fs::create_dir(&data).unwrap();
+    for name in ["a", "b"] {
+        fs::write(data.join(name), bytes(1, 262144)).unwrap();
+    }
+    let torrent = crate::Torrent::create(&data, &root.join("album.torrent"), &[], false).unwrap();
+    let first = node(&profile, vec![]);
+    let hit = first.torrent_download(&torrent).unwrap();
+    first.seed_existing(&hit, &data).unwrap();
+    first.download(&hit, &["a".into()], Some(&out), |_| {}).unwrap();
+    drop(first);
+    let reader = node(&profile, vec![]);
+    let target = reader.transfer_at(&out.join("album")).unwrap();
+    let saved = out.join("album/a");
+    let before = stored(&reader);
+    fs::write(&saved, "edited").unwrap();
+    assert!(reader.change_transfer(&target, &TransferChange::Delete { files: true }).is_err());
+    assert_eq!(reader.seeded().unwrap()[0].files, 2);
+    reader.change_transfer(&target, &TransferChange::Delete { files: false }).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), b"edited");
+    assert_eq!(reader.seeded().unwrap()[0].files, 1);
+    assert_eq!(stored(&reader), before);
+    reader.download(&hit, &["b".into()], Some(&out), |_| {}).unwrap();
+    assert_eq!(fs::read(out.join("album/b")).unwrap(), bytes(1, 262144));
+    reader.keep_seeding();
+    until("not seeding", || !reader.seeding().is_empty());
+    let target = reader.transfer_at(&out.join("album")).unwrap();
+    reader.change_transfer(&target, &TransferChange::Delete { files: true }).unwrap();
+    assert!(!out.join("album/b").exists() && saved.exists());
+    assert_eq!(stored(&reader), before);
+    assert!(reader.seeding().is_empty() && reader.seeded().unwrap().is_empty());
+    assert!(node(&profile, vec![]).seeded().unwrap().is_empty());
+    assert!(data.join("b").exists());
+}
+
+#[test]
+fn creation_and_local_seeding_verify_boundaries_before_enrollment() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let folder = dir.join("bundle");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let first = bytes(0, 200_000);
+    let last = bytes(1, 80_000);
+    fs::write(folder.join("sub/end"), &last).unwrap();
+    fs::write(folder.join("a"), &first).unwrap();
+    fs::write(folder.join("empty"), []).unwrap();
+    let output = dir.join("bundle.torrent");
+    let tracker = "https://example.org/announce?passkey=secret".to_string();
+    let torrent = crate::Torrent::create(&folder, &output, std::slice::from_ref(&tracker), true).unwrap();
+    assert!(torrent.folder);
+    let raw = fs::read(&output).unwrap();
+    let parsed = bencode::parse_torrent(&raw).unwrap();
+    assert!(parsed.private);
+    assert_eq!(parsed.trackers, [tracker]);
+    assert_eq!(parsed.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a", "empty", "sub/end"]);
+    let expected: Vec<_> = [first.clone(), last.clone()].concat().chunks(262144).flat_map(Sha1::digest).collect();
+    assert!(matches!(parsed.pieces,bencode::PieceHashes::Sha1(ref got) if *got==expected));
+    assert!(crate::Torrent::create(&folder, &output, &[], false).is_err());
+    assert_eq!(fs::read(&output).unwrap(), raw);
+
+    let n = node(&dir.join("profile"), vec![]);
+    let hit = add(&n, &output);
+    assert_eq!(n.torrent_status(&hit).unwrap().unwrap().trackers, ["https://example.org"]);
+    let before = stored(&n);
+    fs::write(folder.join("sub/end"), bytes(2, last.len())).unwrap();
+    assert!(n.seed_existing(&hit, &folder).unwrap_err().contains("verification"));
+    assert!(n.seeded().unwrap().is_empty());
+    assert_eq!(stored(&n), before);
+    fs::write(folder.join("sub/end"), &last).unwrap();
+    n.seed_existing(&hit, &folder).unwrap();
+    n.seed_existing(&hit, &folder).unwrap();
+    let seeded = n.seeded().unwrap();
+    assert_eq!((seeded.len(), seeded[0].size, seeded[0].files), (1, 280000, 3));
+    assert_eq!(stored(&n), before);
+    let out = dir.join("out");
+    n.download(&hit, &[], Some(&out), |_| {}).unwrap();
+    assert_eq!(fs::read(out.join("bundle/sub/end")).unwrap(), last);
+    assert_eq!(fs::read(out.join("bundle/a")).unwrap(), first);
+}
+
+#[test]
+fn removing_the_last_own_listing_retires_a_seed_even_while_the_bridge_is_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("profile");
+    let data = tmp.path().join("sample.txt");
+    let output = tmp.path().join("sample.torrent");
+    fs::write(&data, "original data").unwrap();
+    crate::Torrent::create(&data, &output, &[], false).unwrap();
+    let n = node(&base, vec![]);
+    let first = add(&n, &output);
+    n.seed_existing(&first, &data).unwrap();
+    let second = n.create_index("Second").unwrap().id;
+    let (other, _) = n.add_torrent(&second, &n.read_torrent(&output).unwrap()).unwrap();
+    n.remove_selected(&first).unwrap();
+    assert_eq!(n.seeded().unwrap().len(), 1);
+    assert!(n.remove_selected(&first).is_err());
+    n.set_extension(BITTORRENT, false).unwrap();
+    n.remove_file(&second, other.file.id).unwrap();
+    assert!(n.seeded().unwrap().is_empty());
+    drop(n);
+    let n = node(&base, vec![]);
+    assert!(n.seeded().unwrap().is_empty());
+    let hit = add(&n, &output);
+    n.seed_existing(&hit, &data).unwrap();
+    assert_eq!(n.seeded().unwrap().len(), 1);
+    n.delete_index(&hit.index_id).unwrap();
+    assert!(n.seeded().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(data).unwrap(), "original data");
+}
+
+#[test]
+fn seeded_counters_survive_restart_and_each_limit_can_pause_without_deleting() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("some.data");
+    fs::write(&path, bytes(0, 16384)).unwrap();
+    let output = dir.join("one.torrent");
+    let torrent = crate::Torrent::create(&path, &output, &[], false).unwrap();
+    let base = dir.join("node");
+    let n = node(&base, vec![]);
+    let hit = add(&n, &output);
+    n.seed_existing(&hit, &path).unwrap();
+    let mut options = n.torrent_settings().unwrap();
+    options.seed_ratio = 1.;
+    n.set_torrent_settings(options.clone()).unwrap();
+    n.keep_seeding();
+    until("start", || !n.seeding().is_empty());
+    let port = n.bridge.seeder.lock().unwrap().as_ref().unwrap().port();
+    let other = node(&dir.join("other"), vec![local(port)]);
+    let copy = add(&other, &output);
+    other.download(&copy, &[], Some(&dir.join("out")), |_| {}).unwrap();
+    until("ratio limit", || n.seeding().is_empty());
+    let s = n.torrent_status(&hit).unwrap().unwrap();
+    assert_eq!((s.state, s.ratio, s.time_left_seconds), ("Limit reached", 1., Some(0)));
+    drop(n);
+    let n = node(&base, vec![]);
+    assert!(n.seeded().unwrap()[0].activity.limit_reached);
+    options.seed_ratio = 0.;
+    options.seed_minutes = 1;
+    n.set_torrent_settings(options.clone()).unwrap();
+    let elapsed = n.torrent_status(&hit).unwrap().unwrap().seeded_seconds;
+    let db = super::activity::open(&base).unwrap();
+    // Account for a previous run, leaving at most one second of the time budget.
+    super::activity::seed(&db, &torrent.infohash, 0, 59000 - elapsed * 1000, None).unwrap();
+    n.keep_seeding();
+    until("time limit", || n.seeded().unwrap()[0].activity.limit_reached);
+    assert!(n.seeding().is_empty());
+    options.seed_minutes = 0;
+    n.set_torrent_settings(options.clone()).unwrap();
+    until("resume", || !n.seeding().is_empty());
+    assert_eq!(n.seeded().unwrap()[0].activity.uploaded, 16384);
+    assert!(path.is_file());
+}
+
+#[test]
+fn existing_v2_data_is_verified_including_short_final_pieces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let n = node(&dir.join("node"), vec![]);
+    let torrent = dir.join("data.torrent");
+    fs::write(&torrent, V2).unwrap();
+    let hit = add(&n, &torrent);
+    let folder = dir.join("data");
+    for f in bencode::parse_torrent(V2).unwrap().files {
+        let path = folder.join(f.path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let data: Vec<_> = (0..f.length).map(|i| ((i * 101 + i / 256 + i / 65536 * 13) % 251) as u8).collect();
+        fs::write(path, data).unwrap();
+    }
+    n.seed_existing(&hit, &folder).unwrap();
+    assert_eq!(n.seeded().unwrap()[0].size, hit.file.size);
+}
+
+#[test]
+fn unsafe_torrent_paths_and_creation_inputs_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let folder = base.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let output = base.join("test.torrent");
+    assert!(crate::Torrent::create(&folder, &output, &[], false).is_err());
+    fs::write(base.join("outside"), b"x").unwrap();
+    let n = node(&base.join("node"), vec![]);
+    fs::write(&output, metainfo(&[("../outside".into(), vec![b'x'])], 16384)).unwrap();
+    let index = n.create_index("local").unwrap();
+    if let Ok((hit, _)) = n.add_torrent(&index.id, &n.read_torrent(&output).unwrap()) {
+        assert!(n.seed_existing(&hit, &folder).is_err());
+    }
+    assert!(n.seeded().unwrap().is_empty());
+    let file = base.join("outside");
+    let invalid = base.join("invalid.torrent");
+    assert!(crate::Torrent::create(&file, &invalid, &[], true).is_err());
+    assert!(crate::Torrent::create(&file, &invalid, &["file:///tmp/invalid".into()], false).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&file, folder.join("link")).unwrap();
+        assert!(crate::Torrent::create(&folder, &invalid, &[], false).is_err());
+        fs::write(&output, metainfo(&[("link".into(), vec![b'x'])], 16384)).unwrap();
+        let hit = add(&n, &output);
+        assert!(n.seed_existing(&hit, &folder).is_err());
+    }
+}
+
+#[test]
+fn active_preview_seeks_verified_pieces_and_partials_move_with_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = bytes(47, 24 * 1024 * 1024);
+    let origin = origin(root, &[("movie.mkv".into(), file.clone())], 65536);
+    let sender = origin.rt.block_on(origin.bridge.session()).unwrap();
+    sender.ratelimits.set_upload_bps(std::num::NonZeroU32::new(1_500_000));
+    let dir = root.join("profile");
+    let reader = node(&dir, vec![origin.peer]);
+    let hit = add(&reader, &origin.torrent);
+    let member = reader.folder_files(&hit).unwrap().remove(0);
+    let old = root.join("old");
+    let volume = std::env::var_os("NOVA_TEST_SECOND_VOLUME").map(|dir| tempfile::tempdir_in(dir).unwrap());
+    let new = volume.as_ref().map_or(root, |d| d.path()).join("new");
+    fs::create_dir_all(new.join("shared")).unwrap();
+    fs::write(new.join("shared/movie.mkv"), b"unrelated").unwrap();
+    let item = reader.enqueue(&hit, &[], Some(&old), String::new());
+    let cancel = DownloadCancel::new();
+    let choose = |_: &[crate::FileEntry], _: &BTreeSet<usize>| Ok(Turn::new(0, cancel.child_token()));
+    let mut checked = false;
+    let result = reader.download_queued(
+        &item,
+        &cancel,
+        choose,
+        |progress| {
+            if checked || progress.done == 0 || progress.via != "BitTorrent" {
+                return;
+            }
+            let preview = reader.contents(&hit, Some(&member)).unwrap();
+            let session = reader.bridge.session.try_lock().unwrap().clone().unwrap();
+            let id = session.with_torrents(|t| t.next().unwrap().0);
+            let api = librqbit::Api::new(session, None);
+            let have = || api.api_dump_haves(librqbit::api::TorrentIdOrHash::Id(id)).unwrap().0;
+            let bits = have();
+            let missing = (80..300).rev().find(|i| !bits[*i] && !bits[*i + 1]).unwrap();
+            for offset in [0, missing * 65536 + 2048, 4096, file.len() - 8192] {
+                let now = Instant::now();
+                let read = preview.read(offset as u64, 8192).unwrap();
+                assert!(read == file[offset..offset + 8192]);
+                eprintln!("Preview offset {offset} in {:?}", now.elapsed());
+            }
+            assert!(have()[missing] && have().count_ones() < bits.len());
+            preview.close();
+            checked = true;
+            cancel.cancel();
+        },
+        |_, _| {},
+    );
+    assert_eq!(result.unwrap_err(), crate::DOWNLOAD_CANCELLED);
+    assert!(checked);
+    let part = fs::read_dir(old.join("shared"))
+        .unwrap()
+        .flatten()
+        .find(|f| f.path().extension().is_some_and(|x| x == "nova-part"))
+        .unwrap()
+        .path();
+    let target = crate::TransferTarget::Queued(item.id);
+    let dest = new.join("shared").join(part.file_name().unwrap());
+    // With no running swarm, reverify a saved piece from the partial.
+    let paused = reader.contents(&hit, Some(&member)).unwrap();
+    assert!(paused.read(0, 8192).unwrap() == file[..8192]);
+    paused.close();
+    let change = crate::TransferChange::SetLocation(new.clone());
+    fs::write(&dest, b"collision").unwrap();
+    assert!(reader.change_transfer(&target, &change).is_err());
+    assert!(part.exists() && fs::read(&dest).unwrap() == b"collision");
+    fs::remove_file(&dest).unwrap();
+    reader.change_transfer(&target, &change).unwrap();
+    assert!(!part.exists() && dest.exists());
+    drop(reader);
+    sender.ratelimits.set_upload_bps(None);
+    let reader = node(&dir, vec![origin.peer]);
+    let resumed = reader.queued().unwrap().remove(0);
+    assert_eq!(resumed.folder.as_ref(), Some(&new));
+    let cancel = DownloadCancel::new();
+    let paths = reader
+        .download_queued(&resumed, &cancel, |_, _| Ok(Turn::new(0, cancel.child_token())), |_| {}, |_, _| {})
+        .unwrap();
+    assert!(!dest.exists());
+    assert!(fs::read(&paths[0]).unwrap() == file);
+    assert_eq!(fs::read(new.join("shared/movie.mkv")).unwrap(), b"unrelated");
 }

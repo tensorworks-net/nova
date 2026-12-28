@@ -79,11 +79,6 @@ impl Pane {
         let shown = Rc::<RefCell<View>>::default();
         let tint = Tint::watch(&lines.tree);
         lines.tree.set_fixed_height_mode(true);
-        let (list, view_of) = (Rc::downgrade(&lines), shown.clone());
-        cell_tips(&lines.tree, move |model, iter, col| {
-            let (i, view) = (list.upgrade()?.place(model, iter)?, view_of.borrow());
-            Some(view.cell(view.lines.get(i)?, col).into_owned())
-        });
         lines.frame.set_shadow_type(gtk::ShadowType::In);
         area.pack_start(&lines.frame, true, true, 0);
 

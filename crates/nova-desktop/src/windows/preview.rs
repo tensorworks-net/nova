@@ -84,6 +84,8 @@ pub(super) struct Preview {
     fonts: Cell<[HFONT; 3]>,
     gate: OnceCell<Gate>,
     engine: RefCell<Option<ICoreWebView2Environment>>,
+    /// Each running Nova has a different proxy, so it needs its own WebView2 browser.
+    browser_slot: Cell<u8>,
     /// The page in view, and the one that loads behind it until it has something to show.
     page: RefCell<Option<Page>>,
     next: RefCell<Option<Page>>,
@@ -108,6 +110,8 @@ pub(super) struct Preview {
     /// The window of a page that fills the screen.
     screen: Cell<HWND>,
     me: Weak<Preview>,
+    // Drop after the engine and controllers have released their files.
+    browser_data: OnceCell<tempfile::TempDir>,
 }
 
 fn handle(hwnd: HWND) -> Handle {
@@ -161,6 +165,7 @@ impl Preview {
             fonts: Cell::new([null_mut(); 3]),
             gate: OnceCell::new(),
             engine: RefCell::default(),
+            browser_slot: Cell::new(0),
             page: RefCell::default(),
             next: RefCell::default(),
             spare: RefCell::default(),
@@ -178,6 +183,7 @@ impl Preview {
             growing: Cell::new(false),
             screen: Cell::new(null_mut()),
             me: me.clone(),
+            browser_data: OnceCell::new(),
         });
         for hwnd in [panel, place] {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&preview) as isize);
@@ -208,6 +214,7 @@ impl Preview {
         }
     }
 
+    /// The main window width in logical units and the exact bottom edge in pixels.
     pub unsafe fn place(&self, window: i32, height: i32) {
         if self.open.get() {
             let mut client = RECT::default();
@@ -216,6 +223,12 @@ impl Preview {
             if self.growing.get() {
                 // Before the rest of the window, which takes longer.
                 RedrawWindow(self.panel, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            } else {
+                // Keep the heading in step with the toolbar without forcing
+                // a recursive redraw of the browser below it.
+                UpdateWindow(self.panel);
+                UpdateWindow(self.close);
+                UpdateWindow(self.options);
             }
         }
     }
@@ -223,23 +236,53 @@ impl Preview {
     /// `right` is the edge of the window, and `aside` how far to the right of its place the section is.
     unsafe fn arrange(&self, window: i32, height: i32, right: i32, aside: i32) {
         let (s, w) = (self.scale.get(), crate::layout::preview(self.width.get(), window));
-        let to = |hwnd, r: RECT| {
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
-            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
-        };
-        let bounds = s.rect(window - w, 0, w, height);
-        // Rounding must not leave a gap at the edge of the window.
-        to(self.panel, RECT { left: bounds.left + aside, right: right + aside, ..bounds });
-        to(self.close, s.rect(w - GUTTER - BUTTON, 12, BUTTON, 25));
-        to(self.options, s.rect(w - GUTTER - 2 * BUTTON - 4, 12, BUTTON, 25));
-        let page =
-            RECT { left: s.px(1), top: s.px(HEAD), right: right - bounds.left, bottom: bounds.bottom - bounds.top };
-        to(self.place, page);
-        InvalidateRect(self.panel, null(), 0);
-        for page in [&self.page, &self.next] {
-            if let Some(page) = &*page.borrow() {
-                self.fit(page);
+        let left = s.px(window - w);
+        // Anchor both right edges to the actual pixel boundary, including at fractional DPI.
+        let panel = RECT { left: left + aside, top: 0, right: right + aside, bottom: height };
+        let place = RECT { left: s.px(1), top: s.px(HEAD), right: right - left, bottom: height };
+        let mut previous = RECT::default();
+        GetWindowRect(self.panel, &mut previous);
+        MapWindowPoints(null_mut(), self.parent, (&mut previous as *mut RECT).cast(), 2);
+        let heading_changed = previous.left != panel.left || previous.right != panel.right;
+        let mut old = RECT::default();
+        GetClientRect(self.place, &mut old);
+        let size = (place.right - place.left, place.bottom - place.top);
+        let changed = (old.right, old.bottom) != size;
+        let fit = || {
+            for slot in [&self.page, &self.next] {
+                if let Some(page) = &*slot.borrow() {
+                    self.fit_to(page, size);
+                }
             }
+        };
+        // Expand the browser behind the old clip before exposing the new strip.
+        // When shrinking, clip first so no empty part of the host is ever shown.
+        let expanding = size.0 > old.right || size.1 > old.bottom;
+        if expanding {
+            fit();
+        }
+        let mut children = Layout { parent: self.panel, changes: Vec::with_capacity(3) };
+        children.place(self.close, Some(s.rect(w - GUTTER - BUTTON, 12, BUTTON, 25)));
+        children.place(self.options, Some(s.rect(w - GUTTER - 2 * BUTTON - 4, 12, BUTTON, 25)));
+        children.place(self.place, Some(place));
+        children.apply(true);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW;
+        SetWindowPos(self.panel, null_mut(), panel.left, 0, panel.right - panel.left, panel.bottom, flags);
+        if changed && !expanding {
+            fit();
+        }
+        // Only the heading and the divider belong to Nova. WebView2 presents
+        // its own frames and needs no recursive invalidation.
+        let head = RECT { left: 0, top: 0, right: place.right, bottom: place.top };
+        if heading_changed {
+            RedrawWindow(self.panel, &head, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        let top = if heading_changed { place.top } else { previous.bottom };
+        if top < place.bottom {
+            InvalidateRect(self.panel, &RECT { top, right: place.left, bottom: place.bottom, ..head }, 0);
+        }
+        if self.page.borrow().is_none() {
+            InvalidateRect(self.place, null(), 0);
         }
     }
 
@@ -247,12 +290,28 @@ impl Preview {
     unsafe fn fit(&self, page: &Page) {
         let mut r = RECT::default();
         GetClientRect(self.place, &mut r);
-        SetWindowPos(page.host, null_mut(), 0, 0, r.right, r.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+        self.fit_to(page, (r.right, r.bottom));
+    }
+
+    unsafe fn fit_to(&self, page: &Page, (width, height): (i32, i32)) {
         let screen = self.screen.get();
+        let mut r = Area { left: 0, top: 0, right: width, bottom: height };
         if !screen.is_null() && self.is_in_view(page.id) {
-            GetClientRect(screen, &mut r);
+            let mut monitor = RECT::default();
+            GetClientRect(screen, &mut monitor);
+            r.right = monitor.right;
+            r.bottom = monitor.bottom;
         }
-        let _ = page.controller.SetBounds(Area { left: 0, top: 0, right: r.right, bottom: r.bottom });
+        let _ = page.controller.SetBounds(r);
+        SetWindowPos(
+            page.host,
+            null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOREDRAW,
+        );
     }
 
     /// A page or its web view is on its way.
@@ -297,7 +356,9 @@ impl Preview {
     /// Whether the width changed.
     pub fn drag(&self, window: i32, x: i32) -> bool {
         let Some(grab) = self.grab.get() else { return false };
-        let width = crate::layout::preview(window - (x - grab) * 96 / self.scale.get().0, window);
+        let dpi = self.scale.get().0;
+        let edge = ((x - grab) * 96 + dpi / 2) / dpi;
+        let width = crate::layout::preview(window - edge, window);
         self.width.replace(width) != width
     }
 
@@ -317,7 +378,7 @@ impl Preview {
             let right = client.right + self.growth().map_or(0, |(_, grown)| grown.more);
             let window = right * 96 / s.0;
             let width = right - s.px(window - crate::layout::preview(self.width.get(), window));
-            self.arrange(window, client.bottom * 96 / s.0 - 22, right, client.right + width - right);
+            self.arrange(window, client.bottom - s.px(22), right, client.right + width - right);
             ShowWindow(self.panel, SW_SHOWNA);
         }
         self.start(session);
@@ -584,7 +645,8 @@ impl Preview {
         self.making.set(Some(id));
         let me = self.me.clone();
         let current = move || me.upgrade().filter(|p| p.making.get() == Some(id));
-        if let Some(engine) = self.engine.borrow().clone() {
+        let engine = self.engine.borrow().clone();
+        if let Some(engine) = engine {
             return self.create(&engine, current, id);
         }
         // The engine needs COM for as long as this thread runs. Asking again does no harm.
@@ -599,7 +661,27 @@ impl Preview {
         // Reports about crashes stay on this device.
         options.set_is_custom_crash_reporting_enabled(true);
         let options: ICoreWebView2EnvironmentOptions = options.into();
-        let folder = self.profile.get().map_or_else(std::env::temp_dir, |p| p.clone()).join("webview");
+        // WebView2 also writes browser caches for InPrivate controllers.
+        // Keep those temporary files out of the catalog and settings folder.
+        if self.browser_data.get().is_none() {
+            match tempfile::Builder::new().prefix("nova-webview-").tempdir() {
+                Ok(dir) => {
+                    let _ = self.browser_data.set(dir);
+                }
+                Err(error) => {
+                    self.making.set(None);
+                    if self.wanted.take().is_some() {
+                        self.say(&format!("Cannot create the preview folder. {error}"));
+                    }
+                    return;
+                }
+            }
+        }
+        let root = self.browser_data.get().unwrap().path();
+        let folder = match self.browser_slot.get() {
+            0 => root.join("webview"),
+            slot => root.join(format!("webview-{slot}")),
+        };
         let made = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, engine| {
             let Some(this) = current() else { return Ok(()) };
             match result.and(engine.ok_or_else(windows::core::Error::empty)) {
@@ -607,14 +689,33 @@ impl Preview {
                     this.engine.replace(Some(engine.clone()));
                     this.create(&engine, current, id);
                 }
-                Err(error) => this.not_made(&error),
+                Err(error) => this.startup_failed(&error),
             }
             Ok(())
         }));
         let folder = HSTRING::from(folder.as_os_str());
         if let Err(error) = CreateCoreWebView2EnvironmentWithOptions(Text::null(), &folder, &options, &made) {
-            self.not_made(&error);
+            self.startup_failed(&error);
         }
+    }
+
+    unsafe fn startup_failed(&self, error: &windows::core::Error) {
+        // A previous engine may still own the folder. Keep the pending
+        // session and retry outside the COM callback.
+        let slot = self.browser_slot.get();
+        if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_STATE)
+            && self.page.borrow().is_none()
+            && self.next.borrow().is_none()
+            && slot < 7
+        {
+            self.making.set(None);
+            self.engine.take();
+            self.browser_slot.set(slot + 1);
+            if SetTimer(self.panel, WARM, 1, None) != 0 {
+                return;
+            }
+        }
+        self.not_made(error);
     }
 
     unsafe fn not_made(&self, error: &windows::core::Error) {
@@ -644,9 +745,17 @@ impl Preview {
                 DestroyWindow(host);
                 return Ok(());
             };
-            if let Err(error) = made.and_then(|controller| this.set_up(controller, host, id, current)) {
-                DestroyWindow(host);
-                this.not_made(&error);
+            match made {
+                Err(error) => {
+                    DestroyWindow(host);
+                    this.startup_failed(&error);
+                }
+                Ok(controller) => {
+                    if let Err(error) = this.set_up(controller, host, id, current) {
+                        DestroyWindow(host);
+                        this.not_made(&error);
+                    }
+                }
             }
             Ok(())
         }));
@@ -660,7 +769,7 @@ impl Preview {
         };
         if let Err(error) = begin() {
             DestroyWindow(host);
-            self.not_made(&error);
+            self.startup_failed(&error);
         }
     }
 
@@ -938,10 +1047,18 @@ impl Preview {
         let dc = BeginPaint(self.panel, &mut ps);
         let mut all = RECT::default();
         GetClientRect(self.panel, &mut all);
-        buffered(dc, &ps.rcPaint, |dc| {
-            let line = rgb(216, 225, 237);
-            fill(dc, all, PAGE_BG);
-            fill(dc, RECT { right: s.px(1), ..all }, line);
+        // The tall divider and short header form an L. Buffering their bounding
+        // rectangle would allocate a bitmap the size of the entire browser.
+        let line = rgb(216, 225, 237);
+        fill(dc, RECT { right: s.px(1), top: s.px(HEAD), ..all }, line);
+        let head = RECT { bottom: s.px(HEAD), ..all };
+        if ps.rcPaint.top >= head.bottom {
+            EndPaint(self.panel, &ps);
+            return;
+        }
+        buffered(dc, &head, |dc| {
+            fill(dc, head, PAGE_BG);
+            fill(dc, RECT { right: s.px(1), ..head }, line);
             fill(dc, RECT { top: s.px(HEAD) - s.px(1), bottom: s.px(HEAD), ..all }, line);
             let right = all.right - s.px(GUTTER + 2 * BUTTON + 12);
             let at = |y, h| RECT { left: s.px(MARGIN), top: s.px(y), right, bottom: s.px(y + h) };
@@ -1029,6 +1146,17 @@ unsafe extern "system" fn place_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
 #[test]
 #[ignore = "needs a desktop and WebView2"]
 fn pages_are_locked_in_and_runaways_end() {
+    exercise_webview(false);
+}
+
+#[test]
+#[ignore = "needs WebView2 and NOVA_TEST_MKV pointing to a seekable test clip"]
+fn mkv_preview_plays_after_seek() {
+    exercise_webview(true);
+}
+
+#[cfg(test)]
+fn exercise_webview(video: bool) {
     unsafe {
         let instance = GetModuleHandleW(null());
         // Outside every screen and out of the taskbar.
@@ -1067,22 +1195,57 @@ fn pages_are_locked_in_and_runaways_end() {
             pump(Duration::from_millis(700));
             preview.place(1000, 700);
         };
-        let said = || Some(preview.note.borrow().clone()).filter(|note| !note.is_empty());
-        let shown = |session| {
-            show(session);
-            pump(Duration::from_secs(4));
-            assert_eq!(said(), None);
-        };
-        crate::preview::tests::pages_are_locked_in(&shown, &pump);
-        crate::preview::tests::runaways_end(&show, &pump, &said);
-        // Another web view waits, for ten minutes or until the window is out of sight.
-        crate::preview::tests::pages_replace_each_other(&show, &|| {
-            pump(Duration::from_secs(1));
-            (preview.page.borrow().as_ref().unwrap().id, preview.spare.borrow().as_ref().unwrap().id)
-        });
+        if video {
+            crate::preview::tests::play_and_seek(
+                &|session| {
+                    show(session);
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while preview.page.borrow().is_none() && Instant::now() < until {
+                        pump(Duration::from_millis(50));
+                    }
+                    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let script = r#"const check = setInterval(() => {
+                    const v = document.querySelector("video");
+                    if (!v) { clearInterval(check); fetch("report/error"); return; }
+                    if (!(v.videoWidth && Number.isFinite(v.duration))) return;
+                    clearInterval(check);
+                    const start = v.duration * .6;
+                    v.muted = true;
+                    v.currentTime = start;
+                    v.play();
+                    v.onseeked = () => v.ontimeupdate = () => {
+                        if (v.currentTime > start && v.videoWidth > 0) {
+                            v.ontimeupdate = null;
+                            fetch("report/played");
+                        }
+                    };
+                }, 100);"#;
+                    preview.page.borrow().as_ref().unwrap().view.ExecuteScript(&HSTRING::from(script), &done).unwrap();
+                },
+                &pump,
+            );
+        } else {
+            let said = || Some(preview.note.borrow().clone()).filter(|note| !note.is_empty());
+            let shown = |session| {
+                show(session);
+                pump(Duration::from_secs(4));
+                assert_eq!(said(), None);
+            };
+            crate::preview::tests::pages_are_locked_in(&shown, &pump);
+            crate::preview::tests::runaways_end(&show, &pump, &said);
+            // Another web view waits, for ten minutes or until the window is out of sight.
+            crate::preview::tests::pages_replace_each_other(&show, &|| {
+                pump(Duration::from_secs(1));
+                (preview.page.borrow().as_ref().unwrap().id, preview.spare.borrow().as_ref().unwrap().id)
+            });
+        }
         preview.hide();
         pump(Duration::from_millis(500));
-        assert!(preview.spare.borrow().is_some() && preview.page.borrow().is_none());
+        assert!(preview.page.borrow().is_none());
+        if !video {
+            // Only the multi-page test waits for a spare controller.
+            assert!(preview.spare.borrow().is_some());
+        }
         preview.rest();
         pump(Duration::from_secs(1));
         assert!(preview.processes(true).is_empty(), "a page is still there");
@@ -1090,5 +1253,46 @@ fn pages_are_locked_in_and_runaways_end() {
         preview.end();
         pump(Duration::from_secs(3));
         DestroyWindow(parent);
+    }
+}
+
+#[cfg(test)]
+impl Preview {
+    pub(super) fn ready_for_drag(&self) -> bool {
+        self.open.get() && self.page.borrow().is_some()
+    }
+
+    pub(super) unsafe fn browser_pid(&self) -> u32 {
+        let mut pid = 0;
+        self.page.borrow().as_ref().unwrap().view.BrowserProcessId(&mut pid).unwrap();
+        pid
+    }
+
+    pub(super) fn test_panel(&self) -> HWND {
+        self.panel
+    }
+
+    pub(super) fn test_surfaces(&self) -> [HWND; 3] {
+        [self.panel, self.place, self.page.borrow().as_ref().unwrap().host]
+    }
+
+    pub(super) fn test_grab(&self) {
+        self.grab.set(Some(0));
+    }
+
+    pub(super) unsafe fn check_edges(&self, bottom: i32) {
+        let pages = self.page.borrow();
+        let page = pages.as_ref().unwrap();
+        let mut parent = RECT::default();
+        GetClientRect(self.parent, &mut parent);
+        let mut r = RECT::default();
+        for child in [self.panel, self.place, page.host] {
+            GetWindowRect(child, &mut r);
+            MapWindowPoints(null_mut(), self.parent, (&mut r as *mut RECT).cast(), 2);
+            assert_eq!((r.right, r.bottom), (parent.right, bottom));
+        }
+        let mut bounds = Area::default();
+        page.controller.Bounds(&mut bounds).unwrap();
+        assert_eq!((bounds.right, bounds.bottom), (r.right - r.left, r.bottom - r.top));
     }
 }

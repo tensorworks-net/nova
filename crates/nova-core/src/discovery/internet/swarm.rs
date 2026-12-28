@@ -38,6 +38,7 @@ pub(super) fn bootstrap() -> Vec<Multiaddr> {
 struct Behaviour {
     limits: connection_limits::Behaviour,
     relay: relay::client::Behaviour,
+    server: swarm::behaviour::toggle::Toggle<relay::Behaviour>,
     dcutr: dcutr::Behaviour,
     autonat: autonat::Behaviour,
     ping: ping::Behaviour,
@@ -46,25 +47,72 @@ struct Behaviour {
     streams: libp2p_stream::Behaviour,
 }
 
-fn build(pair: libp2p::identity::Keypair, loopback: bool) -> io::Result<Swarm<Behaviour>> {
+fn relay_server(id: PeerId, help: crate::PeerAssistance) -> relay::Behaviour {
+    let config = relay::Config {
+        max_reservations: 32,
+        max_reservations_per_peer: 1,
+        max_circuits: help.max_circuits.into(),
+        max_circuit_duration: Duration::from_secs(30),
+        max_circuit_bytes: u64::from(help.circuit_kib) * 1024,
+        ..Default::default()
+    };
+    let mut server = relay::Behaviour::new(id, config);
+    // libp2p's automatic mode also counts our own reservations on other relays.
+    server.set_status(Some(relay::Status::Disable));
+    server
+}
+
+fn update_relay(swarm: &mut Swarm<Behaviour>) {
+    let direct = swarm.external_addresses().any(|a| !a.iter().any(|p| p == Protocol::P2pCircuit));
+    if let Some(server) = swarm.behaviour_mut().server.as_mut() {
+        server.set_status(Some(if direct { relay::Status::Enable } else { relay::Status::Disable }));
+    }
+}
+
+fn build(
+    pair: libp2p::identity::Keypair,
+    loopback: bool,
+    route: &crate::ConnectionSettings,
+    help: crate::PeerAssistance,
+) -> io::Result<Swarm<Behaviour>> {
     let id = pair.public().to_peer_id();
+    let help = if route.restricted() { crate::PeerAssistance::default() } else { help };
+    let probes = autonat::Config {
+        throttle_clients_global_max: if help.autonat { 4 } else { 0 },
+        throttle_clients_peer_max: 1,
+        throttle_clients_period: Duration::from_secs(10),
+        ..Default::default()
+    };
     let (circuit, relay) = relay::client::new(id);
     let circuit = circuit
         .upgrade(Version::V1Lazy)
         .authenticate(noise::Config::new(&pair).map_err(io::Error::other)?)
         .multiplex(yamux::Config::default())
         .map(|(p, s), _| (p, StreamMuxerBox::new(s)));
-    let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
-        .upgrade(Version::V1Lazy)
-        .authenticate(noise::Config::new(&pair).map_err(io::Error::other)?)
-        .multiplex(yamux::Config::default())
-        .map(|(p, s), _| (p, StreamMuxerBox::new(s)));
-    let quic = quic::tokio::Transport::new(quic::Config::new(&pair)).map(|(p, s), _| (p, StreamMuxerBox::new(s)));
-    let direct = tcp.or_transport(quic).map(|either, _| either.into_inner());
-    // Filter after DNS resolution, including dials suggested by DHT peers.
-    let direct =
-        if loopback { direct.boxed() } else { libp2p::core::transport::global_only::Transport::new(direct).boxed() };
-    let transport = circuit.or_transport(dns::tokio::Transport::system(direct)?).map(|either, _| either.into_inner());
+    let transport = if route.restricted() {
+        routed::Routed(route.clone())
+            .upgrade(Version::V1Lazy)
+            .authenticate(noise::Config::new(&pair).map_err(io::Error::other)?)
+            .multiplex(yamux::Config::default())
+            .map(|(p, s), _| (p, StreamMuxerBox::new(s)))
+            .boxed()
+    } else {
+        let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+            .upgrade(Version::V1Lazy)
+            .authenticate(noise::Config::new(&pair).map_err(io::Error::other)?)
+            .multiplex(yamux::Config::default())
+            .map(|(p, s), _| (p, StreamMuxerBox::new(s)));
+        let quic = quic::tokio::Transport::new(quic::Config::new(&pair)).map(|(p, s), _| (p, StreamMuxerBox::new(s)));
+        let direct = tcp.or_transport(quic).map(|either, _| either.into_inner());
+        // Filter after DNS resolution, including dials suggested by DHT peers.
+        let direct = if loopback {
+            direct.boxed()
+        } else {
+            libp2p::core::transport::global_only::Transport::new(direct).boxed()
+        };
+        dns::tokio::Transport::system(direct)?.boxed()
+    };
+    let transport = circuit.or_transport(transport).map(|either, _| either.into_inner());
     let mut kad = kad::Behaviour::with_config(id, kad::store::MemoryStore::new(id), kad::Config::new(AMINO));
     kad.set_mode(Some(kad::Mode::Client));
     let behaviour = Behaviour {
@@ -77,8 +125,9 @@ fn build(pair: libp2p::identity::Keypair, loopback: bool) -> io::Result<Swarm<Be
                 .with_max_established_per_peer(Some(3)),
         ),
         relay,
+        server: help.relay.then(|| relay_server(id, help)).into(),
         dcutr: dcutr::Behaviour::new(id),
-        autonat: autonat::Behaviour::new(id, autonat::Config { throttle_clients_global_max: 0, ..Default::default() }),
+        autonat: autonat::Behaviour::new(id, probes),
         ping: ping::Behaviour::default(),
         identify: identify::Behaviour::new(
             identify::Config::new("/ipfs/0.1.0".into(), pair.public())
@@ -95,6 +144,9 @@ fn build(pair: libp2p::identity::Keypair, loopback: bool) -> io::Result<Swarm<Be
         id,
         swarm::Config::with_tokio_executor().with_idle_connection_timeout(Duration::from_secs(45)),
     );
+    if route.restricted() {
+        return Ok(swarm);
+    }
     let host = if loopback { "127.0.0.1" } else { "0.0.0.0" };
     swarm.listen_on(format!("/ip4/{host}/tcp/0").parse().unwrap()).map_err(io::Error::other)?;
     let _ = swarm.listen_on(format!("/ip4/{host}/udp/0/quic-v1").parse().unwrap());
@@ -170,11 +222,16 @@ impl Routing {
             }
         }
         if !info.protocols.contains(&NOVA) {
+            let mut dir = node.shared.directory.lock().unwrap();
+            if !dir.live.contains_key(&id) {
+                dir.other.insert(id);
+            }
             return;
         }
         let Ok(public) = info.public_key.try_into_ed25519() else { return };
         let fingerprint = crate::files::hash_bytes(&public.to_bytes());
         let mut dir = node.shared.directory.lock().unwrap();
+        dir.other.remove(&id);
         if dir.live.len() >= MAX_PEERS && !dir.live.contains_key(&id) {
             return;
         }
@@ -184,7 +241,8 @@ impl Routing {
             internet: true,
         };
         let rtt = dir.live.get(&id).and_then(|remote| remote.rtt);
-        dir.live.insert(id, Remote { endpoint, address: addr.clone(), rtt, seen: Instant::now() });
+        let client = crate::traffic::client_name(&info.agent_version).unwrap_or_else(|| "Unknown".into());
+        dir.live.insert(id, Remote { client, endpoint, address: addr.clone(), rtt, seen: Instant::now() });
         node.shared.changed.notify_all();
     }
 
@@ -292,6 +350,7 @@ impl Routing {
                 let mut dir = node.shared.directory.lock().unwrap();
                 if num_established == 0 {
                     dir.live.remove(&peer_id);
+                    dir.other.remove(&peer_id);
                 }
                 if endpoint.is_relayed() {
                     dir.upgrading.remove(&peer_id);
@@ -306,6 +365,7 @@ impl Routing {
                 self.relays.remove(&listener_id);
             }
             ExternalAddrConfirmed { .. } | ExternalAddrExpired { .. } => {
+                update_relay(swarm);
                 for k in self.advertised.drain() {
                     swarm.behaviour_mut().kad.stop_providing(&k);
                 }
@@ -351,13 +411,50 @@ impl Routing {
     }
 }
 
-pub(super) async fn run(node: &Node) -> io::Result<()> {
+/// The swarm binds TCP and QUIC independently. Multiple interfaces can report
+/// the same port. Never map a relay address or a LAN discovery socket.
+fn listener_ports<'a>(listeners: impl Iterator<Item = &'a Multiaddr>) -> Vec<crate::router::Port> {
+    use igd_next::PortMappingProtocol::{TCP, UDP};
+    let mut ports = Vec::new();
+    for addr in listeners {
+        let mut parts = addr.iter();
+        let Some(Protocol::Ip4(ip)) = parts.next() else { continue };
+        if !cfg!(test) && ip.is_loopback() {
+            continue;
+        }
+        let port = match (parts.next(), parts.next(), parts.next()) {
+            (Some(Protocol::Tcp(n)), None, None) if n != 0 => (TCP, n),
+            (Some(Protocol::Udp(n)), Some(Protocol::QuicV1), None) if n != 0 => (UDP, n),
+            _ => continue,
+        };
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    ports.sort_by_key(|&(protocol, port)| (protocol == UDP, port));
+    ports
+}
+
+fn network_settings(node: &Node) -> io::Result<Option<(crate::ConnectionSettings, crate::PeerAssistance)>> {
+    let settings = crate::extensions::load(crate::access::profile(node.files.base())).map_err(io::Error::other)?;
+    if settings.private_peers_only {
+        return Ok(None);
+    }
+    settings.connection.validate().map_err(io::Error::other)?;
+    settings.peer_assistance.validate().map_err(io::Error::other)?;
+    Ok(Some((settings.connection, settings.peer_assistance)))
+}
+
+pub(super) async fn run(node: &Node, mappings: &mut crate::router::Mappings) -> io::Result<()> {
     let identity = node.identity.id();
-    let mut swarm = build(node.identity.transport_key(), cfg!(test))?;
+    let settings = network_settings(node)?;
+    let Some((route, help)) = &settings else { return Ok(()) };
+    let mut swarm = build(node.identity.transport_key(), cfg!(test), route, *help)?;
     let mut control = swarm.behaviour().streams.new_control();
     let mut incoming = control.accept(NOVA).map_err(io::Error::other)?;
     let mut ipfs = control.accept(bitswap::PROTOCOL).map_err(io::Error::other)?;
     let mut routing = Routing::default();
+    let mut mapped = HashSet::<Multiaddr>::new();
     node.shared.directory.lock().unwrap().control = Some(control.clone());
     routing.bootstrap(&mut swarm, node);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -367,8 +464,36 @@ pub(super) async fn run(node: &Node) -> io::Result<()> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if node.identity.id() != identity || crate::access::private_only(node.files.base()) {
+                if network_settings(node)? != settings || node.identity.id() != identity {
                     return Ok(());
+                }
+                if route.upnp && !route.restricted() {
+                    let ports = listener_ports(swarm.listeners());
+                    let next: HashSet<Multiaddr> = mappings.update(ports, node.gateway).await.into_iter().map(|(protocol, addr)| {
+                        let address = Multiaddr::from(addr.ip());
+                        match protocol {
+                            igd_next::PortMappingProtocol::TCP => address.with(Protocol::Tcp(addr.port())),
+                            igd_next::PortMappingProtocol::UDP => address.with(Protocol::Udp(addr.port())).with(Protocol::QuicV1),
+                        }
+                    }).collect();
+                    if next != mapped {
+                        for address in mapped.difference(&next) {
+                            swarm.remove_external_address(address);
+                        }
+                        for address in next.difference(&mapped) {
+                            swarm.add_external_address(address.clone());
+                        }
+                        mapped = next;
+                        update_relay(&mut swarm);
+                        // Identify only pushes automatically on local listener changes.
+                        // Existing connections and provider records also need the new WAN addresses.
+                        let peers = swarm.connected_peers().copied().collect::<Vec<_>>();
+                        swarm.behaviour_mut().identify.push(peers);
+                        for key in routing.advertised.drain() {
+                            swarm.behaviour_mut().kad.stop_providing(&key);
+                        }
+                        routing.reconcile(node, &mut swarm);
+                    }
                 }
                 seconds += 1;
                 if seconds.is_multiple_of(30) {
@@ -407,10 +532,56 @@ pub(super) async fn run(node: &Node) -> io::Result<()> {
 
 #[cfg(test)]
 #[tokio::test]
+async fn public_relay_is_opt_in_and_advertises_the_configured_limits() {
+    let make = |route: &crate::ConnectionSettings, help| {
+        build(libp2p::identity::Keypair::generate_ed25519(), true, route, help).unwrap()
+    };
+    let route = crate::ConnectionSettings::default();
+    let mut client = make(&route, Default::default());
+    assert!(!client.behaviour().server.is_enabled());
+    let mut help = crate::PeerAssistance { autonat: true, ..Default::default() };
+    assert!(!make(&route, help).behaviour().server.is_enabled());
+    help.relay = true;
+    help.circuit_kib = 256;
+    let restricted = crate::ConnectionSettings { bind_ip: Some(IpAddr::from([127, 0, 0, 1])), ..Default::default() };
+    assert!(!make(&restricted, help).behaviour().server.is_enabled());
+    let mut server = make(&route, help);
+    let check = async {
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
+                if address.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+                    break address;
+                }
+            }
+        };
+        server.add_external_address(addr.clone());
+        update_relay(&mut server);
+        let via = addr.with(Protocol::P2p(*server.local_peer_id())).with(Protocol::P2pCircuit);
+        client.listen_on(via).unwrap();
+        loop {
+            tokio::select! {
+                _ = server.select_next_some() => (),
+                event = client.select_next_some() => {
+                    if let SwarmEvent::Behaviour(BehaviourEvent::Relay(relay::client::Event::ReservationReqAccepted { limit, .. })) = event {
+                        let limit = limit.unwrap();
+                        assert_eq!(limit.duration(), Some(Duration::from_secs(30)));
+                        assert_eq!(limit.data_in_bytes(), Some(256 * 1024));
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), check).await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
 #[ignore = "requires internet access to the public IPFS routing network"]
 async fn read_only_public_bootstrap() {
     // No profile, provider announcements or Nova listeners.
-    let mut swarm = build(libp2p::identity::Keypair::generate_ed25519(), false).unwrap();
+    let mut swarm =
+        build(libp2p::identity::Keypair::generate_ed25519(), false, &Default::default(), Default::default()).unwrap();
     let kad = &mut swarm.behaviour_mut().kad;
     for mut addr in bootstrap() {
         let Some(Protocol::P2p(id)) = addr.pop() else { panic!() };
@@ -445,4 +616,92 @@ async fn read_only_public_bootstrap() {
         }
     };
     tokio::time::timeout(Duration::from_secs(75), query).await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nova_upnp_maps_public_listeners_without_bittorrent() {
+    use crate::Nova;
+    let (gateway, events) = crate::router::tests::router();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut node = Nova::open(tmp.path()).unwrap();
+    assert!(node.extensions().unwrap().iter().all(|bridge| !bridge.enabled));
+    let config = DiscoveryConfig {
+        no_lan: true,
+        test_network: Some(Multiaddr::empty()),
+        test_router: Some(gateway),
+        ..Default::default()
+    };
+    node.connect_with(config, |_| {}).unwrap();
+    let peer = node.network.as_ref().unwrap().discovery.identity.transport_key().public().to_peer_id();
+    let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut opened = [next(), next()];
+    opened.sort();
+    let mut closed = vec![];
+    // The IGD fixture only records requests. Dial exactly the internal sockets
+    // those requests specify and negotiate Nova's protocol on both transports.
+    for (line, protocol) in opened.iter().zip(["TCP", "UDP"]) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(fields, [protocol, fields[1], "127.0.0.1", fields[1], "Nova"]);
+        let port = fields[1];
+        closed.push(format!("{protocol} {port}"));
+        let addr = if protocol == "TCP" {
+            format!("/ip4/127.0.0.1/tcp/{port}")
+        } else {
+            format!("/ip4/127.0.0.1/udp/{port}/quic-v1")
+        };
+        let external: Multiaddr = addr.replace("127.0.0.1", "93.184.216.34").parse().unwrap();
+        let mut client =
+            build(libp2p::identity::Keypair::generate_ed25519(), true, &Default::default(), Default::default())
+                .unwrap();
+        let mut control = client.behaviour().streams.new_control();
+        client.dial(addr.parse::<Multiaddr>().unwrap().with(Protocol::P2p(peer))).unwrap();
+        let check = async {
+            loop {
+                if let SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                    peer_id,
+                    info,
+                    ..
+                })) = client.select_next_some().await
+                {
+                    assert_eq!(peer_id, peer);
+                    assert!(info.protocols.contains(&NOVA));
+                    eprintln!("Advertised addresses: {:?}", info.listen_addrs);
+                    if info.listen_addrs.contains(&external) {
+                        break;
+                    }
+                }
+            }
+            tokio::select! {
+                stream = control.open_stream(peer, NOVA) => { stream.unwrap(); },
+                _ = async { loop { client.select_next_some().await; } } => unreachable!(),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), check).await.unwrap();
+        eprintln!("Nova stream negotiated through {line}");
+    }
+    let mut route = node.connection_settings().unwrap();
+    route.upnp = false;
+    node.set_connection_settings(route.clone()).unwrap();
+    let mut removed = [next(), next()];
+    removed.sort();
+    assert_eq!(removed.as_slice(), closed.as_slice());
+    assert!(events.recv_timeout(Duration::from_millis(1800)).is_err());
+    route.upnp = true;
+    route.proxy = Some("127.0.0.1:1080".into());
+    node.set_connection_settings(route.clone()).unwrap();
+    assert!(events.recv_timeout(Duration::from_millis(1800)).is_err());
+    route.proxy = None;
+    route.bind_ip = Some(IpAddr::from([127, 0, 0, 1]));
+    node.set_connection_settings(route.clone()).unwrap();
+    assert!(events.recv_timeout(Duration::from_millis(1800)).is_err());
+    route.bind_ip = None;
+    node.set_connection_settings(route).unwrap();
+    let reopened = [next(), next()];
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(node);
+    let removed = [next(), next()];
+    for entry in reopened {
+        assert!(removed.contains(&entry.split_whitespace().take(2).collect::<Vec<_>>().join(" ")));
+    }
 }

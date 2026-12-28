@@ -37,9 +37,11 @@ In **Index details** you can do the following.
   from **Related** to link to a published entry.
 - **Index properties** describes the index itself. Try `dct:description`
   with Text or `dct:license` with Reference.
-- **Overview** can export the last published graph to JSON-LD or run a
-  SPARQL query. Both use local signed records. Use complete metadata for
-  graph queries. An export is readable plaintext even for an encrypted index.
+- **Query graph** runs SPARQL queries against local signed snapshots.
+  Choose **Run query** to see the results on the same page. **Copy results**
+  copies the full output as JSON. **Export JSON-LD** exports the index's
+  published graph. Use complete metadata for graph queries. An export is
+  readable plaintext even for an encrypted index.
 
 In the **Metadata** tab, right-click a property to copy its displayed value or
 choose one of two JSON-LD options. **Copy semantic relationship** includes
@@ -51,20 +53,29 @@ Both commands use expanded JSON-LD and preserve reference addresses and
 data types. They include local edits. They do not copy other entries or
 backlinks from other indexes.
 
-The **Related** tab lists each reference in a **Property** and **Value** table.
-An arrow points out (→) for a reference from this entry or in (←) for a
-backlink from another entry. Nova shows up to 100 backlinks from complete
-local indexes. Right-click a named reference and choose **Copy URL** to copy
-its address. Nova resolves labels locally, including version
-labels and removal notices when it has the relevant history. It never
-retrieves an external context or automatically follows a reference.
+In **Related**, **This entry** shows the file and its index. Each outgoing
+link shows the publisher’s label, such as **Recorded by**, alongside its
+destination. **Referenced by** shows which other entry links here and
+what that publisher calls the relationship. Nova shows up to 100 backlinks
+from complete local indexes. It resolves names, version labels and removal
+notices locally.
+
+Right-click a link to copy its displayed value, its original URL or its
+semantic relationship. **Copy semantic relationship** copies just that
+link as expanded JSON-LD. A backlink keeps the other entry as the subject.
+**Copy full metadata** copies the selected entry, even on a backlink.
+Double-click a Nova link to open it. Nova never retrieves an external
+context or automatically follows a reference.
 
 ## Search across publishers
 
 Open **Advanced search** next to the search box. Enter keywords or a query in
 **Keywords**, or leave it blank to search by filters alone. In the table,
-choose or type a **Field** from your library or the open index. Nova offers
-conditions and values for that field. Use **Add filter** for more rows.
+start typing in a **Field** cell to see suggestions from your library or the
+open index. On Windows and Linux, you can also type part of a field key such
+as `dct:cr` and press **Enter** to choose **Creator**. Use the arrow keys to
+change the selection or **Esc** to dismiss the list. Nova offers conditions
+and values for the chosen field. Use **Add filter** for more rows.
 
 All filters must match. For example, use two **Size** rows with **at least**
 and **at most** to search within a range. Nova ignores rows with blank values.
@@ -98,8 +109,8 @@ entry URLs on the plans and publish the plans. You can now open **Related**
 on the scan and follow the incoming links to each report and its plans.
 
 With complete local metadata for all three indexes, open **Index details >
-Overview > Query graph**. Select **Include all readable indexes**, paste
-the query and choose **Run**. This scope includes readable private indexes.
+Query graph**. Select **Include all readable indexes**, paste the query and
+choose **Run query**. This scope includes readable private indexes.
 
 ```sparql
 SELECT DISTINCT ?plan WHERE {

@@ -183,7 +183,7 @@ impl Layout {
 }
 
 // A Windows drive prefix can override the destination directory.
-fn windows_path(path: &str) -> bool {
+pub(super) fn windows_path(path: &str) -> bool {
     path.split('/').all(|part| !part.contains(':') && !crate::transfers::is_device(part))
 }
 
@@ -249,6 +249,9 @@ pub(crate) struct Download {
     pub layout: Layout,
     pub info: Vec<u8>,
     client: Option<Client>,
+    // Adjacent files in a v1 torrent often share a verified boundary piece.
+    boundary: Option<(u64, Vec<u8>)>,
+    pub(crate) permit: Option<super::queue::Permit>,
     /// The torrent in the BitTorrent client, once a file has to come from there.
     pub managed: Option<super::Managed>,
 }
@@ -268,8 +271,18 @@ impl Download {
         }) {
             let (layout, info) = super::fetch_layout(&mut node.fetcher().cancellable(cancel), &node.files, t)?;
             let info = if matches!(layout.hashes, PieceHashes::Sha1(_)) { info } else { Vec::new() };
-            let full = super::ledger::with_trackers(node.directory(), t);
-            *batch = Some(Self { source: t.clone(), full, layout, info, client: None, managed: None });
+            let mut full = super::ledger::with_trackers(node.directory(), t);
+            full.trackers = super::activity::settings(node.directory())?.trackers_for(full.trackers, layout.private);
+            *batch = Some(Self {
+                source: t.clone(),
+                full,
+                layout,
+                info,
+                boundary: None,
+                client: None,
+                permit: None,
+                managed: None,
+            });
         }
         Ok(batch.as_mut().unwrap())
     }
@@ -300,16 +313,16 @@ pub(crate) fn restore(
     download: &mut Download,
     t: &TorrentSource,
     file: &crate::FileEntry,
-    next: &dyn Fn() -> Vec<super::Member>,
+    party: &crate::transfers::Party<'_>,
     cancel: &crate::DownloadCancel,
     progress: &mut (dyn FnMut(&'static str, u64, Option<crate::BlockMap>) + Send),
-) -> Result<Option<Hash>, String> {
+) -> Result<Option<(Hash, std::path::PathBuf)>, String> {
     use crate::{bridges::Provider, net::Fetcher, BlockMap};
     use std::{
         fs,
         io::{Seek, SeekFrom, Write},
     };
-    let Download { layout, client: swarm, managed: joined, full, .. } = download;
+    let Download { layout, client: swarm, managed: joined, full, permit, boundary, .. } = download;
     let (layout, joined) = (&*layout, joined.is_some());
     let number = t.file()?;
     let span = layout.interval(number, file.size)?;
@@ -319,13 +332,6 @@ pub(crate) fn restore(
     map.unit = layout.unit;
     map.torrent = true;
     map.total = count;
-    let path = staged(node, t, number);
-    let mut output =
-        fs::File::options().create(true).truncate(false).read(true).write(true).open(&path).map_err(err)?;
-    output.try_lock().map_err(|_| "Another download of this file is running")?;
-    let saved = output.metadata().map_err(err)?.len().min(file.size);
-    let mut sum = blake3::Hasher::new();
-    let mut done = 0;
     // Only the peers of its own trackers may know of a private torrent.
     let peers = if layout.private { vec![] } else { node.addresses() };
     // A managed session may wait indefinitely for peers. With another
@@ -334,43 +340,71 @@ pub(crate) fn restore(
         crate::extensions::is_enabled(node.directory(), id)
             && (id != crate::USENET || std::env::var_os("NOVA_NNTP_HOST").is_some())
     });
-    let managed = layout.managed && (joined || !mirror);
-    let lanes = count.min((MAX_BLOCK / layout.unit).clamp(1, 4));
+    let policy = super::activity::settings(node.directory())?;
+    let managed = layout.managed && (joined || !mirror) && !policy.connection.restricted() && policy.pex;
+    let partials = party.partials(node, t, layout, None)?;
+    let path = partials.0.get(&(number as usize)).cloned().ok_or("Missing torrent partial")?;
+    crate::transfers::migrate_partial(&staged(node, t, number), &path)?;
+    let mut output =
+        fs::File::options().create(true).truncate(false).read(true).write(true).open(&path).map_err(err)?;
+    output.try_lock().map_err(|_| "Another download of this file is running")?;
+    let saved = output.metadata().map_err(err)?.len().min(file.size);
+    let mut sum = blake3::Hasher::new();
+    let mut done = 0;
+    // A fast connection can take more work while another is still waiting.
+    // Bound the entire window (including out-of-order results) by bytes.
+    let window = count.min((MAX_BLOCK / layout.unit).clamp(1, 8));
     let mut via = "Nova pieces";
     let complete = std::thread::scope(|scope| -> Result<bool, String> {
-        let mut workers = vec![];
+        let mut pending = std::collections::BTreeMap::new();
+        let mut plan = pieces.clone();
+        if let Some((i, bytes)) = boundary.take().filter(|(i, _)| *i == pieces.start && count > 0) {
+            pending.insert(i, (false, Some(bytes)));
+            plan.next();
+        }
+        let (submit, jobs) = std::sync::mpsc::channel::<u64>();
+        let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
+        let (send, receive) = std::sync::mpsc::channel();
+        let lanes = window.min(count - pending.len() as u64).min(4);
         for lane in 0..lanes {
-            let (send, receive) = std::sync::mpsc::sync_channel(0);
-            workers.push(receive);
+            let (jobs, send) = (jobs.clone(), send.clone());
             let mut order = peers.clone();
             let n = order.len();
             if n != 0 {
                 order.rotate_left(lane as usize % n);
             }
             let mut fetch = Fetcher::new(node.files.clone(), order).cancellable(cancel);
-            let indices = pieces.clone().skip(lane as usize).step_by(lanes as usize);
             let first = span.start;
-            scope.spawn(move || {
-                for i in indices {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let block = layout.block(i);
-                    let pos = i * layout.unit;
-                    // Reverify complete staged pieces after restart.
-                    let reuse = pos >= first && pos - first + block.size <= saved;
-                    let data = if reuse { None } else { fetch.verified_block(&block).ok() };
-                    if send.send((reuse, data)).is_err() {
-                        break;
-                    }
+            scope.spawn(move || loop {
+                // Release the queue lock before any network or disk I/O.
+                let job = jobs.lock().unwrap().recv();
+                let Ok(i) = job else { break };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let block = layout.block(i);
+                let pos = i * layout.unit;
+                let reuse = pos >= first && pos - first + block.size <= saved;
+                let data = if reuse { None } else { fetch.verified_block(&block).ok() };
+                if send.send((i, (reuse, data))).is_err() {
+                    break;
                 }
             });
         }
+        drop(send);
+        drop(jobs);
         let retry = if layout.private { Fetcher::new(node.files.clone(), vec![]) } else { node.fetcher() };
         let mut retry = retry.cancellable(cancel);
         let mut planned = false;
         for (j, i) in pieces.clone().enumerate() {
-            let (reuse, mut data) = workers[j % workers.len()].recv().map_err(err)?;
+            while plan.start < plan.end && plan.start - i < window {
+                submit.send(plan.next().unwrap()).map_err(err)?;
+            }
+            while !pending.contains_key(&i) {
+                let (ordinal, result) = receive.recv().map_err(err)?;
+                pending.insert(ordinal, result);
+            }
+            let (reuse, mut data) = pending.remove(&i).unwrap();
             crate::transfers::check_cancel(cancel)?;
             let block = layout.block(i);
             let start = i * layout.unit;
@@ -381,6 +415,14 @@ pub(crate) fn restore(
                 output.seek(SeekFrom::Start(done)).map_err(err)?;
                 data = if block.verifies(&bytes) { Some(bytes) } else { retry.verified_block(&block).ok() };
             }
+            if data.is_none() && permit.is_none() && crate::extensions::is_enabled(node.directory(), crate::BITTORRENT)
+            {
+                *permit = Some(
+                    node.bridge
+                        .queue
+                        .enter(&t.infohash, &policy, cancel, || progress("Queued", done, Some(map.clone())))?,
+                );
+            }
             let bytes = match data {
                 Some(bytes) => bytes,
                 None if !crate::extensions::is_enabled(node.directory(), crate::BITTORRENT) => {
@@ -389,23 +431,37 @@ pub(crate) fn restore(
                     ));
                 }
                 // The client takes pieces of all files from many peers at once.
-                None if managed && (joined || done == 0) => return Ok(false),
+                None if managed && (joined || done == 0 || saved == file.size) => return Ok(false),
                 None => {
                     via = "Nova + BitTorrent";
                     if swarm.as_ref().is_none_or(|client| client.is_spent()) {
-                        *swarm = Some(Client::cancellable(node.directory(), layout.swarm(full), cancel.clone())?);
+                        let initial = node.bridge.candidates.lock().unwrap().take(&t.infohash, &policy);
+                        let payload = layout.offsets.iter().filter(|(_, _, pad)| !*pad).map(|(a, b, _)| b - a).sum();
+                        *swarm = Some(Client::open(
+                            node.directory(),
+                            layout.swarm(full),
+                            cancel.clone(),
+                            initial,
+                            Some(payload),
+                        )?);
                     }
                     let client = swarm.as_mut().unwrap();
                     if !managed && !planned && !client.expects(i, PLAN / 4) {
                         // Also the files that follow, as small ones take longer to ask for than to get.
-                        let after = next().into_iter().filter(|m| m.file as u64 != number);
+                        let after =
+                            party.members(node, t).unwrap_or_default().into_iter().filter(|m| m.file as u64 != number);
                         let after = after.filter_map(|m| layout.interval(m.file as u64, m.size).ok());
                         let after = after.flat_map(|span| layout.indices(&span));
                         client.expect((i..pieces.end).chain(after).take(PLAN).map(|i| (i, layout.block(i))));
                         planned = true;
                     }
                     match client.fetch(i, &block) {
-                        Ok(data) => data,
+                        Ok(data) => {
+                            if let Some(slot) = permit.as_ref() {
+                                slot.received(data.len() as u64)
+                            }
+                            data
+                        }
                         Err(_) if managed => return Ok(false),
                         Err(e) => return Err(e),
                     }
@@ -417,6 +473,9 @@ pub(crate) fn restore(
             output.write_all(part).map_err(err)?;
             sum.update(part);
             done += part.len() as u64;
+            if (from != 0 || to < bytes.len()) && i + 1 == pieces.end {
+                *boundary = Some((i, bytes));
+            }
             map.saved = j as u64 + 1;
             progress(via, done, Some(map.clone()));
         }
@@ -425,9 +484,6 @@ pub(crate) fn restore(
     crate::transfers::check_cancel(cancel)?;
     if !complete {
         drop(output);
-        if saved == 0 {
-            let _ = fs::remove_file(path);
-        }
         return Ok(None);
     }
     let root = *sum.finalize().as_bytes();
@@ -437,11 +493,14 @@ pub(crate) fn restore(
     output.set_len(done).map_err(err)?;
     output.sync_all().map_err(err)?;
     drop(output);
-    node.files.finish_download(&path, &root, cancel)?;
+    if node.partial_file(t).as_ref() != Some(&path) {
+        return Err("The torrent partial was replaced. Nova left it untouched.".into());
+    }
+    node.files.verify(&path, Some(&root), Some(cancel)).map_err(err)?;
     if !layout.private {
         layout.remember(node.directory(), [(root, span)]);
     }
-    Ok(Some(root))
+    Ok(Some((root, path)))
 }
 
 /// Where the pieces of a file are put together that do not come from the client.
