@@ -79,6 +79,7 @@ impl Controller {
                 self.mark_downloads(ui);
             }
             Cancel => self.cancel(jobs),
+            CancelMove => jobs.into_iter().for_each(|id| self.cancel_move(ui, id)),
             DeleteTransfer | SetLocation => {
                 let change = if action == SetLocation {
                     let Some(path) = ui.files(action).into_iter().next() else { return };

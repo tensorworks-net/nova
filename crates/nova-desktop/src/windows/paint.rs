@@ -295,6 +295,18 @@ fn every_step_paints_what_a_full_repaint_would() {
         b.check("metadata tab");
         with_ui(|ui| select_in(ui.pane.fields, Some(1)));
         b.check("select metadata");
+        with_ui(|ui| press_tab(ui, Tab::Peers as usize));
+        assert!(with_ui(|ui| IsWindowVisible(ui.pane.peers)) != 0);
+        b.check("peers tab without peers");
+        let cells = ["192.168.1.20:4100", "Nova", "5f1c5f1c5f1c5f1c…", "3.0 MiB/s", "0 B/s"].map(String::from);
+        album.borrow_mut().peers = vec![crate::detail::ActivePeer { cells, copy: "5f1c".into() }];
+        with_ui(|ui| ui.refresh_download());
+        b.check("a peer in the peers tab");
+        with_ui(|ui| select_in(ui.pane.peers, Some(0)));
+        b.check("select a peer");
+        album.borrow_mut().peers.clear();
+        with_ui(|ui| ui.refresh_download());
+        b.check("the last peer left");
         with_ui(|ui| press_tab(ui, Tab::Files as usize));
         assert_eq!(with_ui(|ui| ui.pane.tab()), Some(Tab::Files));
         b.check("files tab");
@@ -861,10 +873,17 @@ fn horizontal_scrolling_paints_the_main_list_and_panes() {
             ui.select(Some(folder));
             ui.selection_current(Some(folder));
             ui.detail(Some(&s.detail(&many, folder)));
-            for (list, name) in [(ui.table, "index"), (ui.pane.tree, "files"), (ui.pane.fields, "metadata")] {
-                if list == ui.pane.fields {
-                    ui.show_tab(Tab::Metadata);
-                }
+            let detail = s.detail(&many, folder);
+            let cells = ["192.168.1.20:4100", "Nova", "5f1c5f1c5f1c5f1c…", "3.0 MiB/s", "0 B/s"].map(String::from);
+            detail.borrow_mut().peers = vec![crate::detail::ActivePeer { cells, copy: "5f1c".into() }];
+            ui.detail(Some(&detail));
+            for (list, name, tab) in [
+                (ui.table, "index", Tab::Files),
+                (ui.pane.tree, "files", Tab::Files),
+                (ui.pane.fields, "metadata", Tab::Metadata),
+                (ui.pane.peers, "peers", Tab::Peers),
+            ] {
+                ui.show_tab(tab);
                 let width = SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0);
                 SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, width + 330);
                 b.check_scroll(list, name);
@@ -1204,18 +1223,17 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
 }
 
 #[test]
-fn buttons_of_an_entry_fit_beside_its_tabs() {
+fn the_filter_is_all_that_is_beside_the_tabs() {
     let s = samples();
     let mut many = s.load(&s.many);
     let folder = many.rows.iter().position(|r| r.file.as_ref().unwrap().file.is_folder()).unwrap();
-    // The buttons are those of a running download.
+    // A running download has the most to offer.
     let row = &mut many.rows[folder];
     (row.job, row.actions) = (Some(1), vec![Action::Pause, Action::Cancel]);
-    assert_eq!(row.bar().count(), 2);
     unsafe {
         let mut b = Bench::new();
         let scale = with_ui(|ui| ui.scale.get());
-        SetWindowPos(b.hwnd, null_mut(), 0, 0, scale.px(944), scale.px(520), SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(b.hwnd, null_mut(), 0, 0, scale.px(1200), scale.px(520), SWP_NOMOVE | SWP_NOZORDER);
         with_ui(|ui| {
             ui.draw(&many);
             ui.select(Some(folder));
@@ -1223,40 +1241,31 @@ fn buttons_of_an_entry_fit_beside_its_tabs() {
             ui.detail(Some(&s.detail(&many, folder)));
             ui.layout(true);
         });
-        b.check("entry buttons");
+        b.check("tabs of an entry");
         with_ui(|ui| {
-            let (tabs, filter) = (ui.child_bounds(ui.pane.tabs), ui.child_bounds(ui.pane.filter));
-            assert!(tabs.right <= filter.left || tabs.bottom <= filter.top);
-        });
-        SetWindowPos(b.hwnd, null_mut(), 0, 0, scale.px(1200), scale.px(520), SWP_NOMOVE | SWP_NOZORDER);
-        with_ui(|ui| {
-            ui.layout(true);
-            let line: Vec<_> = [ui.pane.tabs, ui.pane.filter]
-                .into_iter()
-                .chain(ui.row.into_iter().filter(|&h| IsWindowVisible(h) != 0))
-                .map(|h| ui.child_bounds(h))
-                .collect();
-            assert_eq!(line.len(), 4);
-            assert!(line.windows(2).all(|w| w[0].right <= w[1].left && w[1].bottom <= ui.pane.body.get().top));
-            // Squeeze the pane from the left, keeping the action buttons in place.
+            assert!(ui.row.into_iter().all(|h| IsWindowVisible(h) == 0));
+            let bounds = || (ui.child_bounds(ui.pane.tabs), ui.child_bounds(ui.pane.filter));
+            let (tabs, filter) = bounds();
             let body = ui.pane.body.get();
+            assert!(tabs.right <= filter.left && filter.bottom <= body.top);
+            assert_eq!(filter.right, body.right + 1);
+            // Squeeze the pane from the left until both no longer fit on one line.
             let mut layout = Layout { parent: ui.hwnd, changes: vec![] };
             let area = RECT {
-                left: line[1].left - (line[0].right - line[0].left) + 1,
+                left: filter.left - (tabs.right - tabs.left) + 1,
                 top: ui.pane.top.get() - scale.px(pane::GAP),
                 right: body.right + 1,
                 bottom: body.bottom + 1,
             };
             ui.pane.place(&mut layout, scale, area);
             layout.apply(false);
-            let filter = ui.child_bounds(ui.pane.filter);
-            assert!(ui.child_bounds(ui.pane.tabs).bottom <= filter.top);
-            assert!(line[2..].iter().all(|r| r.bottom <= filter.top));
-            assert_eq!((filter.left, filter.right), (area.left, area.right));
-            assert!(filter.bottom <= ui.child_bounds(ui.pane.tree).top);
+            let (tabs, below) = bounds();
+            assert!(tabs.bottom <= below.top);
+            assert_eq!((below.left, below.right), (area.left, area.right));
+            assert!(below.bottom <= ui.child_bounds(ui.pane.tree).top);
             ui.layout(true);
             assert_eq!(ui.pane.body.get().top, body.top);
-            assert_eq!(ui.child_bounds(ui.pane.filter).top, line[1].top);
+            assert_eq!(ui.child_bounds(ui.pane.filter).top, filter.top);
         });
         DestroyWindow(b.hwnd);
         assert!(b.failures.is_empty(), "\n{}", b.failures.join("\n"));

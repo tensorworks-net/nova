@@ -1,6 +1,7 @@
 //! The pane below a file list. Its tree is a virtual list, so large folders cost nothing to show.
 use super::*;
-use crate::detail::{Check, Chosen, Detail, Tab, Tree};
+pub(super) use crate::detail::PEER_COLUMNS;
+use crate::detail::{ActivePeer, Check, Chosen, Detail, Tab, Tree};
 use crate::metadata::{Act, Shown};
 
 pub(super) const COLUMNS: [&str; 4] = ["Name", "Size", "Progress", "Priority"];
@@ -15,19 +16,19 @@ pub(super) const TAB_HEIGHT: i32 = 24;
 pub(super) struct Pane {
     pub tree: HWND,
     pub fields: HWND,
+    pub peers: HWND,
     pub filter: HWND,
     pub tabs: HWND,
     pub chosen: Cell<Chosen>,
     /// The tabs of the selected entry.
     shown: RefCell<Vec<Tab>>,
     listed: RefCell<Vec<Shown>>,
+    active: RefCell<Vec<ActivePeer>>,
     /// Tree nodes in view, by row.
     pub rows: RefCell<Vec<u32>>,
     /// Frame around the tree, the details or the note.
     pub body: Cell<RECT>,
     pub top: Cell<i32>,
-    /// Width of the buttons for the selected entry, at the end of the tabs.
-    pub buttons: Cell<i32>,
     detail: RefCell<Option<Shared>>,
     /// The previous tree stays on screen while a quick read replaces it.
     previous: RefCell<Option<(Shared, Vec<u32>)>>,
@@ -87,9 +88,25 @@ unsafe fn field_text(dest: *mut u16, capacity: i32, text: &str) {
     *dest.add(n) = 0;
 }
 
+/// Answer a list that asks for the text of a cell.
+unsafe fn cell_text(item: &mut LVITEMW, cells: impl Fn(usize) -> Option<Vec<String>>) {
+    if item.mask & LVIF_TEXT != 0 && !item.pszText.is_null() && item.cchTextMax > 0 {
+        let text = cells(item.iItem as usize).and_then(|cells| cells.into_iter().nth(item.iSubItem as usize));
+        field_text(item.pszText, item.cchTextMax, text.as_deref().unwrap_or_default());
+    }
+}
+
 unsafe extern "system" fn fields_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
     let handled = msg == WM_KEYDOWN && APP.with(|app| app.get().is_some_and(|ui| ui.field_key(w as u16)));
     if handled {
+        return 0;
+    }
+    table_proc(hwnd, msg, w, l, 0, 0)
+}
+
+unsafe extern "system" fn peers_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    let copy = msg == WM_KEYDOWN && w as u16 == VK_C && GetKeyState(VK_CONTROL as i32) < 0;
+    if copy && APP.with(|app| app.get().is_some_and(|ui| ui.copy_peer(selected_in(hwnd)))) {
         return 0;
     }
     table_proc(hwnd, msg, w, l, 0, 0)
@@ -123,7 +140,7 @@ pub(super) unsafe fn list_view(parent: HWND, id: usize, columns: &[&str], proc: 
         SendMessageW(list, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
     }
     // History owns its column names. Only the main window paints custom headers.
-    if matches!(id, TREE | FIELDS) {
+    if matches!(id, TREE | FIELDS | PEERS) {
         let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowSubclass(header, Some(header_proc), id, 0);
     }
@@ -134,6 +151,7 @@ impl Pane {
     pub unsafe fn new(parent: HWND) -> Self {
         let tree = list_view(parent, TREE, &COLUMNS, tree_proc);
         let fields = list_view(parent, FIELDS, &FIELD_COLUMNS, fields_proc);
+        let peers = list_view(parent, PEERS, &PEER_COLUMNS, peers_proc);
         let filter = edit_box(parent, FILTER, ES_AUTOHSCROLL as u32);
         SendMessageW(filter, EM_SETCUEBANNER, 1, w!("Filter files") as isize);
         let tabs = child(parent, WC_TABCONTROLW, TABS, WS_CLIPSIBLINGS, 0);
@@ -141,15 +159,16 @@ impl Pane {
         Self {
             tree,
             fields,
+            peers,
             filter,
             tabs,
             chosen: Cell::default(),
             shown: RefCell::default(),
             listed: RefCell::default(),
+            active: RefCell::default(),
             rows: RefCell::default(),
             body: Cell::default(),
             top: Cell::new(0),
-            buttons: Cell::new(0),
             detail: RefCell::default(),
             previous: RefCell::default(),
             theme: Cell::new(0),
@@ -210,8 +229,8 @@ impl Pane {
     }
 
     /// The tree comes first.
-    pub fn windows(&self) -> [HWND; 4] {
-        [self.tree, self.fields, self.filter, self.tabs]
+    pub fn windows(&self) -> [HWND; 5] {
+        [self.tree, self.fields, self.peers, self.filter, self.tabs]
     }
 
     /// Keep a few rows of the list in view.
@@ -242,12 +261,11 @@ impl Pane {
         let detail = self.detail.borrow();
         let detail = detail.as_ref().filter(|_| shown).map(|d| d.borrow());
         let tab = detail.as_ref().map(|d| d.tab(self.chosen.get()));
-        let fields = matches!(tab, Some(Tab::Related | Tab::Details | Tab::Peers))
+        let fields = matches!(tab, Some(Tab::Related | Tab::Details))
             || (tab == Some(Tab::Metadata) && detail.as_ref().is_some_and(|d| !d.metadata.is_empty()));
         let tree = tab == Some(Tab::Files) && detail.as_ref().is_some_and(|d| d.loading() || d.tree().is_some());
         let mut body = RECT { top: area.top + s.px(GAP + HEADER), ..area };
         InflateRect(&mut body, -1, -1);
-        let end = area.right - s.px(self.buttons.get());
         let mut filter = None;
         let strip = detail.as_ref().zip(tab).map(|(detail, tab)| {
             self.set_tabs(detail, tab);
@@ -258,11 +276,11 @@ impl Pane {
             SendMessageW(self.tabs, TCM_GETITEMRECT, 0, &mut first as *mut _ as isize);
             // A strip that was too narrow has scrolled, so measure from the first tab.
             let (top, right) = (body.top - last.bottom, area.left + last.right - first.left + s.px(5));
-            let strip = RECT { left: area.left, top, right: right.min(end), bottom: body.top };
+            let strip = RECT { left: area.left, top, right: right.min(area.right), bottom: body.top };
             if tree && detail.is_folder() {
-                let left = end - s.px(190);
+                let left = area.right - s.px(190);
                 let (left, top, right) = if left >= right + s.px(4) {
-                    (left, self.top.get(), end)
+                    (left, self.top.get(), area.right)
                 } else {
                     body.top += s.px(HEADER);
                     (area.left, strip.bottom + s.px(3), area.right)
@@ -276,6 +294,7 @@ impl Pane {
         layout.place(self.filter, filter);
         layout.place(self.tree, tree.then_some(body));
         layout.place(self.fields, fields.then_some(body));
+        layout.place(self.peers, (tab == Some(Tab::Peers)).then_some(body));
     }
 
     pub unsafe fn column_widths(&self, s: Scale, area: i32) {
@@ -284,6 +303,9 @@ impl Pane {
         }
         for (i, width) in [190, (area - 214).max(128)].into_iter().enumerate() {
             set_column_width(self.fields, i, s.px(width));
+        }
+        for (i, width) in [(area - 524).max(150), 130, 150, 110, 110].into_iter().enumerate() {
+            set_column_width(self.peers, i, s.px(width));
         }
     }
 
@@ -365,7 +387,27 @@ impl Win {
         self.refresh_detail();
     }
 
+    unsafe fn update_peers(&self) {
+        let pane = &self.pane;
+        let peers = pane.detail.borrow().as_ref().map_or(vec![], |d| d.borrow().peers.clone());
+        if *pane.active.borrow() == peers {
+            return;
+        }
+        let count = peers.len();
+        let picked = selected_in(pane.peers);
+        let old = pane.active.replace(peers);
+        let now = picked.and_then(|row| old.get(row)?.find(&pane.active.borrow()));
+        if old.len() != count {
+            SendMessageW(pane.peers, LVM_SETITEMCOUNT, count, (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize);
+        }
+        if picked != now {
+            select_in(pane.peers, now);
+        }
+        InvalidateRect(pane.peers, null(), 0);
+    }
+
     unsafe fn update_fields(&self) {
+        self.update_peers();
         let pane = &self.pane;
         let rows = pane.detail.borrow().as_ref().map_or(vec![], |d| {
             let d = d.borrow();
@@ -373,7 +415,7 @@ impl Win {
         });
         if *pane.listed.borrow() != rows {
             let count = rows.len();
-            let same_keys = matches!(pane.tab(), Some(Tab::Details | Tab::Peers))
+            let same_keys = pane.tab() == Some(Tab::Details)
                 && pane.listed.borrow().iter().map(|r| &r.name).eq(rows.iter().map(|r| &r.name));
             pane.listed.replace(rows);
             if !same_keys {
@@ -439,31 +481,63 @@ impl Win {
         }
     }
 
+    fn peer(&self, row: usize) -> Option<ActivePeer> {
+        self.pane.active.borrow().get(row).cloned()
+    }
+
+    unsafe fn copy_peer(&self, row: Option<usize>) -> bool {
+        row.and_then(|row| self.peer(row)).map(|peer| self.copy(&peer.copy)).is_some()
+    }
+
+    pub(super) unsafe fn peer_menu(&self, location: LPARAM) {
+        let place = menu_target(self.pane.peers, location, self.scale.get().px(16));
+        let Some((peer, point)) = place.and_then(|(row, point)| Some((self.peer(row)?, point))) else { return };
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, 1, wide(Action::Copy.label()).as_ptr());
+        // The peers can change while the menu is open.
+        if shell::track(self.hwnd, menu, point) == 1 {
+            self.copy(&peer.copy);
+        }
+    }
+
+    pub(super) unsafe fn peers_notify(&self, lparam: LPARAM) -> LRESULT {
+        let cells = |row| self.peer(row).map(|peer| peer.cells.to_vec());
+        match (*(lparam as *const NMHDR)).code {
+            NM_CUSTOMDRAW => return self.cells_draw(self.pane.peers, &*(lparam as *const NMCUSTOMDRAW), cells),
+            LVN_GETDISPINFOW => cell_text(&mut (*(lparam as *mut NMLVDISPINFOW)).item, cells),
+            _ => (),
+        }
+        0
+    }
+
     pub(super) unsafe fn fields_notify(&self, lparam: LPARAM) -> LRESULT {
         match (*(lparam as *const NMHDR)).code {
-            NM_CUSTOMDRAW => return self.field_draw(&*(lparam as *const NMCUSTOMDRAW)),
+            NM_CUSTOMDRAW => {
+                let cells = |row| self.field(row).map(|(s, _)| vec![s.name.clone(), s.line()]);
+                return self.cells_draw(self.pane.fields, &*(lparam as *const NMCUSTOMDRAW), cells);
+            }
             NM_DBLCLK => _ = self.activate_field(),
             LVN_GETDISPINFOW => {
-                let item = &mut (*(lparam as *mut NMLVDISPINFOW)).item;
-                if item.mask & LVIF_TEXT != 0 && !item.pszText.is_null() && item.cchTextMax > 0 {
-                    let text = self
-                        .field(item.iItem as usize)
-                        .and_then(|(s, _)| [s.name, s.value].into_iter().nth(item.iSubItem as usize));
-                    field_text(item.pszText, item.cchTextMax, text.as_deref().unwrap_or_default());
-                }
+                let cells = |row| self.field(row).map(|(s, _)| vec![s.name, s.value]);
+                cell_text(&mut (*(lparam as *mut NMLVDISPINFOW)).item, cells);
             }
             _ => (),
         }
         0
     }
 
-    unsafe fn field_draw(&self, draw: &NMCUSTOMDRAW) -> LRESULT {
+    /// Draw a row of a table that only has text.
+    unsafe fn cells_draw(
+        &self,
+        list: HWND,
+        draw: &NMCUSTOMDRAW,
+        cells: impl Fn(usize) -> Option<Vec<String>>,
+    ) -> LRESULT {
         if draw.dwDrawStage == CDDS_PREPAINT {
             return CDRF_NOTIFYITEMDRAW as _;
         }
-        let list = self.pane.fields;
         let row = draw.dwItemSpec;
-        let Some((shown, _)) = self.field(row).filter(|_| draw.dwDrawStage == CDDS_ITEMPREPAINT) else {
+        let Some(cells) = cells(row).filter(|_| draw.dwDrawStage == CDDS_ITEMPREPAINT) else {
             return CDRF_DODEFAULT as _;
         };
         let dc = draw.hdc;
@@ -474,10 +548,10 @@ impl Win {
             let selected = SendMessageW(list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) != 0;
             let hot = SendMessageW(list, LVM_GETHOTITEM, 0, 0) as usize == row;
             fill(dc, draw.rc, row_color(Tone::Plain, selected, hot));
-            for (i, value) in [shown.name.clone(), shown.line()].into_iter().enumerate() {
+            for (i, value) in cells.iter().enumerate() {
                 let Some(r) = cell_rect(header, draw.rc, i, s) else { continue };
                 if r.right > r.left {
-                    draw_text(dc, self.fonts.borrow().normal, INK, r, &value, false);
+                    draw_text(dc, self.fonts.borrow().normal, INK, r, value, false);
                 }
             }
         }

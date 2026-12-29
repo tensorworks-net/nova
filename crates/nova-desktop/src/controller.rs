@@ -312,7 +312,7 @@ pub enum Event {
         history: bool,
     },
     Locations(u64, Vec<Option<PathBuf>>),
-    ItemActivity(u64, Arc<nova_core::PeerScope>, Vec<metadata::Shown>, Vec<metadata::Shown>),
+    ItemActivity(u64, Arc<nova_core::PeerScope>, Vec<metadata::Shown>, Vec<crate::detail::ActivePeer>),
     Loaded(u64, Result<Box<Screen>, String>),
     Prepared(Box<Screen>),
     Finished(u64, Result<Outcome, String>),
@@ -2482,7 +2482,7 @@ impl Controller {
         // The desktop Delete key also goes through the transfer confirmation.
         let a = if a == Remove && s.location.page == Page::Transfers { DeleteTransfer } else { a };
         if s.location.page == Page::Transfers
-            && matches!(a, SetLocation | DeleteTransfer | Cancel | Pause | Resume | Priority(_))
+            && matches!(a, SetLocation | DeleteTransfer | Cancel | CancelMove | Pause | Resume | Priority(_))
         {
             let group = ui.transfer_selection();
             if group.len() > 1 && selected.is_some_and(|i| group.contains(&i)) {

@@ -58,8 +58,8 @@ downloads stay paused. For a folder download, use the top-level row.
 The row shows **Moving** and a violet progress bar until the move is done. It
 counts the bytes Nova checks before the move and, between drives, the bytes it
 copies. Moves run one at a time, and the others show **Waiting**.
-Choose **Cancel move** to keep the files where they were. If you quit Nova
-during a move, it cancels the move first.
+Right-click it and choose **Cancel move** to keep the files where they were.
+If you quit Nova during a move, it cancels the move first.
 
 Choose **Delete…** to remove the transfer and stop any unfinished download.
 The confirmation keeps downloaded files by default. Check **Also permanently
@@ -89,6 +89,9 @@ to copy just that value, such as a file hash or destination path.
 In **Transfers**, right-click a searchable metadata value and choose
 **Search for this value**. Nova opens **All files** with that field and
 value in the search box. The results include matching entries across indexes.
+
+The **Peers** tab lists the peers that send or get parts of the selected item
+now, with the download and upload speed of each. It is blank when there are none.
 
 Right-click **Transfers** in the left sidebar and choose **Pause all transfers**,
 or use the same button in the Transfers toolbar.

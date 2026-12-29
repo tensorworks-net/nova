@@ -1,8 +1,8 @@
 //! What the pane below a file list shows: the selected entry, its files and its details.
 use crate::graph::{Bar, Chart};
 use crate::metadata::{shown, Shown};
-use crate::view::{size, Action, DownloadState, Percent, Priority, Row};
-use nova_core::{FolderFile, Hit};
+use crate::view::{peer_copy, peer_id, size, Action, DownloadState, Percent, Priority, Row};
+use nova_core::{FolderFile, Hit, Peer};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ pub struct Detail {
     pub hit: Option<Hit>,
     pub details: Vec<Shown>,
     pub torrent: Vec<Shown>,
-    pub peers: Vec<Shown>,
+    pub peers: Vec<ActivePeer>,
     pub files: Files,
     /// Its last download.
     pub download: Option<Transfer>,
@@ -31,6 +31,34 @@ pub struct Detail {
     pub related: Vec<Shown>,
     /// Whether the metadata can be edited.
     pub own: bool,
+}
+
+/// The columns of the Peers tab. The first three are as on the Peers page.
+pub const PEER_COLUMNS: [&str; 5] = ["Address", "Client", "Peer ID", "Download", "Upload"];
+
+/// A peer that sends or gets parts of the entry now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePeer {
+    pub cells: [String; PEER_COLUMNS.len()],
+    /// What Copy takes, as on the Peers page.
+    pub copy: String,
+}
+
+impl ActivePeer {
+    pub fn new(peer: &Peer) -> Self {
+        // A direct connection can have no address.
+        let address = if peer.addr.is_empty() { "—".into() } else { peer.addr.clone() };
+        let speed = |rate| format!("{}/s", size(rate));
+        Self {
+            cells: [address, peer.client.clone(), peer_id(peer), speed(peer.download_rate), speed(peer.upload_rate)],
+            copy: peer_copy(peer),
+        }
+    }
+
+    /// Where the peer of this row is in newer rows, so that it stays selected.
+    pub fn find(&self, rows: &[Self]) -> Option<usize> {
+        rows.iter().position(|r| r.copy == self.copy && r.cells[0] == self.cells[0])
+    }
 }
 
 #[derive(Clone)]
@@ -162,11 +190,10 @@ impl Detail {
 
     pub fn fields(&self, tab: Tab) -> Vec<Shown> {
         match tab {
-            Tab::Files => vec![],
+            // These have tables of their own.
+            Tab::Files | Tab::Peers => vec![],
             Tab::Metadata => self.metadata.clone(),
             Tab::Related => self.related.clone(),
-            Tab::Peers if self.peers.is_empty() => vec![Shown::field("Peers", "No active peers for this item")],
-            Tab::Peers => self.peers.clone(),
             Tab::Details => {
                 let mut rows = Vec::new();
                 if let Some(download) = &self.download {
@@ -891,6 +918,36 @@ mod tests {
     }
     fn at(tree: &Tree, name: &str) -> usize {
         (0..tree.nodes.len()).find(|&i| tree.name(i) == name).unwrap()
+    }
+
+    #[test]
+    fn active_peers_have_columns_and_stay_the_same_row_at_another_speed() {
+        let mut peer = Peer {
+            bridge: None,
+            id: "5f1c".repeat(16),
+            addr: "192.168.1.20:4100".into(),
+            client: "Nova".into(),
+            block_port: 0,
+            last_seen_secs: 0,
+            rtt_ms: None,
+            download_rate: 3 << 20,
+            upload_rate: 0,
+        };
+        let first = ActivePeer::new(&peer);
+        assert_eq!(first.cells, ["192.168.1.20:4100", "Nova", "5f1c5f1c5f1c5f1c…", "3.0 MiB/s", "0 B/s"]);
+        assert_eq!(first.copy, peer.id);
+        peer.download_rate = 1024;
+        let slower = ActivePeer::new(&peer);
+        peer.addr.clear();
+        peer.id = "aa".repeat(32);
+        let direct = ActivePeer::new(&peer);
+        assert_eq!(direct.cells[0], "—");
+        assert_eq!(first.find(&[direct.clone(), slower]), Some(1));
+        assert_eq!(first.find(&[direct]), None);
+        // A bridge has its name in place of a peer ID, so its address is what can be used elsewhere.
+        (peer.bridge, peer.id, peer.addr) = (Some("bittorrent"), "BitTorrent".into(), "203.0.113.7:6881".into());
+        let bridge = ActivePeer::new(&peer);
+        assert_eq!((&bridge.cells[2][..], &bridge.copy[..]), ("BitTorrent", "203.0.113.7:6881"));
     }
 
     #[test]

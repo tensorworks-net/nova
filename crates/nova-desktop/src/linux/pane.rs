@@ -1,5 +1,5 @@
 use super::*;
-use crate::detail::{Check, Chosen, Tab, Tree};
+use crate::detail::{ActivePeer, Check, Chosen, Tab, Tree, PEER_COLUMNS};
 use crate::metadata::{Act, Shown, FIELD_COLUMNS};
 
 /// Marks a directory whose rows are added when it opens.
@@ -8,6 +8,7 @@ const HEIGHT: i32 = 236;
 /// The least height of the list and of the pane.
 const WIDTHS: [i32; 4] = [270, 100, 178, 96];
 const FIELD_WIDTHS: [i32; 2] = [190, 350];
+const PEER_WIDTHS: [i32; 5] = [230, 130, 160, 110, 110];
 const UPPER: i32 = 100;
 const LOWER: i32 = 130;
 const HEAD: i32 = 32;
@@ -23,14 +24,13 @@ pub(super) fn icon(folder: bool) -> &'static str {
 
 pub(super) struct Pane {
     pub split: gtk::Paned,
-    /// Buttons for the selected entry, at the end of the tabs.
-    pub buttons: Panel,
     panel: Panel,
     tabs: gtk::Notebook,
     filter: gtk::SearchEntry,
     body: gtk::Stack,
     tree: gtk::TreeView,
     fields: gtk::TreeView,
+    peers: gtk::TreeView,
     note: gtk::Label,
     spinner: gtk::Spinner,
     detail: RefCell<Option<Shared>>,
@@ -40,6 +40,8 @@ pub(super) struct Pane {
     updating: Cell<bool>,
     /// Rows of the current tab.
     listed: RefCell<Vec<Shown>>,
+    /// Rows of the Peers tab.
+    active: RefCell<Vec<ActivePeer>>,
     /// The selected row of the list above.
     selected: Box<dyn Fn() -> Option<usize>>,
     preview: std::rc::Weak<super::preview::Preview>,
@@ -48,6 +50,75 @@ pub(super) struct Pane {
 
 fn node(model: &gtk::TreeModel, iter: &gtk::TreeIter) -> usize {
     model.value(iter, 0).get::<u32>().unwrap_or(PENDING) as usize
+}
+
+/// A table that only has text. The column `grow` gets the room that is left.
+fn text_table(titles: &[&str], widths: &'static [i32], grow: usize) -> gtk::TreeView {
+    let view = gtk::TreeView::new();
+    view.set_enable_search(false);
+    view.set_headers_clickable(false);
+    for (i, title) in titles.iter().enumerate() {
+        let col = gtk::TreeViewColumn::new();
+        col.set_title(title);
+        col.set_resizable(true);
+        col.set_expand(i == grow);
+        col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
+        col.set_fixed_width(widths[i]);
+        col.set_min_width(76);
+        let cell = gtk::CellRendererText::new();
+        cell.set_foreground(Some("#253650"));
+        cell.set_padding(5, 2);
+        cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        cell.set_single_paragraph_mode(true);
+        TreeViewColumnExt::pack_start(&col, &cell, true);
+        TreeViewColumnExt::add_attribute(&col, &cell, "text", i as i32);
+        view.append_column(&col);
+    }
+    keep_widths(&view, grow, || widths.to_vec());
+    view
+}
+
+fn picked(view: &gtk::TreeView) -> Option<usize> {
+    let (model, iter) = view.selection().selected()?;
+    usize::try_from(model.path(&iter)?.indices().first().copied()?).ok()
+}
+
+/// Open the menu of a row, and copy the selected one with Ctrl+C.
+fn connect_rows(
+    view: &gtk::TreeView,
+    menu_for: impl Fn(usize) -> Option<gtk::Menu> + 'static,
+    copy: impl Fn(usize) + 'static,
+) {
+    let menu_for = Rc::new(menu_for);
+    let open = menu_for.clone();
+    view.connect_popup_menu(move |view| {
+        picked(view).and_then(|row| open(row)).is_some_and(|menu| popup_at_row(view, &menu))
+    });
+    view.connect_button_press_event(move |view, event| {
+        if event.button() != 3 || event.window() != view.bin_window() {
+            return press_row(view, event, None);
+        }
+        let (x, y) = event.position();
+        let Some(path) = view.path_at_pos(x as i32, y as i32).and_then(|hit| hit.0) else {
+            return glib::Propagation::Proceed;
+        };
+        view.grab_focus();
+        gtk::prelude::TreeViewExt::set_cursor(view, &path, None::<&gtk::TreeViewColumn>, false);
+        if let Some(menu) = picked(view).and_then(|row| menu_for(row)) {
+            menu.popup_at_pointer(Some(event));
+        }
+        glib::Propagation::Stop
+    });
+    view.connect_key_press_event(move |view, key| {
+        let ctrl = key.state().contains(gdk::ModifierType::CONTROL_MASK);
+        if !ctrl || key.keyval().to_lower() != gdk::keys::constants::c {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(row) = picked(view) {
+            copy(row);
+        }
+        glib::Propagation::Stop
+    });
 }
 
 impl Pane {
@@ -80,9 +151,6 @@ impl Pane {
         strip.set_height_request(HEAD);
         strip.pack_start(&tabs, false, false, 0);
         head.attach(&strip, 0, 0, 1, 1);
-        let buttons = Panel::new(Horizontal, GAP);
-        buttons.set_valign(gtk::Align::Center);
-        head.attach(&buttons, 2, 0, 1, 1);
         let filter = gtk::SearchEntry::new();
         filter.set_placeholder_text(Some("Filter files"));
         filter.set_width_chars(20);
@@ -100,10 +168,14 @@ impl Pane {
         let files = scroll(&tree);
         files.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         body.add_named(&files, "files");
-        let fields = gtk::TreeView::new();
-        fields.set_enable_search(false);
-        fields.set_headers_clickable(false);
+        let fields = text_table(&FIELD_COLUMNS, &FIELD_WIDTHS, 1);
         body.add_named(&scroll(&fields), "metadata");
+        let peers = text_table(&PEER_COLUMNS, &PEER_WIDTHS, 0);
+        // Without a model GTK shows no headers.
+        peers.set_model(Some(&gtk::ListStore::new(&[String::static_type(); PEER_COLUMNS.len()])));
+        let list = scroll(&peers);
+        list.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        body.add_named(&list, "peers");
         let note = label("", "muted");
         note.set_xalign(0.5);
         let message = Panel::new(Horizontal, 8);
@@ -121,14 +193,14 @@ impl Pane {
         head.set_valign(gtk::Align::Start);
         stack.add_overlay(&head);
         // Measure the pane itself. The overlay can be wider than the space
-        // available to it, especially when a selection adds action buttons.
-        let (entry, actions, content) = (filter.clone(), buttons.clone(), body.clone());
+        // available to it.
+        let (entry, content) = (filter.clone(), body.clone());
         stack.connect_size_allocate(move |stack, area| {
             // The inset on the second row must not change the threshold for moving back.
             let field = entry.preferred_width().1 - entry.margin_start() - entry.margin_end();
-            let needed = strip.preferred_width().1 + field + actions.preferred_width().1 + 2 * GAP;
+            let needed = strip.preferred_width().1 + field + GAP;
             let below = WidgetExt::is_visible(&entry) && needed > area.width();
-            let first = strip.preferred_height().1.max(actions.preferred_height().1);
+            let first = strip.preferred_height().1;
             let height = entry.preferred_height().1;
             let (top, extra) = if below { (first, GAP + height) } else { (first.max(height), 0) };
             if frame.margin_top() == top - 1 && content.margin_top() == extra {
@@ -138,7 +210,7 @@ impl Pane {
                 // Keep the same entry and parent to preserve focus and the query.
                 head.set_cell_top_attach(&entry, i32::from(below));
                 head.set_cell_left_attach(&entry, i32::from(!below));
-                head.set_cell_width(&entry, if below { 3 } else { 1 });
+                head.set_cell_width(&entry, if below { 2 } else { 1 });
                 let inset = if below { GAP + 1 } else { 0 };
                 entry.set_margin_start(inset);
                 entry.set_margin_end(inset);
@@ -179,13 +251,13 @@ impl Pane {
         });
         let pane = Rc::new(Self {
             split,
-            buttons,
             panel,
             tabs,
             filter,
             body,
             tree,
             fields,
+            peers,
             note,
             spinner,
             detail: RefCell::default(),
@@ -193,6 +265,7 @@ impl Pane {
             shown: RefCell::default(),
             updating: Cell::new(false),
             listed: RefCell::default(),
+            active: RefCell::default(),
             selected: Box::new(selected),
             preview: Rc::downgrade(preview),
             tint,
@@ -200,6 +273,7 @@ impl Pane {
         pane.columns();
         pane.connect(bus, options);
         pane.connect_fields(bus);
+        pane.connect_peers();
         pane.changed();
         pane.layout();
         pane
@@ -421,24 +495,6 @@ impl Pane {
 
     /// The table of the metadata tab.
     fn connect_fields(self: &Rc<Self>, bus: &Bus) {
-        for (i, title) in FIELD_COLUMNS.into_iter().enumerate() {
-            let col = gtk::TreeViewColumn::new();
-            col.set_title(title);
-            col.set_resizable(true);
-            col.set_expand(i == 1);
-            col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
-            col.set_fixed_width(FIELD_WIDTHS[i]);
-            col.set_min_width(76);
-            let cell = gtk::CellRendererText::new();
-            cell.set_foreground(Some("#253650"));
-            cell.set_padding(5, 2);
-            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            cell.set_single_paragraph_mode(true);
-            TreeViewColumnExt::pack_start(&col, &cell, true);
-            TreeViewColumnExt::add_attribute(&col, &cell, "text", i as i32);
-            self.fields.append_column(&col);
-        }
-        keep_widths(&self.fields, 1, || FIELD_WIDTHS.to_vec());
         let run = {
             let (weak, bus) = (Rc::downgrade(self), bus.clone());
             move |shown: &Shown, act: Act| match act {
@@ -463,7 +519,7 @@ impl Pane {
         });
         let menu_for = {
             let (weak, run) = (Rc::downgrade(self), run.clone());
-            Rc::new(move |row: usize| {
+            move |row: usize| {
                 let pane = weak.upgrade()?;
                 let (shown, own) = pane.field(row)?;
                 let id = pane.detail.borrow().as_ref()?.borrow().id;
@@ -476,42 +532,33 @@ impl Pane {
                 }
                 menu.show_all();
                 Some(menu)
-            })
-        };
-        let picked = |view: &gtk::TreeView| {
-            let (model, iter) = view.selection().selected()?;
-            usize::try_from(model.path(&iter)?.indices().first().copied()?).ok()
-        };
-        let open = menu_for.clone();
-        self.fields.connect_popup_menu(move |view| {
-            picked(view).and_then(|row| open(row)).is_some_and(|menu| popup_at_row(view, &menu))
-        });
-        self.fields.connect_button_press_event(move |view, event| {
-            if event.button() != 3 || event.window() != view.bin_window() {
-                return press_row(view, event, None);
             }
-            let (x, y) = event.position();
-            let Some(path) = view.path_at_pos(x as i32, y as i32).and_then(|hit| hit.0) else {
-                return glib::Propagation::Proceed;
-            };
-            view.grab_focus();
-            gtk::prelude::TreeViewExt::set_cursor(view, &path, None::<&gtk::TreeViewColumn>, false);
-            if let Some(menu) = picked(view).and_then(|row| menu_for(row)) {
-                menu.popup_at_pointer(Some(event));
-            }
-            glib::Propagation::Stop
-        });
+        };
         let weak = Rc::downgrade(self);
-        self.fields.connect_key_press_event(move |view, key| {
-            let ctrl = key.state().contains(gdk::ModifierType::CONTROL_MASK);
-            if !ctrl || key.keyval().to_lower() != gdk::keys::constants::c {
-                return glib::Propagation::Proceed;
-            }
-            if let Some((shown, _)) = weak.upgrade().zip(picked(view)).and_then(|(pane, row)| pane.field(row)) {
+        connect_rows(&self.fields, menu_for, move |row| {
+            if let Some((shown, _)) = weak.upgrade().and_then(|pane| pane.field(row)) {
                 run(&shown, Act::Copy);
             }
-            glib::Propagation::Stop
         });
+    }
+
+    fn connect_peers(self: &Rc<Self>) {
+        let peer = {
+            let weak = Rc::downgrade(self);
+            move |row: usize| weak.upgrade()?.active.borrow().get(row).cloned()
+        };
+        let copy = |peer: &ActivePeer| gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&peer.copy);
+        let picked = peer.clone();
+        let menu_for = move |row| {
+            let peer = picked(row)?;
+            let menu = gtk::Menu::new();
+            let item = gtk::MenuItem::with_label(Action::Copy.label());
+            item.connect_activate(move |_| copy(&peer));
+            menu.append(&item);
+            menu.show_all();
+            Some(menu)
+        };
+        connect_rows(&self.peers, menu_for, move |row| _ = peer(row).as_ref().map(copy));
     }
 
     fn field(&self, row: usize) -> Option<(Shown, bool)> {
@@ -605,7 +652,37 @@ impl Pane {
         self.layout();
     }
 
+    fn update_peers(&self) {
+        let peers = self.detail.borrow().as_ref().map_or(vec![], |d| d.borrow().peers.clone());
+        if *self.active.borrow() == peers {
+            return;
+        }
+        let picked = picked(&self.peers);
+        let old = self.active.replace(peers);
+        let peers = self.active.borrow();
+        let now = picked.and_then(|row| old.get(row)?.find(&peers));
+        let store = self.peers.model().and_then(|m| m.downcast::<gtk::ListStore>().ok());
+        let store = store.filter(|_| old.len() == peers.len()).unwrap_or_else(|| {
+            let store = gtk::ListStore::new(&[String::static_type(); PEER_COLUMNS.len()]);
+            peers.iter().for_each(|_| _ = store.append());
+            self.peers.set_model(Some(&store));
+            store
+        });
+        for (i, peer) in peers.iter().enumerate() {
+            let Some(iter) = store.iter_nth_child(None, i as i32) else { continue };
+            for (col, cell) in peer.cells.iter().enumerate() {
+                store.set_value(&iter, col as u32, &cell.to_value());
+            }
+        }
+        let selection = self.peers.selection();
+        match now {
+            Some(row) => selection.select_path(&gtk::TreePath::from_indicesv(&[row as i32])),
+            None => selection.unselect_all(),
+        }
+    }
+
     fn update_fields(&self) {
+        self.update_peers();
         let rows = self.detail.borrow().as_ref().map_or(vec![], |d| {
             let d = d.borrow();
             d.fields(d.tab(self.chosen.get()))
@@ -702,7 +779,8 @@ impl Pane {
         WidgetExt::set_visible(&self.tabs, tab.is_some());
         WidgetExt::set_visible(&self.filter, tree && folder);
         self.body.set_visible_child_name(match tab {
-            Some(Tab::Details | Tab::Related | Tab::Peers) => "metadata",
+            Some(Tab::Details | Tab::Related) => "metadata",
+            Some(Tab::Peers) => "peers",
             Some(Tab::Metadata) if fields => "metadata",
             Some(Tab::Files) if tree => "files",
             _ => "note",
@@ -773,6 +851,35 @@ pub(super) fn check_files() {
     pane.download();
     assert!(pane.fields.selection().selected().is_some());
     assert_eq!(pane.field(0).unwrap().0.value, "Complete");
+    pane.tabs.set_current_page(Some(Tab::Peers as u32));
+    assert_eq!(pane.body.visible_child_name().as_deref(), Some("peers"));
+    let titles: Vec<_> = pane.peers.columns().iter().map(|c| c.title().unwrap().to_string()).collect();
+    assert_eq!(titles, PEER_COLUMNS);
+    let count = || pane.peers.model().unwrap().iter_n_children(None);
+    assert_eq!(count(), 0, "a model without rows keeps the headers");
+    let peer = |id: &str, speed: &str| ActivePeer {
+        cells: ["10.0.0.2:41000", "Nova", id, speed, "0 B/s"].map(String::from),
+        copy: id.into(),
+    };
+    selected.borrow_mut().peers = vec![peer("b", "3.0 MiB/s")];
+    pane.download();
+    assert_eq!(count(), 1);
+    pane.peers.selection().select_path(&gtk::TreePath::from_indicesv(&[0]));
+    // The selection stays with its peer when others come, and goes when it leaves.
+    selected.borrow_mut().peers = vec![peer("a", "1.0 MiB/s"), peer("b", "2.0 MiB/s")];
+    pane.download();
+    assert_eq!((count(), picked(&pane.peers)), (2, Some(1)));
+    let speed = |row| {
+        let model = pane.peers.model().unwrap();
+        model.value(&model.iter_nth_child(None, row).unwrap(), 3).get::<String>().unwrap()
+    };
+    assert_eq!([speed(0), speed(1)], ["1.0 MiB/s", "2.0 MiB/s"]);
+    selected.borrow_mut().peers.pop();
+    pane.download();
+    assert_eq!((count(), picked(&pane.peers)), (1, None));
+    selected.borrow_mut().peers.clear();
+    pane.download();
+    assert_eq!(count(), 0);
     pane.tabs.set_current_page(Some(Tab::Files as u32));
     assert_eq!(pane.body.visible_child_name().as_deref(), Some("files"));
     assert!(window.pixbuf().is_some());
@@ -795,9 +902,6 @@ fn check_filter_layout(pane: &Pane, window: &gtk::OffscreenWindow, selected: &Sh
         )));
     }
     pane.set(Some(selected.clone()));
-    let action = gtk::Button::with_label("Open folder");
-    pane.buttons.add(&action);
-    action.show();
     pane.filter.set_text("Track");
     pane.filter.grab_focus();
     let resize = |width| {
@@ -812,32 +916,26 @@ fn check_filter_layout(pane: &Pane, window: &gtk::OffscreenWindow, selected: &Sh
     resize(960);
     let threshold = || {
         let field = pane.filter.preferred_width().1;
-        pane.tabs.preferred_width().1 + field + pane.buttons.preferred_width().1 + 2 * GAP
+        pane.tabs.preferred_width().1 + field + GAP
     };
     let needed = threshold();
     let check = |width, wrapped| {
         resize(width);
         let (x, y) = pane.filter.translate_coordinates(&pane.panel, 0, 0).unwrap();
         let (tx, ty) = pane.tabs.translate_coordinates(&pane.panel, 0, 0).unwrap();
-        let (bx, by) = pane.buttons.translate_coordinates(&pane.panel, 0, 0).unwrap();
         let (_, list) = pane.body.translate_coordinates(&pane.panel, 0, 0).unwrap();
         assert_eq!(pane.panel.allocated_width(), width);
         if wrapped {
             assert!(y >= ty + pane.tabs.allocated_height());
-            assert!(y >= by + pane.buttons.allocated_height());
         } else {
             assert!(x >= tx + pane.tabs.allocated_width());
-            assert!(x + pane.filter.allocated_width() <= bx);
+            assert_eq!(x + pane.filter.allocated_width(), width, "nothing is beside it");
         }
         assert!(y + pane.filter.allocated_height() <= list);
         assert_eq!(pane.filter.text().as_str(), "Track");
         assert!(pane.filter.is_focus());
     };
     check(needed, false);
-    check(needed - 1, true);
-    action.hide();
-    check(needed - 1, false);
-    action.show();
     check(needed - 1, true);
     pane.tabs.set_current_page(Some(Tab::Details as u32));
     resize(needed - 1);

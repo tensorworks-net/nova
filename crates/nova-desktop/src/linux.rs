@@ -1592,12 +1592,13 @@ impl Linux {
         }
         self.download.set_sensitive(ready);
         clear(&self.selection);
-        clear(&self.pane.buttons);
-        let buttons = if WidgetExt::is_visible(&self.foot) { &self.selection } else { &self.pane.buttons };
-        for a in row.bar() {
-            buttons.add(&button(&self.bus, a, index, a == Action::FollowRow));
+        // An entry with tabs has its actions in its menu.
+        if WidgetExt::is_visible(&self.foot) {
+            for &a in &row.actions {
+                self.selection.add(&button(&self.bus, a, index, false));
+            }
+            self.selection.show_all();
         }
-        buttons.show_all();
     }
 
     /// Show the form of a page. The same page keeps what was typed.

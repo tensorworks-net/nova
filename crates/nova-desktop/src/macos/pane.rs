@@ -4,7 +4,7 @@ use super::kit::*;
 use super::table::{Cell, Hooks, Key, Lead, Look, Table, LIST};
 use super::{row_menu, DownloadOptions};
 use crate::controller::{Bus, Event};
-use crate::detail::{Chosen, Detail, Shared, Tab, Tree};
+use crate::detail::{ActivePeer, Chosen, Detail, Shared, Tab, Tree, PEER_COLUMNS};
 use crate::metadata::{Act as Field, Shown, FIELD_COLUMNS};
 use crate::view::{Action, Tone};
 use objc2::rc::Retained;
@@ -37,8 +37,6 @@ pub struct Links {
 
 pub struct Pane {
     pub panel: Retained<Area>,
-    /// Buttons for the selected entry, beside the tabs.
-    pub buttons: Retained<NSStackView>,
     tabs: Retained<NSSegmentedControl>,
     filter: Retained<NSSearchField>,
     fit_filter: Rc<dyn Fn()>,
@@ -46,6 +44,7 @@ pub struct Pane {
     watch: RefCell<Option<Retained<Typed>>>,
     files: Table,
     fields: Table,
+    peers: Table,
     message: Retained<NSStackView>,
     note: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
@@ -57,6 +56,7 @@ pub struct Pane {
     nodes: RefCell<Vec<u32>>,
     /// The metadata in the table.
     listed: RefCell<Vec<Shown>>,
+    active: RefCell<Vec<ActivePeer>>,
     links: Links,
 }
 
@@ -72,8 +72,6 @@ impl Pane {
         let filter = NSSearchField::new(main());
         dress(&filter);
         filter.setPlaceholderString(Some(&ns("Filter files")));
-        let buttons = line(5.);
-        head.addArrangedSubview(&buttons);
         height(&head, HEAD);
         let body = Area::new(Some(0xffffff), Some(BORDER));
         let all = column(0.);
@@ -83,8 +81,7 @@ impl Pane {
         inside(&panel, &all, [0.; 4]);
         panel.heightAnchor().constraintGreaterThanOrEqualToConstant(LOWER).setActive(true);
 
-        // The spring measures the gap between the tabs and the current
-        // actions. Keep the search field out of that measurement, even
+        // The spring measures the room beside the tabs. Keep the search field out of that measurement, even
         // while it has focus, and let it fill a second row when needed.
         filter.setTranslatesAutoresizingMaskIntoConstraints(false);
         panel.addSubview(&filter);
@@ -136,7 +133,10 @@ impl Pane {
         files.title_columns(columns.map(|(name, _)| (name, name == "Size")));
         let columns = [(FIELD_COLUMNS[0], 190.), (FIELD_COLUMNS[1], 350.)];
         let fields = Table::new(&columns, Look { grow: 1, ..LIST }, Hooks::default());
-        for frame in [&files.frame, &fields.frame] {
+        let widths = [230., 130., 160., 110., 110.];
+        let columns: Vec<_> = PEER_COLUMNS.into_iter().zip(widths).collect();
+        let peers = Table::new(&columns, LIST, Hooks::default());
+        for frame in [&files.frame, &fields.frame, &peers.frame] {
             inside(&body, frame, [1.; 4]);
         }
         let message = line(8.);
@@ -153,7 +153,6 @@ impl Pane {
 
         let pane = Rc::new(Self {
             panel,
-            buttons,
             tabs,
             filter,
             fit_filter,
@@ -161,6 +160,7 @@ impl Pane {
             watch: RefCell::default(),
             files,
             fields,
+            peers,
             message,
             note,
             spinner,
@@ -169,11 +169,13 @@ impl Pane {
             shown: RefCell::default(),
             nodes: RefCell::default(),
             listed: RefCell::default(),
+            active: RefCell::default(),
             links,
         });
         pane.connect();
         pane.connect_files();
         pane.connect_fields();
+        pane.connect_peers();
         pane.changed();
         pane.layout();
         pane
@@ -337,6 +339,27 @@ impl Pane {
         });
     }
 
+    fn connect_peers(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let peer = move |row: usize| weak.upgrade()?.active.borrow().get(row).cloned();
+        self.peers.hook(|hooks| {
+            let own = peer.clone();
+            hooks.cell = Box::new(move |row, col| {
+                let text = own(row).and_then(|peer| peer.cells.into_iter().nth(col));
+                text.map(Cell::text).unwrap_or_default()
+            });
+            let own = peer.clone();
+            hooks.key =
+                Box::new(move |key, row| own(row).filter(|_| key == Key::Copy).map(|peer| copy(&peer.copy)).is_some());
+            hooks.menu = Box::new(move |row| {
+                let peer = peer(row)?;
+                let menu = menu("");
+                menu.addItem(&item(Action::Copy.label(), move || copy(&peer.copy)));
+                Some(menu)
+            });
+        });
+    }
+
     fn act(&self, shown: &Shown, act: Field) {
         match act {
             Field::Open => self.links.bus.send(Event::Open(shown.link().unwrap_or_default().into())),
@@ -392,7 +415,26 @@ impl Pane {
         self.layout();
     }
 
+    fn update_peers(&self) {
+        let peers = self.detail.borrow().as_ref().map_or(vec![], |d| d.borrow().peers.clone());
+        if *self.active.borrow() == peers {
+            return;
+        }
+        let picked = self.peers.picked();
+        let old = self.active.replace(peers);
+        let (count, now) = {
+            let peers = self.active.borrow();
+            (peers.len(), picked.and_then(|row| old.get(row)?.find(&peers)))
+        };
+        if (old.len(), picked) == (count, now) {
+            self.peers.refresh();
+        } else {
+            self.peers.show(count, now, Some(self.peers.top()));
+        }
+    }
+
     fn update_fields(&self) {
+        self.update_peers();
         let rows = self.detail.borrow().as_ref().map_or(vec![], |d| {
             let d = d.borrow();
             d.fields(d.tab(self.chosen.get()))
@@ -484,11 +526,12 @@ impl Pane {
         self.tabs.setHidden(tab.is_none());
         self.filter.setHidden(!(tree && folder));
         (self.fit_filter)();
-        let fields =
-            matches!(tab, Some(Tab::Details | Tab::Related | Tab::Peers)) || (tab == Some(Tab::Metadata) && fields);
+        let fields = matches!(tab, Some(Tab::Details | Tab::Related)) || (tab == Some(Tab::Metadata) && fields);
         self.files.frame.setHidden(!tree);
         self.fields.frame.setHidden(!fields);
-        self.message.setHidden(tree || fields);
+        let peers = tab == Some(Tab::Peers);
+        self.peers.frame.setHidden(!peers);
+        self.message.setHidden(tree || fields || peers);
         if tree {
             self.files.refresh();
         }

@@ -487,6 +487,20 @@ pub struct NetworkStatus {
     pub up: u64,
 }
 
+/// The start of a peer ID. A bridge has its name instead.
+pub fn peer_id(peer: &nova_core::Peer) -> String {
+    if peer.bridge.is_some() {
+        peer.id.clone()
+    } else {
+        format!("{}…", peer.id.chars().take(16).collect::<String>())
+    }
+}
+
+/// What Copy takes from a peer.
+pub fn peer_copy(peer: &nova_core::Peer) -> String {
+    if peer.bridge.is_some() { &peer.addr } else { &peer.id }.clone()
+}
+
 impl NetworkStatus {
     pub fn from_peers(peers: &[nova_core::Peer]) -> Self {
         let mut status = Self { peers: peers.len(), ..Self::default() };
@@ -680,32 +694,6 @@ impl Row {
     pub fn download(&self) -> Option<crate::detail::Transfer> {
         (!self.facts.is_empty())
             .then(|| crate::detail::Transfer { chart: self.chart.clone(), facts: self.facts.clone() })
-    }
-
-    /// The actions with a button beside the pane's tabs. Download has its own above the list,
-    /// and Open folder and Preview are only in the menu of the row.
-    pub fn bar(&self) -> impl Iterator<Item = Action> + '_ {
-        // Only entries in My Indexes offer Fields. Keep their file and folder
-        // actions in the row menu, including while a download is running.
-        let menu_only = matches!(self.kind, Kind::File | Kind::Folder) && self.actions.contains(&Action::Fields);
-        self.actions.iter().copied().filter(move |a| {
-            if menu_only {
-                return false;
-            }
-            if self.job.is_some() {
-                return matches!(a, Action::Pause | Action::Resume | Action::Cancel | Action::CancelMove);
-            }
-            !matches!(
-                a,
-                Action::Reveal
-                    | Action::Preview
-                    | Action::Download
-                    | Action::CopyUrl
-                    | Action::CopyVersionUrl
-                    | Action::SetLocation
-                    | Action::DeleteTransfer
-            )
-        })
     }
 
     pub fn key(&self) -> RowKey {
@@ -1687,7 +1675,7 @@ impl Screen {
                         cells: [
                             p.addr.clone(),
                             p.client.clone(),
-                            if p.bridge.is_some() { p.id.clone() } else { format!("{}…", &p.id[..16]) },
+                            peer_id(&p),
                             ping.clone(),
                             if p.bridge.is_some() { "Connected".into() } else { format!("{} s ago", p.last_seen_secs) },
                         ],
@@ -1698,7 +1686,7 @@ impl Screen {
                         } else {
                             format!("Peer ID\n{}\n\n{}\n{transport}\n{ping}", p.id, p.addr)
                         },
-                        copy: if p.bridge.is_some() { p.addr } else { p.id },
+                        copy: peer_copy(&p),
                         actions: vec![Info, Copy],
                         ..Default::default()
                     });

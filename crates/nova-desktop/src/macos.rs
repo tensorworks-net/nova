@@ -675,10 +675,11 @@ impl Mac {
         }
         self.download.setEnabled(ready);
         clear(&self.selection);
-        clear(&self.pane.buttons);
-        let buttons = if self.foot.isHidden() { &self.pane.buttons } else { &self.selection };
-        for action in row.bar() {
-            buttons.addArrangedSubview(&button(&self.bus, action, index, action == Action::FollowRow));
+        // An entry with tabs has its actions in its menu.
+        if !self.foot.isHidden() {
+            for &action in &row.actions {
+                self.selection.addArrangedSubview(&button(&self.bus, action, index, false));
+            }
         }
     }
 

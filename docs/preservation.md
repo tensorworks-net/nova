@@ -20,7 +20,8 @@ New desktop profiles start with a managed folder inside Downloads unless
 you choose another preservation location. Changing the download folder
 later leaves existing replicas in place. Use **Settings > Preservation**
 to move them. **Transfers** then shows **Preserved data** with a progress bar
-until everything is in the new location. **Cancel move** keeps it where it was.
+until everything is in the new location. Right-click the row and choose
+**Cancel move** to keep it where it was.
 Both public and private indexes use these locations and
 share their limits. Nova keeps the policy for each index in the profile.
 

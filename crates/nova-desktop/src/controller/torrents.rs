@@ -1,5 +1,6 @@
 //! Torrent files and magnet links that Nova was asked to open.
 use super::*;
+use crate::detail::ActivePeer;
 use crate::view::{duration, size};
 use nova_core::{Magnet, Torrent, BITTORRENT};
 
@@ -101,33 +102,6 @@ fn activity(status: nova_core::TorrentStatus) -> Vec<metadata::Shown> {
     rows
 }
 
-fn peer_rows(peers: Vec<nova_core::Peer>) -> Vec<metadata::Shown> {
-    peers
-        .into_iter()
-        .map(|peer| {
-            let identity = if peer.bridge.is_some() {
-                peer.id.clone()
-            } else {
-                format!("Nova · {}…", peer.id.chars().take(16).collect::<String>())
-            };
-            let client = if peer.client == "Unknown" || peer.client == "Nova" {
-                String::new()
-            } else {
-                format!(" · {}", peer.client)
-            };
-            let name = if peer.addr.is_empty() { "Direct peer".into() } else { peer.addr };
-            metadata::Shown::field(
-                name,
-                format!(
-                    "↓ {}/s    ↑ {}/s    ·    {identity}{client}",
-                    size(peer.download_rate),
-                    size(peer.upload_rate)
-                ),
-            )
-        })
-        .collect()
-}
-
 impl Controller {
     pub(super) fn refresh_activity(&mut self) {
         let Some(shared) = &self.detail else {
@@ -145,14 +119,17 @@ impl Controller {
         self.reading_activity = Some(id);
         std::thread::spawn(move || {
             let scope = scope.unwrap_or_else(|| Arc::new(node.peer_scope(&hit, &members)));
-            let peers = match node.item_peers(&scope) {
-                Ok(peers) => peer_rows(peers),
-                Err(e) => vec![metadata::Shown::field("Peers", e)],
-            };
-            let rows = match node.torrent_status(&hit) {
+            let mut rows = match node.torrent_status(&hit) {
                 Ok(Some(status)) => activity(status),
                 Ok(None) => vec![],
                 Err(e) => vec![metadata::Shown::field("BitTorrent", e)],
+            };
+            let peers = match node.item_peers(&scope) {
+                Ok(peers) => peers.iter().map(ActivePeer::new).collect(),
+                Err(e) => {
+                    rows.push(metadata::Shown::field("Peers", e));
+                    vec![]
+                }
             };
             bus.send(Event::ItemActivity(id, scope, rows, peers));
         });

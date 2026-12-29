@@ -81,7 +81,9 @@ impl TransferSelection {
             return single.to_vec();
         }
         let mut options = vec![];
-        for action in [Pause, Resume, Priority(super::Priority::Normal), SetLocation, Cancel, DeleteTransfer] {
+        for action in
+            [Pause, Resume, Priority(super::Priority::Normal), SetLocation, Cancel, CancelMove, DeleteTransfer]
+        {
             let available = self.items.iter().any(|&i| {
                 let Some(row) = rows.get(i) else {
                     return matches!(action, SetLocation | DeleteTransfer) && rows.transfer_key(i).is_some();
@@ -119,6 +121,9 @@ fn transfer_selection_toggles_extends_and_tracks_rows_across_sorts() {
     sel.click(Some(3), 1, false, true);
     assert_eq!(sel.indices(), [1, 2, 3]);
     assert_eq!(sel.menu(&old, 3, &[]), [Action::SetLocation, Action::DeleteTransfer]);
+    let mut moving = rows(&[1, 2, 3, 4]);
+    moving[3].actions = vec![Action::Reveal, Action::CancelMove];
+    assert_eq!(sel.menu(&moving, 3, &[]), [Action::SetLocation, Action::CancelMove, Action::DeleteTransfer]);
     let new = rows(&[1, 4, 3, 5]);
     sel.restore(&old, &new, Some(2), true);
     assert_eq!(sel.indices(), [0, 2]);

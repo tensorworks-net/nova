@@ -69,6 +69,7 @@ const ADVANCED: usize = 411;
 const STATUS: usize = 404;
 const TREE: usize = 405;
 const FILTER: usize = 406;
+const PEERS: usize = 407;
 const FIELDS: usize = 408;
 const TABS: usize = 410;
 const FORM_BUTTON: usize = 1000;
@@ -712,7 +713,8 @@ struct Win {
     table: HWND,
     search: HWND,
     tools: [HWND; 6],
-    row: [HWND; 5],
+    /// What the selected row offers, below a list without tabs.
+    row: [HWND; 2],
     /// A row was painted before it was read.
     /// Whether rows were painted that had not been read yet.
     blank: Cell<bool>,
@@ -1387,7 +1389,7 @@ impl Win {
             );
         }
         // An empty image list sets the native row height.
-        for list in [self.table, self.pane.tree, self.pane.fields] {
+        for list in [self.table, self.pane.tree, self.pane.fields, self.pane.peers] {
             let images = ImageList_Create(1, scale.px(ROW_HEIGHT), ILC_COLOR32, 1, 1);
             let old = SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images);
             if old != 0 {
@@ -1415,16 +1417,15 @@ impl Win {
     }
     fn width(a: Action) -> i32 {
         match a {
-            Action::PauseAll | Action::ResumeAll | Action::SeedExisting => 166,
-            Action::Cancel | Action::Pause | Action::Resume => 130,
-            Action::Import | Action::Fields | Action::AdvancedSearch => 114,
-            Action::Add | Action::Publish | Action::Info | Action::Remove | Action::Copy => 76,
+            Action::PauseAll | Action::ResumeAll => 166,
+            Action::Import | Action::AdvancedSearch => 114,
+            Action::Add | Action::Publish | Action::Info | Action::Copy => 76,
             _ => 104,
         }
     }
     unsafe fn row_actions(&self, layout: &mut Layout) {
         let s = self.scale.get();
-        let (w, h) = self.client();
+        let (_, h) = self.client();
         let v = self.view.borrow();
         let row = v.row(self.selected());
         let ready = row.as_ref().is_some_and(|r| r.actions.contains(&Action::Download));
@@ -1438,14 +1439,9 @@ impl Win {
                 EnableWindow(hwnd, on.into());
             }
         }
-        let actions: Vec<_> = row.iter().flat_map(|r| r.bar()).collect();
-        let (mut x, mut y) = (self.side() + MARGIN, s.px(h - 55));
-        if v.pane {
-            let all = actions.iter().map(|&a| Self::width(a) + 4).sum::<i32>();
-            self.pane.buttons.set(all);
-            (x, y) = (w - GUTTER - all + 4, self.pane.top.get());
-        }
-        let mut actions = actions.into_iter();
+        // An entry with tabs has its actions in its menu.
+        let mut actions = row.iter().filter(|_| !v.pane).flat_map(|r| r.actions.iter().copied());
+        let (mut x, y) = (self.side() + MARGIN, s.px(h - 55));
         for hwnd in &self.row {
             if let Some(a) = actions.next() {
                 if text(*hwnd) != a.label() {
@@ -1538,7 +1534,7 @@ impl Win {
 
         // Keep the list contents on a vertical move. Changing column widths,
         // however, can paint a header synchronously at an intermediate size.
-        let lists = [self.table, self.pane.tree, self.pane.fields];
+        let lists = [self.table, self.pane.tree, self.pane.fields, self.pane.peers];
         let mut paused = Vec::new();
         let mut moved = Vec::new();
         for (hwnd, bounds, flags) in &mut layout.changes {
@@ -1812,6 +1808,8 @@ impl Win {
             Some(&pane::COLUMNS[..])
         } else if list == self.pane.fields {
             Some(&pane::FIELD_COLUMNS[..])
+        } else if list == self.pane.peers {
+            Some(&pane::PEER_COLUMNS[..])
         } else {
             None
         };
@@ -1964,7 +1962,7 @@ impl Win {
                 Some(Action::AdvancedSearch)
             }
             TOOLS..ROW => v.tools.get(id - TOOLS).copied(),
-            ROW..ROW_END => v.row(row).and_then(|r| r.bar().nth(id - ROW)),
+            ROW..ROW_END => v.row(row).and_then(|r| r.actions.get(id - ROW).copied()),
             _ => None,
         };
         if action == Some(Action::Add) {
@@ -2101,6 +2099,9 @@ impl Win {
         if hdr.hwndFrom == self.pane.fields {
             return self.fields_notify(lparam);
         }
+        if hdr.hwndFrom == self.pane.peers {
+            return self.peers_notify(lparam);
+        }
         if hdr.hwndFrom == self.pane.tabs && hdr.code == TCN_SELCHANGE {
             if let Some(tab) = self.pane.selected_tab() {
                 self.show_tab(tab);
@@ -2155,15 +2156,9 @@ impl Win {
         if row != self.selected() {
             return false;
         }
-        let before = self.pane.buttons.get();
         let mut layout = Layout { parent: self.hwnd, changes: Vec::new() };
         self.row_actions(&mut layout);
-        if before != self.pane.buttons.get() && IsWindowVisible(self.pane.filter) != 0 {
-            // A new set of buttons can move the filter and the file list below it.
-            self.layout(false);
-        } else {
-            layout.apply(false);
-        }
+        layout.apply(false);
         true
     }
     unsafe fn row_menu(&self, location: LPARAM) {
@@ -3889,6 +3884,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_CONTEXTMENU if w as HWND == ui.nav => ui.nav_menu(l),
             WM_CONTEXTMENU if w as HWND == ui.pane.tree => ui.tree_menu(l),
             WM_CONTEXTMENU if w as HWND == ui.pane.fields => ui.field_menu(l),
+            WM_CONTEXTMENU if w as HWND == ui.pane.peers => ui.peer_menu(l),
             WM_SETCURSOR
                 if (l & 0xffff) as u32 == HTCLIENT
                     && w as HWND == hwnd
@@ -4974,8 +4970,31 @@ fn a_selected_folder_shows_a_tree_that_follows_the_mouse_and_keyboard() {
         assert_eq!(names(), ["Album", "Disc 1", "b.txt"]);
         ui.show_tab(crate::detail::Tab::Details);
         assert!(shows(ui.pane.fields) && !shows(ui.pane.tree) && !shows(ui.pane.filter));
+        ui.show_tab(crate::detail::Tab::Peers);
+        let count = || SendMessageW(ui.pane.peers, LVM_GETITEMCOUNT, 0, 0);
+        assert!(shows(ui.pane.peers) && !shows(ui.pane.fields) && !shows(ui.pane.tree) && !shows(ui.pane.filter));
+        assert_eq!((count(), ui.pane.note()), (0, String::new()));
+        let header = SendMessageW(ui.pane.peers, LVM_GETHEADER, 0, 0) as HWND;
+        assert_eq!(SendMessageW(header, HDM_GETITEMCOUNT, 0, 0), pane::PEER_COLUMNS.len() as isize);
+        let peer = |id: &str| crate::detail::ActivePeer {
+            cells: ["10.0.0.2:41000", "Nova", id, "3.0 MiB/s", "0 B/s"].map(String::from),
+            copy: id.into(),
+        };
+        album.borrow_mut().peers = vec![peer("b")];
+        ui.refresh_download();
+        select_in(ui.pane.peers, Some(0));
+        // The selection stays with its peer when others come, and goes when it leaves.
+        album.borrow_mut().peers = vec![peer("a"), peer("b")];
+        ui.refresh_download();
+        assert_eq!((count(), selected_in(ui.pane.peers)), (2, Some(1)));
+        album.borrow_mut().peers.pop();
+        ui.refresh_download();
+        assert_eq!((count(), selected_in(ui.pane.peers)), (1, None));
+        album.borrow_mut().peers.clear();
+        ui.refresh_download();
+        assert_eq!(count(), 0);
         ui.show_tab(crate::detail::Tab::Files);
-        assert!(shows(ui.pane.tree));
+        assert!(shows(ui.pane.tree) && !shows(ui.pane.peers));
 
         let before = ui.child_bounds(ui.table);
         let divider = ui.pane.top.get() - 2;

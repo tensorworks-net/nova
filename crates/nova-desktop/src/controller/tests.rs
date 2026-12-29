@@ -334,14 +334,11 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), None);
     assert_eq!(row.actions, [Action::Download, Action::Preview]);
-    assert_eq!(row.bar().next(), None);
     c.handle(Event::Run(Action::Download, Some(0)), &ui);
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), Some(DownloadState::InProgress));
     let running = [Action::Reveal, Action::Pause, Action::Priority(Priority::Normal), Action::Cancel, Action::Preview];
     assert_eq!(row.actions, running);
-    // Open folder and Preview are in the menu, without a button beside the tabs.
-    assert_eq!(row.bar().collect::<Vec<_>>(), [Action::Pause, Action::Cancel]);
     let job = row.job.unwrap();
     c.handle(Event::Run(Action::Download, Some(0)), &ui);
     assert_eq!(c.downloads.len(), 1);
@@ -349,15 +346,12 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.job, Some(job));
     assert!(row.actions.contains(&Action::Cancel));
-    assert!(row.bar().any(|a| a == Action::Cancel));
     assert!(row.actions.contains(&Action::Reveal));
-    assert!(!row.bar().any(|a| a == Action::Reveal));
     c.present(&ui, Box::new(index));
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.job, Some(job));
     assert!(row.actions.contains(&Action::Remove));
     assert!(row.actions.contains(&Action::Cancel));
-    assert_eq!(row.bar().next(), None);
     while !c.downloads.is_empty() {
         c.handle(events.recv_timeout(Duration::from_secs(5)).unwrap(), &ui);
     }
@@ -367,7 +361,6 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     assert!(!row.actions.contains(&Action::Download));
     assert!(row.actions.contains(&Action::Reveal));
     assert!(!row.actions.contains(&Action::Cancel));
-    assert_eq!(row.bar().next(), None);
     for present in [true, false] {
         if !present {
             std::fs::remove_file(folder.join("example.txt")).unwrap();
@@ -560,8 +553,18 @@ fn a_moving_download_shows_its_progress_in_every_list_and_can_be_cancelled() {
     let row = &c.current.as_ref().unwrap().rows[1];
     assert_eq!((row.cells[1].as_str(), row.job, row.saved.as_ref()), ("Complete", None, Some(&old)));
 
-    // Quitting stops what is on its way and what waits.
+    // The menu of a selection cancels all of its moves.
     ui.group.replace(vec![0, 1]);
+    let busy = c.moves.hold();
+    c.handle(Event::Run(Action::SetLocation, Some(1)), &ui);
+    assert!(c.is_moving());
+    c.handle(Event::Run(Action::CancelMove, Some(1)), &ui);
+    drop(busy);
+    settle(&mut c, &events, &ui);
+    assert_eq!((c.status.as_str(), c.is_moving()), ("Move cancelled", false));
+    assert!(old.is_file() && std::fs::read_dir(&new).unwrap().next().is_none());
+
+    // Quitting stops what is on its way and what waits.
     let busy = c.moves.hold();
     c.handle(Event::Run(Action::SetLocation, Some(1)), &ui);
     drop(busy);
@@ -1297,7 +1300,6 @@ fn folder_files_only_appear_in_the_details_pane() {
     assert_eq!(row.activation(false), None);
     for row in c.current.as_ref().unwrap().rows.iter() {
         assert!(row.actions.contains(&Action::Reveal));
-        assert!(!row.bar().any(|a| a == Action::Reveal));
     }
     let sorted = Location { sort: Some(Sort { column: 2, descending: true }), ..page.clone() };
     let mut sorted = Screen::load(&c.node, sorted, None).unwrap();
@@ -3753,15 +3755,21 @@ fn peer_tab_follows_the_selected_file_and_rejects_stale_updates() {
     };
     c.handle(Event::Select(Some(0)), &ui);
     c.handle(read(), &ui);
-    let rows = || c.detail.as_ref().unwrap().borrow().fields(Tab::Peers);
-    assert!(rows().iter().any(|r| r.value.contains("↑") && r.value.contains("Nova")));
+    {
+        let detail = c.detail.as_ref().unwrap().borrow();
+        let [peer] = &detail.peers[..] else { panic!("{:?}", detail.peers) };
+        assert_eq!(peer.cells[1..4], ["Nova".to_owned(), format!("{}…", &peer.copy[..16]), "0 B/s".into()]);
+        assert_ne!(peer.cells[4], "0 B/s");
+    }
     c.refresh_activity();
     let stale = read();
     c.handle(Event::Select(Some(1)), &ui);
     c.handle(stale, &ui);
     assert!(c.detail.as_ref().unwrap().borrow().peers.is_empty());
     c.handle(read(), &ui);
-    assert_eq!(c.detail.as_ref().unwrap().borrow().fields(Tab::Peers)[0].value, "No active peers for this item");
+    let detail = c.detail.as_ref().unwrap().borrow();
+    assert!(detail.has(Tab::Peers) && detail.peers.is_empty());
+    assert_eq!(detail.note(crate::detail::Chosen::default().choose(&detail, Tab::Peers)), "");
 }
 
 #[test]
