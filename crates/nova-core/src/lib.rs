@@ -34,6 +34,7 @@ mod merkle;
 mod mirrors;
 #[doc(hidden)]
 pub mod model;
+mod moving;
 mod nested;
 mod net;
 mod pins;

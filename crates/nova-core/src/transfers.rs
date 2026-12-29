@@ -242,9 +242,10 @@ impl Nova {
             extensions::save(&self.profile, &settings)
         };
         match preservation {
-            Some(locations) => {
-                crate::replication::configure(&self.profile, locations, forget_offline, |stores| commit(Some(stores)))
-            }
+            Some(locations) => crate::moving::Moving::unseen(|moving| {
+                let commit = |stores| commit(Some(stores));
+                crate::replication::configure(&self.profile, locations, forget_offline, moving, commit)
+            }),
             None => commit(None),
         }
     }
@@ -1485,7 +1486,7 @@ fn place_download(
     if retrieved.partial && file.plain.is_none() && matches!(reader, Reader::Plain) {
         let dest = unique_path(&dir, &name);
         check_cancel(cancel)?;
-        edit::stage(stored, &dest)?;
+        crate::moving::Moving::unseen(|moving| edit::stage(stored, &dest, moving))?;
         if let Err(error) = fs::remove_file(stored) {
             let _ = fs::remove_file(&dest);
             return Err(error.to_string());

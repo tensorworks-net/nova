@@ -8,6 +8,7 @@ pub type Color = (u8, u8, u8);
 const COMPLETE: Color = (15, 151, 126);
 const UNAVAILABLE: Color = (173, 99, 12);
 const ACTIVE: Color = (43, 103, 231);
+const MOVING: Color = (147, 87, 205);
 
 pub const TRACK: Color = (222, 230, 241);
 pub const BAR_HEIGHT: i32 = 16;
@@ -81,7 +82,7 @@ pub fn index_color(i: usize) -> Color {
     const PALETTE: &[Color] = &[
         ACTIVE,
         COMPLETE,
-        (147, 87, 205),
+        MOVING,
         (230, 150, 36),
         (211, 79, 115),
         (30, 160, 192),
@@ -149,6 +150,7 @@ impl Allocation {
 pub fn bar(percent: Percent, state: Option<DownloadState>, width: i32) -> (i32, Color) {
     let color = match state {
         Some(DownloadState::InProgress) => ACTIVE,
+        Some(DownloadState::Moving) => MOVING,
         Some(DownloadState::Complete) => COMPLETE,
         None => (104, 120, 143),
     };
@@ -343,6 +345,13 @@ mod tests {
         for width in 1..100 {
             assert_eq!(bar.segments(width).iter().map(|p| p.1).sum::<i32>(), width);
         }
+    }
+
+    #[test]
+    fn a_move_has_a_color_of_its_own() {
+        let colors = [DownloadState::InProgress, DownloadState::Moving, DownloadState::Complete]
+            .map(|state| bar(Percent::whole(50), Some(state), 100));
+        assert_eq!(colors, [(50, ACTIVE), (50, MOVING), (50, COMPLETE)]);
     }
 
     #[test]

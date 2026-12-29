@@ -1417,8 +1417,8 @@ impl Win {
         match a {
             Action::PauseAll | Action::ResumeAll | Action::SeedExisting => 166,
             Action::Cancel | Action::Pause | Action::Resume => 130,
-            Action::Import | Action::Reveal | Action::Fields | Action::AdvancedSearch => 114,
-            Action::Add | Action::Publish | Action::Info | Action::Preview | Action::Remove | Action::Copy => 76,
+            Action::Import | Action::Fields | Action::AdvancedSearch => 114,
+            Action::Add | Action::Publish | Action::Info | Action::Remove | Action::Copy => 76,
             _ => 104,
         }
     }
@@ -2034,7 +2034,7 @@ impl Win {
                 IntersectClipRect(dc, r.left, r.top, r.right.max(r.left), r.bottom);
                 if let Some(state) = state {
                     let icon = match state {
-                        DownloadState::InProgress => "\u{e896}",
+                        DownloadState::InProgress | DownloadState::Moving => "\u{e896}",
                         DownloadState::Complete => "\u{e73e}",
                     };
                     let bounds = RECT { right: r.right.min(r.left + s.px(16)), ..r };
@@ -5023,8 +5023,12 @@ fn a_bar_fills_to_its_percentage_with_text_on_both_sides() {
         let at = |x| GetPixel(dc, x, ROW_HEIGHT / 2);
         let color = |(r, g, b): (u8, u8, u8)| rgb(r.into(), g.into(), b.into());
         let track = color(graph::TRACK);
-        for (percent, state) in [(0, None), (40, Some(DownloadState::InProgress)), (100, Some(DownloadState::Complete))]
-        {
+        for (percent, state) in [
+            (0, None),
+            (40, Some(DownloadState::InProgress)),
+            (40, Some(DownloadState::Moving)),
+            (100, Some(DownloadState::Complete)),
+        ] {
             fill(dc, bar, rgb(255, 255, 255));
             draw_bar(dc, s, font, bar, &graph::Bar { percent: Percent::whole(percent), state, ..Default::default() });
             let done = color(graph::bar(Percent::whole(percent), state, 100).1);

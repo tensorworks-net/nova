@@ -475,7 +475,10 @@ impl Tree {
         if node == 0
             && (!n.dir
                 || n.active > 0
-                || self.root_bar.as_ref().is_some_and(|b| b.state == Some(DownloadState::InProgress)))
+                || self
+                    .root_bar
+                    .as_ref()
+                    .is_some_and(|b| matches!(b.state, Some(DownloadState::InProgress | DownloadState::Moving))))
         {
             if let Some(bar) = &self.root_bar {
                 return Some(bar.clone());

@@ -1206,8 +1206,12 @@ fn a_form_on_a_page_keeps_what_is_typed_until_it_is_left() {
 #[test]
 fn buttons_of_an_entry_fit_beside_its_tabs() {
     let s = samples();
-    let many = s.load(&s.many);
+    let mut many = s.load(&s.many);
     let folder = many.rows.iter().position(|r| r.file.as_ref().unwrap().file.is_folder()).unwrap();
+    // The buttons are those of a running download.
+    let row = &mut many.rows[folder];
+    (row.job, row.actions) = (Some(1), vec![Action::Pause, Action::Cancel]);
+    assert_eq!(row.bar().count(), 2);
     unsafe {
         let mut b = Bench::new();
         let scale = with_ui(|ui| ui.scale.get());
@@ -1232,7 +1236,7 @@ fn buttons_of_an_entry_fit_beside_its_tabs() {
                 .chain(ui.row.into_iter().filter(|&h| IsWindowVisible(h) != 0))
                 .map(|h| ui.child_bounds(h))
                 .collect();
-            assert!(line.len() >= 3);
+            assert_eq!(line.len(), 4);
             assert!(line.windows(2).all(|w| w[0].right <= w[1].left && w[1].bottom <= ui.pane.body.get().top));
             // Squeeze the pane from the left, keeping the action buttons in place.
             let body = ui.pane.body.get();

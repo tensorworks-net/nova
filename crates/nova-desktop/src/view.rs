@@ -136,6 +136,7 @@ pub enum Action {
     Priority(Priority),
     FilePriority(Priority),
     Cancel,
+    CancelMove,
     SetLocation,
     DeleteTransfer,
     StopSeeding,
@@ -205,6 +206,7 @@ impl Action {
             Priority(_) => "Download priority",
             FilePriority(_) => "File priority",
             Cancel => "Cancel download",
+            CancelMove => "Cancel move",
             SetLocation => "Set location…",
             DeleteTransfer => "Delete…",
             StopSeeding => "Stop seeding",
@@ -412,6 +414,8 @@ impl Catalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DownloadState {
     InProgress,
+    /// On its way to another folder.
+    Moving,
     Complete,
 }
 
@@ -426,6 +430,9 @@ pub enum Kind {
 }
 
 pub const PROGRESS: usize = 4;
+
+/// The status of files on their way to another folder.
+pub const MOVING: &str = "Moving";
 
 /// Transfer progress in tenths of a percent. Round once, before sorting or drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -646,28 +653,53 @@ impl Row {
         Some(crate::graph::Bar { percent, chart, held: self.held, state: self.download_state() })
     }
 
+    pub fn is_moving(&self) -> bool {
+        self.actions.contains(&Action::CancelMove)
+    }
+
+    /// Show how far a move is, in place of how this was downloaded.
+    fn set_move(&mut self, job: u64, active: &Active) {
+        let eta = active.eta.map(duration).unwrap_or_default();
+        self.cells[1].clone_from(&active.status);
+        self.cells[PROGRESS] = active.progress();
+        if self.cells[2].is_empty() {
+            self.cells[2] = downloaded("", active.amount, active.total.unwrap_or_default());
+        }
+        self.facts.retain(|[name, _]| !matches!(name.as_str(), "Status" | "Speed" | "Time left"));
+        let now = facts(&[("Status", &active.status), ("Speed", &active.speed), ("Time left", &eta)]);
+        self.facts.splice(0..0, now);
+        self.details = transfer_details(&self.cells[0], &self.facts);
+        self.metrics = vec![active.speed.clone(), eta];
+        (self.rate, self.eta) = (active.rate, active.eta);
+        (self.chart, self.held, self.job) = (None, None, Some(job));
+        self.actions.retain(|a| *a == Action::Reveal);
+        self.actions.push(Action::CancelMove);
+    }
+
     /// The block map and transfer details for this entry.
     pub fn download(&self) -> Option<crate::detail::Transfer> {
         (!self.facts.is_empty())
             .then(|| crate::detail::Transfer { chart: self.chart.clone(), facts: self.facts.clone() })
     }
 
-    /// The actions with a button beside the pane's tabs. Download has its own above the list.
+    /// The actions with a button beside the pane's tabs. Download has its own above the list,
+    /// and Open folder and Preview are only in the menu of the row.
     pub fn bar(&self) -> impl Iterator<Item = Action> + '_ {
         // Only entries in My Indexes offer Fields. Keep their file and folder
         // actions in the row menu, including while a download is running.
         let menu_only = matches!(self.kind, Kind::File | Kind::Folder) && self.actions.contains(&Action::Fields);
         self.actions.iter().copied().filter(move |a| {
-            // Transfer rows keep Open folder in the context menu.
-            if menu_only || (*a == Action::Reveal && self.file.is_none()) {
+            if menu_only {
                 return false;
             }
             if self.job.is_some() {
-                return matches!(a, Action::Pause | Action::Resume | Action::Cancel | Action::Reveal);
+                return matches!(a, Action::Pause | Action::Resume | Action::Cancel | Action::CancelMove);
             }
             !matches!(
                 a,
-                Action::Download
+                Action::Reveal
+                    | Action::Preview
+                    | Action::Download
                     | Action::CopyUrl
                     | Action::CopyVersionUrl
                     | Action::SetLocation
@@ -679,7 +711,8 @@ impl Row {
     pub fn key(&self) -> RowKey {
         match (&self.file, self.job, self.folder_id) {
             (Some(hit), ..) => RowKey::Entry(hit.index_id.clone(), hit.file.id as i64),
-            (_, Some(job), _) => RowKey::Job(job),
+            // A finished transfer stays the same one while it moves.
+            (_, Some(job), _) if self.saved.is_none() => RowKey::Job(job),
             (.., Some(group)) => RowKey::Folder(group),
             _ if self.kind == Kind::Peer => RowKey::Other(format!("{} {}", self.cells[0], self.copy)),
             _ => self.history_id.map(RowKey::History).unwrap_or_else(|| RowKey::Other(self.details.clone())),
@@ -698,7 +731,9 @@ impl Row {
     }
 
     pub fn download_state(&self) -> Option<DownloadState> {
-        if self.job.is_some() || self.external.is_some() {
+        if self.is_moving() {
+            Some(DownloadState::Moving)
+        } else if self.job.is_some() || self.external.is_some() {
             Some(DownloadState::InProgress)
         } else {
             // A partial transfer can round to 100.0%.
@@ -1130,6 +1165,8 @@ pub struct Active {
     pub chart: Chart,
     /// What a download is of, and the folder it goes to once that is known.
     pub entry: Option<(Hit, Destination)>,
+    /// The row of what is moved to another folder, as it was before.
+    pub moving: Option<Arc<Row>>,
 }
 
 impl Active {
@@ -1146,6 +1183,11 @@ impl Active {
     }
 
     pub fn row(&self, job: u64, download: bool) -> Row {
+        if let Some(row) = &self.moving {
+            let mut row = Row::clone(row);
+            row.set_move(job, self);
+            return row;
+        }
         let (name, total, chart) = match &self.folder {
             None => (self.name.clone(), self.total, self.chart.clone()),
             Some(f) => (f.name.clone(), Some(f.total), whole_chart(f.id, f.total, f.done)),
@@ -1398,7 +1440,7 @@ impl Screen {
     pub fn arrange(&mut self, node: &Arc<Nova>, mut active: Vec<Row>) -> Result<(), String> {
         let titles =
             ["Name", "Status", "Downloaded", "Source", "Progress", "Speed", "ETA", "Metadata entries", "File chunks"];
-        let count = if active.iter().any(|row| row.cells[3] == "Preservation") { 9 } else { 7 };
+        let count = if active.iter().any(|row| row.cells[3] == "Preservation" && !row.is_moving()) { 9 } else { 7 };
         self.columns = Header::fixed(&titles[..count]);
         active.extend(external_rows(node.directory()));
         let (mut slots, running) = transfer_slots(&self.past, active);

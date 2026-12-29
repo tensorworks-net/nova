@@ -1531,7 +1531,7 @@ impl Linux {
                 TreeViewColumnExt::pack_start(&col, &icon, false);
                 let set = |cell: &gtk::CellRenderer, row: &Row| {
                     let state = match row.download_state() {
-                        Some(DownloadState::InProgress) => "↓",
+                        Some(DownloadState::InProgress | DownloadState::Moving) => "↓",
                         Some(DownloadState::Complete) => "✓",
                         None => "",
                     };

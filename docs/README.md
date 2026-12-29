@@ -17,7 +17,8 @@ to start.
    **Founding key** to verify them with the publisher through a trusted channel.
 3. Search for a file. Use **All files** to search across
    indexes. Select a result to see its metadata and related records.
-4. Choose **Preview** to inspect a file or **Download** to keep a copy.
+4. Right-click a file and choose **Preview** to inspect it, or choose
+   **Download** to keep a copy.
 
 On the command line, replace the placeholders with the permanent index ID
 and the public signing key you verified.

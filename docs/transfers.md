@@ -7,9 +7,9 @@ in your search. A different column always starts in ascending order.
 Sorting keeps folders together and leaves download priority unchanged.
 
 In **All files** and in each index, **Download** disappears while a transfer
-is queued, running or paused, and while its saved copy is available. Use
-**Open folder** to find the copy. If you remove it outside Nova,
-reopen the list to check the saved location again.
+is queued, running or paused, and while its saved copy is available.
+Right-click the entry and choose **Open folder** to find the copy. If you
+remove it outside Nova, reopen the list to check the saved location again.
 
 Folder progress is based on bytes, including the verified portions of
 unfinished files. Transfers, All files and individual indexes update as
@@ -54,6 +54,12 @@ Right-click a download in **Transfers** and choose **Set location…**. Choose
 the destination directory. Nova moves the files it saved, keeps their names
 and subfolders, and sends the rest of an unfinished download there. Paused
 downloads stay paused. For a folder download, use the top-level row.
+
+The row shows **Moving** and a violet progress bar until the move is done. It
+counts the bytes Nova checks before the move and, between drives, the bytes it
+copies. Moves run one at a time, and the others show **Waiting**.
+Choose **Cancel move** to keep the files where they were. If you quit Nova
+during a move, it cancels the move first.
 
 Choose **Delete…** to remove the transfer and stop any unfinished download.
 The confirmation keeps downloaded files by default. Check **Also permanently

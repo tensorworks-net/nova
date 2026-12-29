@@ -486,8 +486,29 @@ fn location_changes_preserve_existing_objects_and_reject_impossible_moves() {
     assert_eq!(fs::read_dir(&location.path).unwrap().count(), 0);
     assert_eq!(n.preservation_usage().unwrap()[0].location, initial.location);
     location.limit = None;
-    n.set_preservation_locations(std::slice::from_ref(&location)).unwrap();
+    let cancel = tensorworks_nova::DownloadCancel::new();
+    let mut seen = vec![];
+    let to = std::slice::from_ref(&location);
+    let stopped = n.move_preservation(to, &[], &cancel, &mut |done, total| {
+        seen.push((done, total));
+        if done * 2 > total {
+            cancel.cancel();
+        }
+    });
+    assert_eq!(stopped.unwrap_err(), tensorworks_nova::DOWNLOAD_CANCELLED);
+    assert_eq!((names(), fs::read_dir(&location.path).unwrap().count()), (before.clone(), 0));
+    assert_eq!(n.preservation_usage().unwrap()[0].location, initial.location);
+    assert!(seen.len() > 1 && seen.is_sorted() && seen.last().unwrap().0 < seen[0].1);
+    seen.clear();
+    n.move_preservation(to, &[], &Default::default(), &mut |done, total| seen.push((done, total))).unwrap();
+    assert_eq!(*seen.last().unwrap(), (initial.used.unwrap(), initial.used.unwrap()), "every object counts once");
     assert_eq!(names().len(), 1);
+    // Another limit moves nothing.
+    seen.clear();
+    location.limit = Some(1 << 40);
+    let to = std::slice::from_ref(&location);
+    n.move_preservation(to, &[], &Default::default(), &mut |done, total| seen.push((done, total))).unwrap();
+    assert!(seen.is_empty());
     assert_eq!(n.preservation_usage().unwrap()[0].used, initial.used);
     n.set_preservation_locations(&[initial.location]).unwrap();
     assert_eq!(names(), before);

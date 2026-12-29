@@ -2,6 +2,7 @@ pub mod create;
 mod index;
 mod keys;
 mod locations;
+mod moves;
 mod navigation;
 pub mod preservation;
 mod publishing;
@@ -495,7 +496,7 @@ fn locations(node: &Nova, hit: &Hit, files: &[nova_core::FolderFile], folder: Op
 
 /// Apply the same controls to a transfer and its corresponding library entry.
 fn controls(row: &mut Row, queue: &schedule::Queue, download: bool) {
-    let Some(id) = row.job else { return };
+    let Some(id) = row.job.filter(|_| !row.is_moving()) else { return };
     let status = queue.status(id, None);
     let at = row.actions.iter().position(|a| *a == Action::Cancel).unwrap_or(row.actions.len());
     row.actions.insert(at, if status.settings.paused { Action::Resume } else { Action::Pause });
@@ -529,9 +530,13 @@ fn sync_downloads(
         running.entry(&job.key).or_insert(id);
     }
     let partly: Vec<_> = jobs.iter().filter(|(_, job)| !job.saved.is_empty()).collect();
+    // Finished downloads that move to another folder.
+    let moves = active.iter().filter_map(|(&id, a)| Some((a.moving.as_ref()?.saved.as_deref()?, id)));
+    let moves: HashMap<&Path, u64> = moves.collect();
     for (_, row) in rows.arcs_mut() {
         let Some(hit) = &row.file else { continue };
-        if jobs.is_empty() && (active.is_empty() || row.kind != Kind::Index) && row.job.is_none() {
+        let index = !active.is_empty() && row.kind == Kind::Index;
+        if jobs.is_empty() && moves.is_empty() && !index && row.job.is_none() {
             continue;
         }
         if row.kind == Kind::Index {
@@ -561,7 +566,8 @@ fn sync_downloads(
             continue;
         }
         let key = hit.file.download_key(&hit.index_id);
-        let job = running.get(key.as_str()).copied();
+        let moving = || row.saved.as_deref().and_then(|path| moves.get(path));
+        let job = running.get(key.as_str()).or_else(moving).copied();
         let before = partly.iter().take_while(|(id, _)| job.is_none_or(|job| **id < job));
         let saved = before.filter_map(|(_, job)| job.saved.get(&key)).last().or(row.saved.as_ref()).cloned();
         if job.is_some() || row.job != job || row.saved != saved {
@@ -570,6 +576,9 @@ fn sync_downloads(
             next.set_download(job, saved, &progress);
             if let Some((id, active)) = job.and_then(|id| Some((id, active.get(&id)?))) {
                 next.follow(active.row(id, true));
+                if active.moving.is_some() {
+                    next.actions.iter_mut().filter(|a| **a == Action::Cancel).for_each(|a| *a = Action::CancelMove);
+                }
                 controls(&mut next, queue, true);
             }
             if !row.same(&next) {
@@ -745,6 +754,7 @@ pub struct Controller {
     active: BTreeMap<u64, Active>,
     downloads: BTreeMap<u64, DownloadJob>,
     queue: schedule::Queue,
+    moves: moves::Moves,
     status: String,
     offline: Option<String>,
     /// Settings are being read, changed or saved.
@@ -826,6 +836,7 @@ impl Controller {
             active: BTreeMap::new(),
             downloads: BTreeMap::new(),
             queue: Default::default(),
+            moves: Default::default(),
             status: if unreadable { "Some keys cannot be read · open Settings > Keys" } else { "Ready" }.into(),
             offline,
             configuring: None,
@@ -885,6 +896,9 @@ impl Controller {
                 let value = active.progress_value().unwrap_or_default();
                 if let Some(index) = &active.index_id {
                     live.indexes.entry(index.clone()).or_insert(value);
+                }
+                if let Some(hit) = active.moving.as_ref().and_then(|row| row.entry.as_ref()) {
+                    live.files.insert(hit.file.download_key(&hit.index_id), value);
                 }
                 if let Some(job) = self.downloads.get(&id) {
                     for saved in job.saved.keys() {
@@ -1287,7 +1301,7 @@ impl Controller {
     }
 
     fn cancel(&mut self, jobs: Vec<u64>) {
-        for id in jobs {
+        for id in jobs.into_iter().filter(|&id| !self.moves.holds(id)).collect::<Vec<_>>() {
             let Some(job) = self.downloads.get(&id) else { continue };
             job.cancel.cancel();
             self.queue.remove(id);
@@ -1491,10 +1505,9 @@ impl Controller {
         self.next_job += 1;
         let id = self.next_job;
         let checkpoint = matches!(via, "Index" | "Preservation");
-        let queue = self.queue.clone();
         let transfer = !via.is_empty();
         if transfer {
-            queue.register(id, !checkpoint, saved);
+            self.queue.register(id, !checkpoint, saved);
         }
         self.active.insert(
             id,
@@ -1510,8 +1523,21 @@ impl Controller {
         if !via.is_empty() && self.target.page == Page::Transfers {
             self.refresh(false);
         }
-        let node = self.node.clone();
-        let bus = self.bus.clone();
+        self.work(id, transfer, checkpoint, run);
+        id
+    }
+
+    /// Run a job that is in `active`, and in the queue if it waits for its turn there.
+    fn work(
+        &self,
+        id: u64,
+        transfer: bool,
+        checkpoint: bool,
+        run: impl FnOnce(u64, &Nova, &mut (dyn FnMut(Progress, Option<Kept>) + Send)) -> Result<Outcome, String>
+            + Send
+            + 'static,
+    ) {
+        let (node, bus, queue) = (self.node.clone(), self.bus.clone(), self.queue.clone());
         std::thread::spawn(move || {
             if transfer {
                 queue.wait(id);
@@ -1549,6 +1575,10 @@ impl Controller {
                     ),
                     "Index" => ("Transferring".into(), downloaded(p.via, p.done, p.total), Some(share)),
                     nova_core::WAITING => (p.via.into(), String::new(), Some(share)),
+                    MOVING => {
+                        speed = format!("{}/s", size(pace));
+                        (MOVING.into(), share.to_string(), Some(share))
+                    }
                     _ => {
                         speed = format!("{}/s", size(pace));
                         ("Downloading".into(), format!("{file}{share}"), Some(share))
@@ -1583,6 +1613,7 @@ impl Controller {
                     folder,
                     chart,
                     entry: None,
+                    moving: None,
                 };
                 if latest.lock().unwrap().replace(active).is_none() {
                     bus.send(Event::Progress(id, latest.clone()));
@@ -1590,7 +1621,6 @@ impl Controller {
             };
             bus.send(Event::Finished(id, run(id, &node, &mut report)));
         });
-        id
     }
 
     fn submit(&mut self, ui: &dyn Ui, page: Page, v: Zeroizing<Vec<String>>) {
@@ -1701,7 +1731,7 @@ impl Controller {
 
     fn status(&self, ui: &dyn Ui) {
         let network = NetworkStatus::from_peers(&self.node.peers());
-        let text = if let Some((&id, active)) = self.active.iter().next_back() {
+        let text = if let Some((&id, active)) = self.active.iter().rfind(|(&id, _)| !self.moves.is_waiting(id)) {
             if let Some(held) = self.queue.status(id, None).held {
                 ui.status(&format!("{}  ·  {held}", active.name), network);
                 return;
@@ -1721,13 +1751,16 @@ impl Controller {
     pub fn handle(&mut self, event: Event, ui: &dyn Ui) {
         match event {
             Event::Quit => {
-                let text = if self.active.keys().all(|id| self.downloads.contains_key(id)) {
+                let text = if self.is_moving() {
+                    "Nova is moving files. If you quit now, those that have not arrived stay in their old folder."
+                } else if self.active.keys().all(|id| self.downloads.contains_key(id)) {
                     "Downloads continue the next time you start Nova. Until then, this device shares no files."
                 } else {
                     "Work is still in progress. Quitting will interrupt it and stop sharing files."
                 };
                 if self.active.is_empty() || ui.confirm("Quit Nova?", text, "Quit") {
                     self.downloads.keys().for_each(|&id| self.keep(id));
+                    self.end_moves(ui);
                     ui.quit();
                 }
                 return;
@@ -2040,14 +2073,22 @@ impl Controller {
             }
             Event::Progress(id, latest) => {
                 let Some(mut active) = latest.lock().unwrap().take() else { return };
-                if self.downloads.get(&id).is_some_and(|job| job.cancel.is_cancelled()) {
+                let stopped = |job: &DownloadJob| job.cancel.is_cancelled() && !self.moves.holds(id);
+                if self.moves.is_cancelled(id) || self.downloads.get(&id).is_some_and(stopped) {
                     return;
                 }
                 let Some(entry) = self.active.get_mut(&id) else { return };
+                active.moving = entry.moving.take();
+                // Settings can be opened again while what it changed is still moving.
+                let begun = active.via == MOVING && active.moving.is_none();
+                if begun {
+                    active.moving = Some(Arc::new(moves::preserved()));
+                    self.configuring.take_if(|job| *job == id);
+                }
                 let map = |a: &Active| a.chart.as_ref().map(|c| c.id());
                 let folder = |a: &Active| a.folder.as_ref().map(|f| f.id);
                 let changed_file =
-                    (map(entry).is_some() && map(entry) != map(&active)) || folder(entry) != folder(&active);
+                    begun || (map(entry).is_some() && map(entry) != map(&active)) || folder(entry) != folder(&active);
                 if let Some(sort) = self.target.sort {
                     self.order_dirty |= match self.target.page {
                         Page::Transfers => sort.changed(entry, &active),
@@ -2120,21 +2161,30 @@ impl Controller {
                 self.refresh(true);
             }
             Event::RevealFailed(error) => ui.alert(Action::Reveal.label(), &error),
+            Event::Finished(id, result) if self.moves.holds(id) => self.moved(ui, id, result.map(|_| ())),
             Event::Finished(id, result) => {
                 self.queue.remove(id);
-                self.active.remove(&id);
+                let active = self.active.remove(&id);
+                let moving = active.as_ref().is_some_and(|a| a.moving.is_some());
+                self.moves.end_storage(id);
                 self.submitted.take_if(|(job, _)| *job == id);
                 if self.configuring == Some(id) && !matches!(result, Ok(Outcome::Settings(..))) {
                     self.configuring = None;
                 }
-                if let Some(job) = self.downloads.remove(&id) {
-                    if let Some(change) = job.change {
-                        self.apply_transfer_change(
-                            ui,
-                            nova_core::TransferTarget::Queued(job.queued),
-                            change,
-                            result.is_ok(),
-                        );
+                if let Some(mut job) = self.downloads.remove(&id) {
+                    let change = job.change.take();
+                    if let (Some(nova_core::TransferChange::SetLocation(to)), Some(active)) = (&change, &active) {
+                        // It stays in the lists, where it cannot be downloaded a second time now.
+                        let target = nova_core::TransferTarget::Queued(job.queued);
+                        let queued = Some((job.queued, result.is_ok()));
+                        self.downloads.insert(id, job);
+                        self.move_transfer(id, active.row(id, true), target, to.clone(), queued);
+                        self.mark_downloads(ui);
+                        self.status(ui);
+                        return;
+                    }
+                    if let Some(change) = change {
+                        self.delete_transfer(ui, nova_core::TransferTarget::Queued(job.queued), change, result.is_ok());
                         self.status(ui);
                         return;
                     }
@@ -2150,6 +2200,14 @@ impl Controller {
                     }
                 }
                 match result {
+                    Ok(Outcome::Settings(_, Some(error))) if moving => {
+                        if error == nova_core::DOWNLOAD_CANCELLED {
+                            self.status = "Move cancelled".into();
+                        } else {
+                            self.status = "Could not move the preserved data".into();
+                            ui.alert("Preservation", &error);
+                        }
+                    }
                     Ok(Outcome::Settings(draft, error)) => {
                         self.status(ui);
                         self.settings(ui, draft, error);
@@ -2471,7 +2529,13 @@ impl Controller {
                 }
                 let Some(row) = row.filter(|r| r.actions.contains(&a)) else { return };
                 if let Some((target, change)) = transfers::choose(ui, row, a) {
-                    self.change_transfer(ui, target, change);
+                    let row = row.clone();
+                    self.change_transfer(ui, &row, target, change);
+                }
+            }
+            CancelMove => {
+                if let Some(job) = row.filter(|r| r.is_moving()).and_then(|r| r.job) {
+                    self.cancel_move(ui, job);
                 }
             }
             PauseAll | ResumeAll => {

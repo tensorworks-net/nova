@@ -182,6 +182,7 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         active: BTreeMap::new(),
         downloads: BTreeMap::new(),
         queue: Default::default(),
+        moves: Default::default(),
         status: String::new(),
         offline: None,
         configuring: None,
@@ -196,6 +197,13 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         threads,
     };
     (controller, events, queue)
+}
+
+/// Handle what happens until nothing is on its way to another folder.
+fn settle(c: &mut Controller, events: &mpsc::Receiver<Event>, ui: &TestUi) {
+    while c.is_moving() || c.downloads.values().any(|job| job.change.is_some()) {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), ui);
+    }
 }
 
 fn form(values: &[&str]) -> Option<Vec<String>> {
@@ -326,12 +334,14 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), None);
     assert_eq!(row.actions, [Action::Download, Action::Preview]);
-    assert_eq!(row.bar().collect::<Vec<_>>(), [Action::Preview]);
+    assert_eq!(row.bar().next(), None);
     c.handle(Event::Run(Action::Download, Some(0)), &ui);
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), Some(DownloadState::InProgress));
     let running = [Action::Reveal, Action::Pause, Action::Priority(Priority::Normal), Action::Cancel, Action::Preview];
     assert_eq!(row.actions, running);
+    // Open folder and Preview are in the menu, without a button beside the tabs.
+    assert_eq!(row.bar().collect::<Vec<_>>(), [Action::Pause, Action::Cancel]);
     let job = row.job.unwrap();
     c.handle(Event::Run(Action::Download, Some(0)), &ui);
     assert_eq!(c.downloads.len(), 1);
@@ -393,7 +403,7 @@ fn header_sort_updates_live_transfers_and_actions_follow_the_selected_job() {
 #[test]
 fn transfer_menu_moves_the_selected_output_and_delete_defaults_to_keeping_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut c, _events, _reads) = setup(&tmp.path().join("profile"));
+    let (mut c, events, _reads) = setup(&tmp.path().join("profile"));
     let ui = TestUi::default();
     let index = c.node.create_index("Samples").unwrap();
     let source = tmp.path().join("sample.txt");
@@ -419,6 +429,7 @@ fn transfer_menu_moves_the_selected_output_and_delete_defaults_to_keeping_it() {
     assert_eq!(saved(&c), Some(second.clone()), "picker cancelled");
     ui.picked.replace(vec![new.clone()]);
     c.handle(Event::Run(Action::SetLocation, Some(0)), &ui);
+    settle(&mut c, &events, &ui);
     let moved = new.join(second.file_name().unwrap());
     assert_eq!(saved(&c), Some(moved.clone()));
     assert!(first.is_file() && !second.exists() && moved.is_file());
@@ -442,7 +453,7 @@ fn transfer_menu_moves_the_selected_output_and_delete_defaults_to_keeping_it() {
 #[test]
 fn transfer_menu_moves_and_deletes_only_the_selected_finished_rows() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut c, _events, _reads) = setup(&tmp.path().join("profile"));
+    let (mut c, events, _reads) = setup(&tmp.path().join("profile"));
     let ui = TestUi::default();
     let index = c.node.create_index("Samples").unwrap();
     let new = tmp.path().join("archive");
@@ -463,6 +474,11 @@ fn transfer_menu_moves_and_deletes_only_the_selected_finished_rows() {
     ui.group.replace(vec![0, 2]);
     ui.picked.replace(vec![new.clone()]);
     c.handle(Event::Run(Action::SetLocation, Some(2)), &ui);
+    let status = |c: &Controller| [0, 1, 2].map(|i: usize| c.current.as_ref().unwrap().rows[i].cells[1].clone());
+    assert_eq!(status(&c), ["Moving", "Complete", "Waiting"], "one after the other, each at its place");
+    settle(&mut c, &events, &ui);
+    assert_eq!(c.status, "Moved 2 of 2 transfers");
+    assert_eq!(status(&c), ["Complete"; 3]);
     let moved = [0, 2].map(|i| new.join(paths[i].file_name().unwrap()));
     assert!(moved.iter().all(|path| path.is_file()));
     assert!(paths[1].is_file() && !paths[0].exists() && !paths[2].exists());
@@ -473,6 +489,144 @@ fn transfer_menu_moves_and_deletes_only_the_selected_finished_rows() {
     c.handle(Event::Run(Action::DeleteTransfer, Some(2)), &ui);
     assert_eq!(c.node.history().unwrap().len(), 1);
     assert!(paths[1].is_file() && moved.iter().all(|path| !path.exists()));
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn a_moving_download_shows_its_progress_in_every_list_and_can_be_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut c, events, _reads) = setup(&tmp.path().join("profile"));
+    let ui = TestUi::default();
+    let index = c.node.create_index("Samples").unwrap();
+    let new = tmp.path().join("archive");
+    std::fs::create_dir(&new).unwrap();
+    for (i, name) in ["one", "two"].iter().enumerate() {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        c.node.add_files(&index.id, &[path], &Default::default()).unwrap();
+        let hit = c.node.file(&index.id, (i + 1) as _).unwrap();
+        c.node.download(&hit, &[], Some(&tmp.path().join("downloads")), |_| {}).unwrap();
+    }
+    let show = |c: &mut Controller, page| {
+        c.present(&ui, Box::new(Screen::load(&c.node, Location { page, ..Default::default() }, None).unwrap()));
+    };
+    show(&mut c, Page::Transfers);
+    let key = c.current.as_ref().unwrap().rows[1].key();
+    let old = c.current.as_ref().unwrap().rows[1].saved.clone().unwrap();
+    ui.picked.replace(vec![new.clone()]);
+    // Hold the worker back, as a large file on a slow drive would.
+    let busy = c.moves.hold();
+    c.handle(Event::Run(Action::SetLocation, Some(1)), &ui);
+    let id = c.next_job;
+    let work = Active {
+        name: "one".into(),
+        status: MOVING.into(),
+        via: MOVING.into(),
+        speed: "5.0 MiB/s".into(),
+        percent: Some(Percent::of(342, 1000)),
+        ..Default::default()
+    };
+    c.handle(Event::Progress(id, Arc::new(Mutex::new(Some(work)))), &ui);
+    for page in [Page::Transfers, Page::Library] {
+        let transfers = page == Page::Transfers;
+        show(&mut c, page);
+        let rows = &c.current.as_ref().unwrap().rows;
+        let at = rows.iter().position(|row| row.job == Some(id)).unwrap();
+        let row = &rows[at];
+        assert_eq!((row.cells[0].as_str(), row.cells[PROGRESS].as_str()), ("one", "34.2%"));
+        let bar = row.progress_bar().unwrap();
+        assert_eq!((bar.percent.tenths(), bar.state), (342, Some(DownloadState::Moving)));
+        assert_eq!(row.facts[0], ["Status", "Moving"]);
+        assert!(row.facts.contains(&["Moving to".into(), new.display().to_string()]));
+        assert!(row.actions.contains(&Action::CancelMove));
+        assert!(!row.actions.iter().any(|a| matches!(
+            a,
+            Action::Cancel | Action::Pause | Action::Download | Action::SetLocation | Action::DeleteTransfer
+        )));
+        if transfers {
+            assert_eq!((at, row.key(), row.cells[1].as_str()), (1, key.clone(), "Moving"));
+            assert_eq!(rows.position(&key), Some(1), "the selection stays on it");
+            assert_eq!(rows[0].cells[PROGRESS], "100.0%");
+        }
+    }
+    show(&mut c, Page::Transfers);
+    c.handle(Event::Run(Action::CancelMove, Some(1)), &ui);
+    assert_eq!(c.current.as_ref().unwrap().rows[1].cells[1], "Cancelling…");
+    drop(busy);
+    settle(&mut c, &events, &ui);
+    assert_eq!(c.status, "Move cancelled");
+    assert!(old.is_file() && std::fs::read_dir(&new).unwrap().next().is_none());
+    show(&mut c, Page::Transfers);
+    let row = &c.current.as_ref().unwrap().rows[1];
+    assert_eq!((row.cells[1].as_str(), row.job, row.saved.as_ref()), ("Complete", None, Some(&old)));
+
+    // Quitting stops what is on its way and what waits.
+    ui.group.replace(vec![0, 1]);
+    let busy = c.moves.hold();
+    c.handle(Event::Run(Action::SetLocation, Some(1)), &ui);
+    drop(busy);
+    ui.answers.borrow_mut().push_back(form(&[]));
+    c.handle(Event::Quit, &ui);
+    assert_eq!(ui.quits.get(), 1);
+    assert!(old.is_file() && !new.join("one").exists(), "its turn had not come");
+    assert!(new.join("two").is_file() != old.with_file_name("two").is_file(), "all or nothing");
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn changing_the_preservation_location_shows_how_much_has_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = Nova::open(tmp.path().join("owner")).unwrap();
+    owner.generate_key("K", None).unwrap();
+    let index = owner.create_index("Archive").unwrap();
+    for i in 0..40 {
+        let path = tmp.path().join(format!("{i}.dat"));
+        std::fs::write(&path, format!("{i} ").repeat(9000)).unwrap();
+        owner.add_files(&index.id, &[path], &Default::default()).unwrap();
+    }
+    let version = owner.publish(&index.id, "K", None).unwrap();
+    let server = owner.serve_direct().unwrap();
+    let mut volunteer = Nova::open(tmp.path().join("profile")).unwrap();
+    volunteer.set_peers(vec![([127, 0, 0, 1], server.port).into()]);
+    volunteer.fetch_light(&version.id, Some(&version.signer)).unwrap();
+    volunteer.replicate(&version.index_id, Default::default()).unwrap();
+    drop(volunteer);
+    let (mut c, events, _reads) = setup(&tmp.path().join("profile"));
+    let ui = TestUi::default();
+    let before = c.node.preservation_usage().unwrap().remove(0);
+    assert!(before.used.unwrap() > 0);
+    c.present(
+        &ui,
+        Box::new(Screen::load(&c.node, Location { page: Page::Transfers, ..Default::default() }, None).unwrap()),
+    );
+    let to = tmp.path().join("drive");
+    let path = to.to_str().unwrap().to_owned();
+    visit(&ui, move |ui, s| {
+        press(ui, s, 2, "0", "Edit…", &[&[&path, ""]]);
+        true
+    });
+    c.handle(Event::Run(Action::Settings, None), &ui);
+    let mut seen = vec![];
+    while !c.active.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+        let Some((&id, active)) = c.active.iter().find(|(_, a)| a.moving.is_some()) else { continue };
+        assert!(c.configuring.is_none(), "Settings can be opened again");
+        let row = active.row(id, false);
+        assert_eq!([0, 1, 3].map(|i: usize| row.cells[i].as_str()), ["Preserved data", "Moving", "Preservation"]);
+        assert_eq!(row.progress_bar().unwrap().state, Some(DownloadState::Moving));
+        assert_eq!(row.actions, [Action::CancelMove]);
+        assert_eq!(active.total, before.used, "all of it moves");
+        seen.push(active.percent.unwrap());
+        let page = Location { page: Page::Transfers, ..Default::default() };
+        let mut screen = Screen::load(&c.node, page, None).unwrap();
+        c.arrange(&mut screen);
+        assert!(screen.rows.iter().any(|r| r.job == Some(id)));
+        assert_eq!(screen.columns.len(), 7);
+    }
+    assert!(!seen.is_empty() && seen.is_sorted());
+    assert_eq!(c.status, "Settings saved");
+    let after = c.node.preservation_usage().unwrap().remove(0);
+    assert_eq!((after.location.path, after.used), (to, before.used));
     assert_eq!(ui.alerts.get(), 0);
 }
 

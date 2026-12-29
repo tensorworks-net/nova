@@ -1,6 +1,6 @@
 //! Change a single transfer without treating a shared download directory as its property.
 use super::{read_entry, Past, DOWNLOAD_CANCELLED};
-use crate::{parse_hash, protocol::err, FileEntry, Nova};
+use crate::{moving::Moving, parse_hash, protocol::err, DownloadCancel, FileEntry, Nova};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -192,6 +192,7 @@ fn verify(
     root: &Path,
     legacy: &HashMap<String, String>,
     deleting: bool,
+    moving: &mut Moving,
 ) -> Result<Option<crate::files::Hash>, String> {
     let path = &file.path;
     let relative = path.strip_prefix(root).map_err(|_| CHANGED)?;
@@ -222,7 +223,10 @@ fn verify(
         .and_then(|h| parse_hash(h))
         .ok_or_else(|| at(path, "Nova could not verify that this is the downloaded file."))?;
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(fs::File::open(path).map_err(|e| at(path, e))?).map_err(|e| at(path, e))?;
+    let mut input = fs::File::open(path).map_err(|e| at(path, e))?;
+    let read = moving.hash(&mut input, &mut hash);
+    moving.check().map_err(err)?;
+    read.map_err(|e| at(path, e))?;
     if hash.finalize().as_bytes() != &expected {
         return Err(changed());
     }
@@ -232,8 +236,8 @@ fn verify(
 /// Copy only allocated regions of a sparse NTFS download. Fall back to
 /// ordinary copying when either volume lacks sparse-file support.
 #[cfg(windows)]
-fn sparse_copy(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<bool> {
-    use std::io::{self, Read, Seek, SeekFrom};
+fn sparse_copy(input: &mut fs::File, output: &mut fs::File, moving: &mut Moving) -> std::io::Result<bool> {
+    use std::io::{self, Seek, SeekFrom};
     use std::mem::{size_of, size_of_val};
     use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
     use windows_sys::Win32::{
@@ -301,7 +305,9 @@ fn sparse_copy(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<b
             input.seek(SeekFrom::Start(start as u64))?;
             output.seek(SeekFrom::Start(start as u64))?;
             let len = (next - start) as u64;
-            if io::copy(&mut input.by_ref().take(len), output)? != len {
+            // What has no data counts as copied.
+            moving.add((start - offset) as u64)?;
+            if moving.copy(input, output, len)? != len {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             offset = next;
@@ -310,25 +316,33 @@ fn sparse_copy(input: &mut fs::File, output: &mut fs::File) -> std::io::Result<b
             break;
         }
     }
+    moving.add((end - offset) as u64)?;
     output.set_len(end as u64)?;
     Ok(true)
 }
 
+fn copy(input: &mut fs::File, output: &mut fs::File, moving: &mut Moving) -> Result<(), String> {
+    #[cfg(windows)]
+    if sparse_copy(input, output, moving).map_err(err)? {
+        return Ok(());
+    }
+    moving.copy(input, output, u64::MAX).map(|_| ()).map_err(err)
+}
+
+/// Whether files reach a folder by a link, which copies no data.
+fn links(source: &Path, folder: &Path) -> bool {
+    tempfile::Builder::new().make_in(folder, |path| fs::hard_link(source, path)).is_ok()
+}
+
 /// Never overwrite a destination. Linking works within a volume, copying also works across volumes.
-pub(super) fn stage(source: &Path, destination: &Path) -> Result<(), String> {
+pub(super) fn stage(source: &Path, destination: &Path, moving: &mut Moving) -> Result<(), String> {
     if let Err(e) = fs::hard_link(source, destination) {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(at(destination, e));
         }
         let mut tmp = tempfile::NamedTempFile::new_in(destination.parent().ok_or(CHANGED)?).map_err(err)?;
         let mut input = fs::File::open(source).map_err(err)?;
-        #[cfg(windows)]
-        let copied = sparse_copy(&mut input, tmp.as_file_mut()).map_err(err)?;
-        #[cfg(not(windows))]
-        let copied = false;
-        if !copied {
-            std::io::copy(&mut input, &mut tmp).map_err(err)?;
-        }
+        copy(&mut input, tmp.as_file_mut(), moving)?;
         tmp.as_file().sync_all().map_err(err)?;
         tmp.persist_noclobber(destination).map_err(|e| at(destination, e.error))?;
     }
@@ -346,13 +360,7 @@ pub(crate) fn migrate_partial(old: &Path, path: &Path) -> Result<(), String> {
     input.try_lock().map_err(err)?;
     let mut output = fs::File::options().write(true).open(path).map_err(err)?;
     output.try_lock().map_err(err)?;
-    #[cfg(windows)]
-    let copied = sparse_copy(&mut input, &mut output).map_err(err)?;
-    #[cfg(not(windows))]
-    let copied = false;
-    if !copied {
-        std::io::copy(&mut input, &mut output).map_err(err)?;
-    }
+    Moving::unseen(|moving| copy(&mut input, &mut output, moving))?;
     output.sync_all().map_err(err)?;
     drop(input);
     fs::remove_file(old).map_err(err)
@@ -580,6 +588,19 @@ pub(super) fn owned_partial(db: &Connection, hash: &[u8], number: i64) -> Option
     Some(path)
 }
 
+type PartialRow = (Vec<u8>, PathBuf, PathBuf, String);
+
+/// The swarm, folder, relative path and identity of each unfinished file of a download.
+fn partial_rows(db: &Connection, job: i64) -> Result<Vec<PartialRow>, String> {
+    let mut query = db.prepare("SELECT hash,base,relative,identity FROM torrent_partials WHERE job=?").map_err(err)?;
+    let read = |r: &rusqlite::Row| {
+        let path = |i| r.get::<_, String>(i).map(PathBuf::from);
+        Ok((r.get(0)?, path(1)?, path(2)?, r.get(3)?))
+    };
+    let rows = query.query_map([job], read).map_err(err)?.collect::<Result<_, _>>();
+    rows.map_err(err)
+}
+
 fn checked_partial(base: &Path, relative: &Path) -> Result<PathBuf, String> {
     if !base.is_absolute()
         || relative.extension().and_then(|s| s.to_str()) != Some("nova-part")
@@ -655,6 +676,19 @@ impl Nova {
 
     /// Apply an edit only to the selected transfer and the output files it created.
     pub fn change_transfer(&self, target: &TransferTarget, change: &TransferChange) -> Result<(), String> {
+        self.change_transfer_with_progress(target, change, &DownloadCancel::new(), &mut |_, _| {})
+    }
+
+    /// Reports how much of the data was checked and copied. Once cancelled, everything stays where it was.
+    pub fn change_transfer_with_progress(
+        &self,
+        target: &TransferTarget,
+        change: &TransferChange,
+        cancel: &DownloadCancel,
+        report: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let mut moving = Moving::new(cancel, report);
+        moving.check().map_err(err)?;
         let mut db = self.history_db()?;
         let plan = Manifest::read(&db, target)?;
         let folder = matches!(plan.row, Some(Past::Folder(_)));
@@ -672,6 +706,16 @@ impl Nova {
         let mut files = Vec::new();
         let mut dirs = BTreeSet::new();
         let mut new_root = None;
+        if let (TransferTarget::Queued(job), Some(base)) = (target, base) {
+            let mut linked = None;
+            for (_, old, relative, _) in partial_rows(&db, *job)?.into_iter().filter(|(_, old, ..)| old != base) {
+                let path = old.join(relative);
+                let Ok(meta) = path.symlink_metadata() else { continue };
+                if !*linked.get_or_insert_with(|| links(&path, base)) {
+                    moving.expect(meta.len());
+                }
+            }
+        }
         if !matches!(change, TransferChange::Delete { files: false }) {
             if let Some(path) = &plan.path {
                 let parent = path.parent().ok_or(CHANGED)?;
@@ -688,9 +732,13 @@ impl Nova {
                     }
                     new_root = Some(if folder { base.join(path.file_name().ok_or(CHANGED)?) } else { base.to_owned() });
                 }
+                // Each file is read once to check it, and again to copy it to another drive.
+                let linked = base.zip(plan.outputs.first()).is_none_or(|(base, file)| links(&file.path, base));
+                let size: u64 = plan.outputs.iter().map(|file| file.size).sum();
+                moving.expect(if linked { size } else { size * 2 });
                 let legacy = plan.legacy_hashes(self)?;
                 for file in &plan.outputs {
-                    let verified = verify(file, root, &legacy, deleting)?;
+                    let verified = verify(file, root, &legacy, deleting, &mut moving)?;
                     let relative = file.path.strip_prefix(root).map_err(|_| CHANGED)?;
                     let dest = new_root.as_ref().map(|dir| dir.join(relative));
                     if folder {
@@ -709,21 +757,8 @@ impl Nova {
         let mut partials = Vec::new();
         if let TransferTarget::Queued(job) = target {
             if !matches!(change, TransferChange::Delete { files: false }) {
-                let mut query =
-                    db.prepare("SELECT hash,base,relative,identity FROM torrent_partials WHERE job=?").map_err(err)?;
-                let rows = query
-                    .query_map([job], |r| {
-                        Ok((
-                            r.get::<_, Vec<u8>>(0)?,
-                            PathBuf::from(r.get::<_, String>(1)?),
-                            PathBuf::from(r.get::<_, String>(2)?),
-                            r.get::<_, String>(3)?,
-                        ))
-                    })
-                    .map_err(err)?;
                 let active = self.bridge.downloading();
-                for row in rows {
-                    let (hash, old, relative, expected) = row.map_err(err)?;
+                for (hash, old, relative, expected) in partial_rows(&db, *job)? {
                     if active.contains(&hash) {
                         return Err("Another transfer is using these torrent files.".into());
                     }
@@ -747,16 +782,17 @@ impl Nova {
                 for (source, dest) in &partials {
                     let dest = dest.as_ref().ok_or(CHANGED)?;
                     create_inside(base, dest.parent().ok_or(CHANGED)?)?;
-                    stage(source, dest)?;
+                    stage(source, dest, &mut moving)?;
                     staged.push(dest);
                 }
                 for (file, dest, _) in &files {
                     let dest = dest.as_ref().ok_or(CHANGED)?;
                     create_inside(base, dest.parent().ok_or(CHANGED)?)?;
-                    stage(&file.path, dest)?;
+                    stage(&file.path, dest, &mut moving)?;
                     staged.push(dest);
                 }
             }
+            moving.check().map_err(err)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
             if plan != Manifest::read(&tx, target)? {
                 return Err(CHANGED.into());
@@ -901,6 +937,64 @@ mod tests {
         assert_eq!(fs::read(tmp.path().join("Album/Disc/one.txt")).unwrap(), b"one");
         assert!(node.download_paths(&hits).unwrap().iter().all(Option::is_none));
         assert!(node.history_order().unwrap().is_empty() && node.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_reports_what_it_checks_and_copies_and_can_be_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let other = tempfile::tempdir().unwrap();
+        let node = Nova::open(tmp.path().join("node")).unwrap();
+        let id = node.create_index("Films").unwrap().id;
+        let input = tmp.path().join("Album");
+        fs::create_dir(&input).unwrap();
+        for (name, size) in [("film", 11 << 20), ("notes", 5)] {
+            fs::write(input.join(name), (0..size).map(|i: u32| (i / 7) as u8).collect::<Vec<_>>()).unwrap();
+        }
+        node.add_files(&id, &[input], &Default::default()).unwrap();
+        let hit = node.file(&id, 1).unwrap();
+        let paths = node.download(&hit, &[], Some(&tmp.path().join("out")), |_| {}).unwrap();
+        let size = (11 << 20) + 5;
+        let go = |from: &Path, to: &Path, stop_at: u64| {
+            let (cancel, mut seen) = (DownloadCancel::new(), vec![]);
+            let change = TransferChange::SetLocation(to.to_owned());
+            let result = node.change_transfer_with_progress(
+                &target(&node, &from.join("Album")),
+                &change,
+                &cancel,
+                &mut |n, of| {
+                    seen.push((n, of));
+                    if n >= stop_at {
+                        cancel.cancel();
+                    }
+                },
+            );
+            assert!(!seen.is_empty() && seen.is_sorted(), "{seen:?}");
+            (result, *seen.last().unwrap())
+        };
+        let empty =
+            |dir: &Path| fs::read_dir(dir).unwrap().flatten().all(|e| fs::read_dir(e.path()).unwrap().next().is_none());
+        let (out, new) = (tmp.path().join("out"), tmp.path().join("new"));
+        fs::create_dir(&new).unwrap();
+        // On the same drive files are only checked.
+        assert_eq!(go(&out, &new, u64::MAX), (Ok(()), (size, size)));
+        assert_eq!(go(&new, &out, u64::MAX), (Ok(()), (size, size)));
+        let copies = !links(&paths[0], other.path());
+        assert!(copies || !cfg!(target_os = "linux"));
+        let total = if copies { size * 2 } else { size };
+        // While it checks the files, and in the middle of the copy.
+        for stop in [1, total * 3 / 4] {
+            let (result, last) = go(&out, other.path(), stop);
+            assert_eq!(result.unwrap_err(), DOWNLOAD_CANCELLED);
+            assert!(last.0 >= stop && last.0 < total && last.1 == total);
+            assert!(empty(other.path()) && paths.iter().all(|p| p.is_file()));
+        }
+        assert_eq!(go(&out, other.path(), u64::MAX), (Ok(()), (total, total)));
+        assert!(paths.iter().all(|p| !p.exists()));
+        let moved = other.path().join("Album/film");
+        assert_eq!(fs::read(moved).unwrap(), fs::read(tmp.path().join("Album/film")).unwrap());
     }
 
     #[test]

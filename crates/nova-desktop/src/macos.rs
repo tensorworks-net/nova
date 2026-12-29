@@ -142,7 +142,7 @@ impl Shown {
         }
         if self.progress.get() {
             cell.leads.push(match row.download_state() {
-                Some(DownloadState::InProgress) => Lead::Sign("↓", GREEN),
+                Some(DownloadState::InProgress | DownloadState::Moving) => Lead::Sign("↓", GREEN),
                 Some(DownloadState::Complete) => Lead::Sign("✓", GREEN),
                 None => Lead::Gap(22.),
             });

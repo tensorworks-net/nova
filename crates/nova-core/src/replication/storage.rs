@@ -1,5 +1,6 @@
 use super::*;
 use crate::extensions;
+use crate::moving::Moving;
 use std::io::{self, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,7 +309,19 @@ impl Nova {
         Ok(usage)
     }
     pub fn set_preservation_locations(&self, locations: &[PreservationLocation]) -> Result<(), String> {
-        configure(&self.dir, locations, &[], |stores| {
+        self.move_preservation(locations, &[], &crate::DownloadCancel::new(), &mut |_, _| {})
+    }
+
+    /// Change the locations and move what is preserved to them, reporting how many bytes moved out of how many.
+    /// Nothing is reported if all of it can stay. Once cancelled, the old locations keep everything.
+    pub fn move_preservation(
+        &self,
+        locations: &[PreservationLocation],
+        forget_offline: &[PathBuf],
+        cancel: &crate::DownloadCancel,
+        report: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
+        configure(&self.dir, locations, forget_offline, &mut Moving::new(cancel, report), |stores| {
             let _lock = crate::write_lock(&self.dir)?;
             let mut settings = extensions::load(&self.dir)?;
             settings.preservation_locations = stores;
@@ -342,6 +355,7 @@ pub(crate) fn configure(
     base: &Path,
     locations: &[PreservationLocation],
     forget_offline: &[PathBuf],
+    moving: &mut Moving,
     commit: impl FnOnce(Vec<Store>) -> Result<(), String>,
 ) -> Result<(), String> {
     if locations.is_empty() {
@@ -401,7 +415,7 @@ pub(crate) fn configure(
         tempfile::NamedTempFile::new_in(&drive.root).map_err(err)?;
         next.push(drive);
     }
-    relocate(base, &current, &mut next, pending, commit)?;
+    relocate(base, &current, &mut next, pending, moving, commit)?;
     for dir in stores(base) {
         if let Ok(mut status) = load(&dir) {
             if status.limited || !forget_offline.is_empty() {
@@ -418,20 +432,32 @@ fn relocate(
     old: &[Drive],
     next: &mut [Drive],
     mut pending: Pending,
+    moving: &mut Moving,
     commit: impl FnOnce(Vec<Store>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut obsolete = vec![];
+    // Count everything first, in the same order, as each scope takes room from those after it.
+    let mut room = next.to_vec();
+    for scope in crate::access::bases(base) {
+        let mut to = for_scope(&room, &scope, false);
+        for m in relocations(&scope, &for_scope(old, &scope, true), &mut to)? {
+            moving.expect(m.size);
+            if let Some(drive) = to.iter_mut().filter(|d| d.free() >= m.size).min_by_key(|d| d.used) {
+                drive.used += m.size;
+            }
+        }
+        charge(&mut room, to);
+    }
     for scope in crate::access::bases(base) {
         let from = for_scope(old, &scope, true);
         let mut to = for_scope(next, &scope, false);
-        stage_scope(&scope, &from, &mut to, &mut pending, &mut obsolete)?;
-        for (drive, used) in next.iter_mut().zip(to) {
-            drive.used = used.used;
-        }
+        stage_scope(&scope, &from, &mut to, &mut pending, &mut obsolete, moving)?;
+        charge(next, to);
     }
     for drive in next.iter() {
         drive.check()?;
     }
+    moving.check().map_err(err)?;
     commit(next.iter().map(|d| d.store.clone()).collect())?;
     pending.files.clear();
     for root in pending.roots.drain(..) {
@@ -454,13 +480,14 @@ fn relocate(
     Ok(())
 }
 
-fn stage_scope(
-    base: &Path,
-    old: &[Drive],
-    next: &mut [Drive],
-    pending: &mut Pending,
-    obsolete: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+fn charge(drives: &mut [Drive], scoped: Vec<Drive>) {
+    for (drive, scoped) in drives.iter_mut().zip(scoped) {
+        drive.used = scoped.used;
+    }
+}
+
+/// The objects that cannot stay where they are. The others are charged to their drives.
+fn relocations(base: &Path, old: &[Drive], next: &mut [Drive]) -> Result<Vec<Relocation>, String> {
     let destinations: Vec<_> = old.iter().map(|d| next.iter().position(|n| n.root == d.root)).collect();
     let mut moves: Vec<Relocation> = vec![];
     let mut seen = HashMap::<String, (usize, Option<usize>)>::new();
@@ -484,9 +511,21 @@ fn stage_scope(
             Ok(())
         })?;
     }
-    drop(seen);
     moves.sort_by_key(|m| std::cmp::Reverse(m.size));
+    Ok(moves)
+}
+
+fn stage_scope(
+    base: &Path,
+    old: &[Drive],
+    next: &mut [Drive],
+    pending: &mut Pending,
+    obsolete: &mut Vec<PathBuf>,
+    moving: &mut Moving,
+) -> Result<(), String> {
+    let moves = relocations(base, old, next)?;
     for m in &moves {
+        moving.check().map_err(err)?;
         let (first, rest) = m.datasets.split_first().unwrap();
         let src = old[m.from].root.join(first).join(&m.key);
         if src.metadata().map_err(err)?.len() > protocol::MAX_BLOCK.max(crate::files::MAX_ENCODED as u64 + 8) {
@@ -502,6 +541,7 @@ fn stage_scope(
             fs::hard_link(&dst, &link).map_err(err)?;
             pending.files.push(link);
         }
+        moving.add(m.size).map_err(err)?;
     }
     for m in moves {
         for id in m.datasets {

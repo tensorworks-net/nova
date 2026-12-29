@@ -3,7 +3,7 @@ use crate::controller::{Bus, Event};
 use crate::paging::{self, Held};
 use crate::view::{file_rows, past_row, Catalog, Row, RowKey};
 use nova_core::{Listing, Nova, Past};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
 
@@ -74,9 +74,11 @@ impl Feed {
     fn position(&self, key: &RowKey) -> Option<usize> {
         match (self, key) {
             (Feed::Files { list, .. }, RowKey::Entry(index, id)) => list.position(index, *id as u64),
-            (Feed::Transfers { slots, .. }, RowKey::History(id)) => {
-                slots.iter().position(|s| matches!(s, Slot::File(other) if other == id))
-            }
+            (Feed::Transfers { slots, running, .. }, RowKey::History(id)) => slots.iter().position(|s| match s {
+                Slot::File(other) => other == id,
+                Slot::Running(i) => running[*i as usize].key() == *key,
+                _ => false,
+            }),
             (Feed::Transfers { slots, running, .. }, RowKey::Folder(id)) => slots.iter().position(|s| match s {
                 Slot::Folder(other) => other == id,
                 Slot::Running(i) => running[*i as usize].folder_id == Some(*id),
@@ -91,10 +93,24 @@ impl Feed {
 }
 
 /// A running folder replaces its history row until the transfer finishes.
+/// What moves to another folder stays at its place in the history.
 pub fn transfer_slots(past: &[Past], active: Vec<Row>) -> (Vec<Slot>, Vec<Arc<Row>>) {
+    let place = |row: &Row| row.folder_id.map(Past::Folder).or(row.history_id.map(Past::File));
+    let finished = |row: &&Row| row.saved.is_some();
+    let listed: HashSet<_> =
+        if active.iter().any(|row| finished(&row)) { past.iter().copied().collect() } else { HashSet::new() };
+    let mut moving = HashMap::new();
+    let mut slots = vec![];
+    for (i, row) in active.iter().enumerate() {
+        let slot = Slot::Running(i as u32);
+        match Some(row).filter(finished).and_then(place).filter(|past| listed.contains(past)) {
+            Some(past) => drop(moving.insert(past, slot)),
+            None => slots.push(slot),
+        }
+    }
     let taken: HashSet<_> = active.iter().filter_map(|row| row.folder_id).collect();
-    let mut slots: Vec<_> = (0..active.len() as u32).map(Slot::Running).collect();
     slots.extend(past.iter().filter_map(|entry| match *entry {
+        _ if moving.contains_key(entry) => moving.get(entry).copied(),
         Past::File(id) => Some(Slot::File(id)),
         Past::Folder(id) if taken.contains(&id) => None,
         Past::Folder(id) => Some(Slot::Folder(id)),

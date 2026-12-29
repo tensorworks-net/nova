@@ -1,7 +1,8 @@
 mod torrents;
 use super::locations::{edit, edit_storage};
 use super::{
-    keys, reveal, Bus, Controller, DownloadLocation, Editor, Event, Field, Grid, Limit, Nova, Outcome, Told, Ui,
+    keys, reveal, Bus, Controller, DownloadCancel, DownloadLocation, Editor, Event, Field, Grid, Limit, Nova, Outcome,
+    Told, Ui,
 };
 use crate::limit::{amount, space};
 use crate::preview;
@@ -149,6 +150,8 @@ pub struct Settings {
     saved: Values,
     now: Values,
     forget: Vec<PathBuf>,
+    /// Preserved data is on its way to other locations.
+    moving: bool,
     previews: Vec<preview::Handler>,
     selected: [usize; 4],
     lists: [Grid; 4],
@@ -203,7 +206,7 @@ fn allocation(
 }
 
 impl Settings {
-    pub(super) fn load(node: Arc<Nova>, bus: Bus) -> Result<Self, String> {
+    pub(super) fn load(node: Arc<Nova>, bus: Bus, moving: bool) -> Result<Self, String> {
         let usage = node.preservation_usage()?;
         // A full count fails while a drive is offline, which is when this window is needed.
         let (report, estimated) = match node.preservation_breakdown() {
@@ -271,6 +274,7 @@ impl Settings {
             saved: values.clone(),
             now: values,
             forget: vec![],
+            moving,
             previews: preview::Library::load(node.directory()).handlers().to_vec(),
             selected: [0; 4],
             lists: Default::default(),
@@ -359,17 +363,13 @@ impl Settings {
         self.describe();
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self, cancel: &DownloadCancel, moved: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
         let (node, now, was) = (&self.node, &self.now, &self.saved);
         if now.launch != was.launch {
             system::launch_at_login(now.launch)?;
         }
-        if now.downloads != was.downloads || now.storage != was.storage {
-            let storage = (now.storage != was.storage).then_some(now.storage.as_slice());
-            node.set_locations(&now.downloads, storage, &self.forget)?;
-        }
-        if now.limit != was.limit {
-            node.replication_limit(self.scales[0].parse(&now.limit)?)?;
+        if now.downloads != was.downloads {
+            node.set_download_locations(&now.downloads)?;
         }
         if now.bandwidth != was.bandwidth {
             node.set_bandwidth(Bandwidth {
@@ -401,13 +401,20 @@ impl Settings {
                 node.set_extension(id, on)?;
             }
         }
-        // Last, as the user may have to go to the settings of the system for these.
+        // Late, as the user may have to go to the settings of the system for these.
         for (i, kind) in system::Kind::ALL.into_iter().enumerate() {
             let on = self.now.opens[i];
             if on != self.saved.opens[i] {
                 system::set_opens(kind, on, self.node.directory())?;
                 self.saved.opens[i] = on;
             }
+        }
+        // Last, as moving the data can take hours. The user can open Settings again meanwhile.
+        if self.now.storage != self.saved.storage {
+            self.node.move_preservation(&self.now.storage, &self.forget, cancel, moved)?;
+        }
+        if self.now.limit != self.saved.limit {
+            self.node.replication_limit(self.scales[0].parse(&self.now.limit)?)?;
         }
         Ok(())
     }
@@ -428,6 +435,7 @@ impl Pages for Settings {
         match section {
             GENERAL if cfg!(target_os = "macos") => "At startup, Nova opens in the menu bar and shares your files.",
             GENERAL => "At startup, Nova opens in the tray and shares your files.",
+            PRESERVATION if self.moving => "Nova is moving preserved data. Transfers shows how far it is.",
             PRESERVATION => "A lower limit can remove volunteer copies.",
             BANDWIDTH => "All transfers share these limits.",
             CONNECTION => "UPnP applies to Nova and enabled bridges on direct connections. Proxy passwords are stored unencrypted in this profile.",
@@ -677,7 +685,8 @@ impl Controller {
             return;
         }
         let (node, bus) = (self.node.clone(), self.bus.clone());
-        let read = move || Ok(Outcome::Settings(Box::new(Settings::load(node, bus)?), None));
+        let moving = self.moves.moves_storage();
+        let read = move || Ok(Outcome::Settings(Box::new(Settings::load(node, bus, moving)?), None));
         self.configuring = Some(self.start_job("Reading settings", "", move |_, _, _| read()));
     }
 
@@ -694,9 +703,9 @@ impl Controller {
         if !saved || draft.now == draft.saved {
             return;
         }
-        self.configuring = Some(self.start_job("Saving settings", "", move |_, _, _| match draft.save() {
-            Ok(()) => Ok(Outcome::Message("Settings saved".into())),
-            Err(error) => Ok(Outcome::Settings(draft, Some(error))),
+        self.configuring = Some(self.move_storage(move |cancel, moved| match draft.save(cancel, moved) {
+            Ok(()) => Outcome::Message("Settings saved".into()),
+            Err(error) => Outcome::Settings(draft, Some(error)),
         }));
     }
 }

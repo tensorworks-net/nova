@@ -1,5 +1,5 @@
 //! Actions on a whole download, including an expanded folder.
-use super::{keys, schedule, Action, Controller, Field, Row, Ui};
+use super::{keys, schedule, Action, Controller, Field, Row, Ui, MOVING};
 use nova_core::{Past, TransferChange, TransferTarget};
 
 pub(super) enum Target {
@@ -98,10 +98,10 @@ impl Controller {
                 };
                 let mut completed = vec![];
                 for row in eligible {
-                    match target(row) {
-                        Some(Target::Running(id)) => self.change_transfer(ui, Target::Running(id), change.clone()),
-                        Some(Target::Finished(t)) => completed.push(t),
-                        None => (),
+                    match (target(row), &change) {
+                        (Some(Target::Finished(t)), TransferChange::Delete { .. }) => completed.push(t),
+                        (Some(target), _) => self.change_transfer(ui, row, target, change.clone()),
+                        (None, _) => (),
                     }
                 }
                 if completed.is_empty() {
@@ -129,9 +129,16 @@ impl Controller {
         }
     }
 
-    pub(super) fn change_transfer(&mut self, ui: &dyn Ui, target: Target, change: TransferChange) {
+    pub(super) fn change_transfer(&mut self, ui: &dyn Ui, row: &Row, target: Target, change: TransferChange) {
         match target {
-            Target::Finished(target) => self.apply_transfer_change(ui, target, change, true),
+            Target::Finished(target) => match change {
+                TransferChange::SetLocation(to) => {
+                    self.next_job += 1;
+                    self.move_transfer(self.next_job, row.clone(), target, to, None);
+                    self.mark_downloads(ui);
+                }
+                TransferChange::Delete { .. } => self.delete_transfer(ui, target, change, true),
+            },
             Target::Running(id) => {
                 let Some(job) = self.downloads.get(&id) else { return };
                 if job.cancel.is_cancelled() {
@@ -150,19 +157,16 @@ impl Controller {
                 job.cancel.cancel();
                 self.queue.remove(id);
                 if let Some(active) = self.active.get_mut(&id) {
-                    active.status = if matches!(job.change, Some(TransferChange::SetLocation(_))) {
-                        "Moving…"
-                    } else {
-                        "Deleting…"
-                    }
-                    .into();
+                    active.status =
+                        if matches!(job.change, Some(TransferChange::SetLocation(_))) { MOVING } else { "Deleting…" }
+                            .into();
                 }
                 self.mark_downloads(ui);
             }
         }
     }
 
-    pub(super) fn apply_transfer_change(
+    pub(super) fn delete_transfer(
         &mut self,
         ui: &dyn Ui,
         target: TransferTarget,
@@ -171,48 +175,48 @@ impl Controller {
     ) {
         let node = self.node.clone();
         let result = keys::wait(ui, || node.change_transfer(&target, &change));
-        let deleting = matches!(change, TransferChange::Delete { .. });
         if let TransferTarget::Queued(id) = target {
             if finished {
                 if let Err(e) = self.node.forget_queued(id) {
                     ui.alert("Download queue", &e);
                 }
-            } else if !deleting || result.is_err() {
-                // Read the committed destination, or the old one if a move failed.
-                match self.node.queued().and_then(|items| {
-                    items.into_iter().find(|q| q.id == id).ok_or("Missing download in the queue.".into())
-                }) {
-                    Ok(item) => {
-                        let mut saved: schedule::Saved = serde_json::from_str(&item.state).unwrap_or_default();
-                        if deleting {
-                            saved.settings.paused = true;
-                        }
-                        self.begin(item, saved);
-                        if deleting {
-                            self.keep(self.next_job);
-                        }
-                    }
-                    Err(e) => ui.alert("Download queue", &e),
-                }
+            } else if result.is_err() {
+                self.resume(ui, id, true);
             }
         }
         match result {
-            Ok(()) => {
-                self.status = match change {
-                    TransferChange::SetLocation(path) => format!("Download location set to {}", path.display()),
-                    TransferChange::Delete { files: true } => "Deleted the transfer and its downloaded files".into(),
-                    TransferChange::Delete { files: false } => "Removed the transfer".into(),
-                };
+            Ok(()) if matches!(change, TransferChange::Delete { files: true }) => {
+                self.status = "Deleted the transfer and its downloaded files".into()
             }
+            Ok(()) => self.status = "Removed the transfer".into(),
             Err(e) => {
                 self.status = "Could not update the transfer".into();
-                ui.alert(if deleting { "Delete transfer" } else { "Set location" }, &e);
+                ui.alert("Delete transfer", &e);
             }
         }
         self.refresh_transfers(ui);
     }
 
-    fn refresh_transfers(&mut self, ui: &dyn Ui) {
+    /// Go on with a download that was stopped to change it, in the folder that the queue has for it now.
+    pub(super) fn resume(&mut self, ui: &dyn Ui, id: i64, paused: bool) {
+        match self
+            .node
+            .queued()
+            .and_then(|items| items.into_iter().find(|q| q.id == id).ok_or("Missing download in the queue.".into()))
+        {
+            Ok(item) => {
+                let mut saved: schedule::Saved = serde_json::from_str(&item.state).unwrap_or_default();
+                saved.settings.paused |= paused;
+                self.begin(item, saved);
+                if paused {
+                    self.keep(self.next_job);
+                }
+            }
+            Err(e) => ui.alert("Download queue", &e),
+        }
+    }
+
+    pub(super) fn refresh_transfers(&mut self, ui: &dyn Ui) {
         // Saved folder trees contain absolute paths and must be read again.
         self.folders.clear();
         if self.detail.take().is_some() {
