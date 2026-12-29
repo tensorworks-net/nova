@@ -54,7 +54,7 @@ fn target(row: &Row) -> Option<Target> {
     Some(if let Some(id) = row.job {
         Target::Running(id)
     } else {
-        let id = row.group.map(|g| Past::Folder(g.id)).or_else(|| row.history_id.map(Past::File))?;
+        let id = row.folder_id.map(Past::Folder).or_else(|| row.history_id.map(Past::File))?;
         Target::Finished(TransferTarget::History { row: id, name: name.clone(), path: row.saved.clone() })
     })
 }
@@ -64,10 +64,7 @@ impl Controller {
         use Action::*;
         let eligible: Vec<_> = rows
             .iter()
-            .filter(|row| {
-                !row.child
-                    && row.actions.iter().any(|a| *a == action || matches!((a, action), (Priority(_), Priority(_))))
-            })
+            .filter(|row| row.actions.iter().any(|a| *a == action || matches!((a, action), (Priority(_), Priority(_)))))
             .collect();
         if eligible.is_empty() {
             return;

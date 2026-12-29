@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub type Chart = Option<Arc<BlockMap>>;
 pub type Color = (u8, u8, u8);
 const COMPLETE: Color = (15, 151, 126);
+const UNAVAILABLE: Color = (173, 99, 12);
 const ACTIVE: Color = (43, 103, 231);
 
 pub const TRACK: Color = (222, 230, 241);
@@ -200,6 +201,9 @@ impl Bar {
                 push(waiting, TRACK);
                 x = next;
             }
+            if !chart.unavailable().is_empty() {
+                return mark_gaps(parts, width, chart.total(), chart.unavailable());
+            }
         } else {
             let (fill, color) = bar(self.percent, self.state, width);
             push(fill, color);
@@ -207,6 +211,45 @@ impl Bar {
         }
         parts
     }
+}
+
+/// Use exact block positions even when the bar groups thousands of blocks per tile.
+fn mark_gaps(parts: Vec<(i32, i32, Color)>, width: i32, total: u64, missing: &[u64]) -> Vec<(i32, i32, Color)> {
+    let at = |block: u64| (u128::from(block) * width as u128 / u128::from(total)) as i32;
+    let mut gaps: Vec<_> = missing
+        .iter()
+        .map(|&n| {
+            let left = at(n);
+            (left, at(n + 1).max(left + 1).min(width))
+        })
+        .collect();
+    gaps.sort_unstable();
+    let mut gaps = gaps.into_iter().peekable();
+    let mut out = vec![];
+    for (mut x, len, color) in parts {
+        let end = x + len;
+        while let Some(&(start, stop)) = gaps.peek() {
+            if start >= end {
+                break;
+            }
+            if start > x {
+                out.push((x, start - x, color));
+                x = start;
+            }
+            if stop > x {
+                out.push((x, stop.min(end) - x, UNAVAILABLE));
+                x = stop.min(end);
+            }
+            if stop > end {
+                break;
+            }
+            gaps.next();
+        }
+        if x < end {
+            out.push((x, end - x, color));
+        }
+    }
+    out
 }
 
 fn tile_widths(group: BlockGroup, width: i32) -> (i32, i32, i32) {
@@ -300,6 +343,18 @@ mod tests {
         for width in 1..100 {
             assert_eq!(bar.segments(width).iter().map(|p| p.1).sum::<i32>(), width);
         }
+    }
+
+    #[test]
+    fn only_the_missing_block_is_amber_even_in_a_compressed_bar() {
+        assert_eq!(
+            mark_gaps(vec![(0, 25, COMPLETE), (25, 75, TRACK)], 100, 4, &[1]),
+            [(0, 25, COMPLETE), (25, 25, UNAVAILABLE), (50, 50, TRACK)]
+        );
+        assert_eq!(
+            mark_gaps(vec![(0, 10, TRACK)], 10, 1000, &[999, 502, 501]),
+            [(0, 5, TRACK), (5, 1, UNAVAILABLE), (6, 3, TRACK), (9, 1, UNAVAILABLE)]
+        );
     }
 
     #[test]

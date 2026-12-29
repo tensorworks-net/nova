@@ -35,7 +35,12 @@ impl Default for Ahead {
 }
 
 /// Answer with the objects that are here, in the order of their hashes, until the reply is full.
-pub(super) fn answer(files: &FileStore, hashes: &[u8], transfer: &mut crate::seeding::Reply<'_>) -> Vec<u8> {
+pub(super) fn answer(
+    files: &FileStore,
+    hashes: &[u8],
+    transfer: &mut crate::seeding::Reply<'_>,
+    batch: &mut Vec<(Hash, usize)>,
+) -> Vec<u8> {
     let mut reply = vec![];
     let begun = Instant::now();
     for hash in hashes.as_chunks().0 {
@@ -49,7 +54,10 @@ pub(super) fn answer(files: &FileStore, hashes: &[u8], transfer: &mut crate::see
         let object =
             object.filter(|(origin, bytes)| transfer.allow(hash, bytes.len() as u64, *origin)).map(|(_, bytes)| bytes);
         reply.extend(object.as_ref().map_or(ABSENT, |object| object.len() as u32).to_be_bytes());
-        reply.extend(object.unwrap_or_default());
+        if let Some(bytes) = object {
+            batch.push((*hash, bytes.len()));
+            reply.extend(bytes);
+        }
     }
     reply
 }
@@ -183,7 +191,12 @@ impl Fetcher {
                 for (hash, object) in hashes.iter().zip(objects) {
                     settled = true;
                     match object {
-                        Some(object) => drop(self.ahead.ready.insert(*hash, (object.to_vec(), peer))),
+                        Some(object) => {
+                            if let Some(line) = self.connections.get(&peer) {
+                                limits.traffic.item(self.files.alias(hash), line.id, Way::Down).add(object.len());
+                            }
+                            self.ahead.ready.insert(*hash, (object.to_vec(), peer));
+                        }
                         None => drop(absent.insert(*hash)),
                     }
                 }

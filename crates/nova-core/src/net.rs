@@ -476,10 +476,11 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
         }
         let mut transfer = slot.slots.seeds.reply(files.base(), settings.torrent.seeding_limits());
         let plain = |reply| (compression::NONE, reply);
+        let mut batch = Vec::new();
         let (codec, reply) = if start == u64::MAX {
             plain(crate::distributed::respond(&files, &root, &body).unwrap_or_default())
         } else if start == BATCH {
-            plain(ahead::answer(&files, &body, &mut transfer))
+            plain(ahead::answer(&files, &body, &mut transfer, &mut batch))
         } else if start == BLOCK_FRAGMENT {
             crate::replication::fragment(files.base(), &root, len, accepted)
                 .filter(|(size, _)| transfer.allow_fragment(&root, len, *size))
@@ -513,13 +514,18 @@ fn serve_connection(stream: Wire, slot: &Slot, files: FileStore, identity: Arc<I
         crate::replication::SERVED.fetch_add(reply.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let prefix = (u32::from(codec) << 24 | reply.len() as u32).to_be_bytes();
         // Short answers go ahead of file data, so peers do not take a full queue for a dead peer.
-        let up = Flow { limit: limits.up(), meter: &meter };
+        let item = (!reply.is_empty() && start != BATCH && start != u64::MAX && start != TICKET)
+            .then(|| limits.traffic.item(files.alias(&root), reader, Way::Up));
+        let up = Flow { limit: limits.up(), meter: &meter, item: item.as_deref() };
         let bulk = reply.len() > SHORT_REPLY;
         if !bulk {
             up.note(reply.len());
         }
         if channel.send(&prefix, None).is_err() || channel.send(&reply, bulk.then_some(up)).is_err() {
             return;
+        }
+        for (root, bytes) in batch {
+            limits.traffic.item(files.alias(&root), reader, Way::Up).add(bytes);
         }
         transfer.sent();
     }
@@ -542,6 +548,7 @@ fn shrink(chooser: &mut Chooser, of: &Hash, reply: Vec<u8>, pace: u8) -> crate::
 
 /// A connection to a peer.
 struct Line {
+    id: Id,
     channel: Channel,
     meter: Arc<Meter>,
     taker: Taker,
@@ -724,7 +731,7 @@ impl Fetcher {
             }
             line.channel.send(&requests.concat(), None)?;
             let (mut replies, mut begun, mut taken) = (vec![], None, 0);
-            for _ in &requests {
+            for request in &requests {
                 let mut prefix = [0; 4];
                 line.channel.recv(&mut prefix, self.cancel.as_ref())?;
                 // What came along with the first prefix says nothing about the pace.
@@ -735,7 +742,12 @@ impl Fetcher {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Peer sent an oversized reply"));
                 }
                 let mut reply = vec![0; len];
-                let limit = Flow { limit: self.limits.down(), meter: &line.meter };
+                let start = u64::from_be_bytes(request[32..40].try_into().unwrap());
+                let item = (len != 0 && start != BATCH && start != u64::MAX && start != TICKET).then(|| {
+                    let root = request[..32].try_into().unwrap();
+                    self.limits.traffic.item(self.files.alias(&root), line.id, Way::Down)
+                });
+                let limit = Flow { limit: self.limits.down(), meter: &line.meter, item: item.as_deref() };
                 line.channel.reply(&mut reply, self.cancel.as_ref(), limit)?;
                 taken += len;
                 replies.push((codec, reply));
@@ -772,7 +784,7 @@ impl Fetcher {
         }
         let found = connect_for(&self.files, peer, self.cancel.as_ref())?;
         let meter = self.limits.traffic.meter(found.id, Way::Down);
-        let mut line = Line { channel: found.channel, meter, taker: Taker::default() };
+        let mut line = Line { id: found.id, channel: found.channel, meter, taker: Taker::default() };
         let replies = send(&mut line)?;
         if self.connections.len() >= 16 {
             if let Some(old) = self.connections.keys().next().copied() {

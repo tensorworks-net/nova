@@ -23,7 +23,7 @@ pub use tokio_util::sync::CancellationToken as DownloadCancel;
 
 pub const DOWNLOAD_CANCELLED: &str = "Download cancelled";
 const DAMAGED: &str = "The stored file failed verification.";
-/// The source of a download that goes on after a restart, while nobody has its next file.
+/// A transfer waiting for a peer to supply verified data.
 pub const WAITING: &str = "Waiting for peers";
 
 pub(crate) fn check_cancel(cancel: &DownloadCancel) -> Result<(), String> {
@@ -421,6 +421,58 @@ impl Nova {
             .collect()
     }
 
+    /// Saved members in one transfer destination. The most recent copy of a
+    /// member can be elsewhere, so also check earlier successful saves.
+    pub fn folder_download_paths(
+        &self,
+        hit: &Hit,
+        members: &[crate::FolderFile],
+        folder: &Path,
+    ) -> Result<Vec<Option<PathBuf>>, String> {
+        let db = self.history_db()?;
+        Self::member_paths(&db, hit, members, folder).map_err(crate::protocol::err)
+    }
+
+    fn member_paths(
+        db: &Connection,
+        hit: &Hit,
+        members: &[crate::FolderFile],
+        folder: &Path,
+    ) -> rusqlite::Result<Vec<Option<PathBuf>>> {
+        let mut paths = db.prepare_cached(
+            "SELECT path FROM saved_files WHERE key=?1
+             UNION ALL SELECT path FROM history WHERE key=?1 AND error IS NULL AND path IS NOT NULL",
+        )?;
+        members
+            .iter()
+            .map(|member| {
+                let file = hit.file.member(member);
+                let parent = folder.join(member_folder(&file));
+                let mut rows = paths.query([file.download_key(&hit.index_id)])?;
+                while let Some(row) = rows.next()? {
+                    let path = PathBuf::from(row.get::<_, String>(0)?);
+                    if path.parent() == Some(parent.as_path())
+                        && path.metadata().is_ok_and(|m| m.is_file() && m.len() == file.size)
+                    {
+                        return Ok(Some(path));
+                    }
+                }
+                Ok(None)
+            })
+            .collect()
+    }
+
+    /// An interrupted full-folder job can finish in later, separate jobs.
+    /// Read only cached metadata here. Opening Transfers must never fetch a list from peers.
+    fn saved_folder_bytes(&self, db: &Connection, hit: &Hit, folder: &Path) -> Option<u64> {
+        let node = self.of(&hit.index_id);
+        let reader =
+            if hit.file.files.as_ref()?.plain.is_some() { node.record_reader(hit).ok()? } else { Reader::Plain };
+        let members = crate::folder::open(&node.files, &mut node.files.clone(), &reader, &hit.file).ok()?;
+        let paths = Self::member_paths(db, hit, &members, folder).ok()?;
+        Some(members.iter().zip(paths).filter_map(|(file, path)| path.map(|_| file.size)).sum())
+    }
+
     pub fn history(&self) -> Result<Vec<Transfer>, String> {
         let db = self.history_db()?;
         let mut stmt = db.prepare(&format!("{TRANSFERS} ORDER BY h.rowid DESC")).map_err(crate::protocol::err)?;
@@ -463,7 +515,7 @@ impl Nova {
         let read = || -> rusqlite::Result<_> {
             let mut files = db.prepare(&format!("{TRANSFERS} WHERE h.rowid=?"))?;
             let mut folders = db.prepare(
-                "SELECT f.name,f.path,f.size,f.kept,h.finished,f.entry FROM folders f
+                "SELECT f.name,f.path,f.size,f.kept,h.finished,f.entry,EXISTS(SELECT 1 FROM queue WHERE id=f.id) FROM folders f
                 LEFT JOIN history h ON h.rowid=f.last WHERE f.id=?",
             )?;
             let mut totals = db.prepare(
@@ -490,10 +542,15 @@ impl Nova {
                             kept: r.get::<_, i64>(3)?.max(0) as u64,
                             file: String::new(),
                         };
-                        Ok((folder, r.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64, read_entry(r.get(5)?)))
+                        Ok((
+                            folder,
+                            r.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64,
+                            read_entry(r.get(5)?),
+                            r.get::<_, bool>(6)?,
+                        ))
                     })
                     .optional()?;
-                let Some((folder, finished, entry)) = folder else {
+                let Some((folder, finished, entry, queued)) = folder else {
                     out.push(None);
                     continue;
                 };
@@ -501,7 +558,15 @@ impl Nova {
                     Ok((r.get::<_, f64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? > 0))
                 })?;
                 let via = vias.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                let done = folder.kept.saturating_add(done);
+                let mut done = folder.kept.saturating_add(done).min(folder.size);
+                if !queued && failed == 0 && done < folder.size {
+                    // A selective job has its own byte total. Other files do not count toward it.
+                    if let Some(hit) = entry.as_ref().filter(|hit| hit.file.size == folder.size) {
+                        if let Some(saved) = self.saved_folder_bytes(&db, hit, &folder.path) {
+                            done = saved;
+                        }
+                    }
+                }
                 out.push(Some(Err(PastFolder { folder, done, failed, cancelled, via, finished, entry })));
             }
             Ok(out)
@@ -581,9 +646,7 @@ impl Nova {
     }
 
     pub fn fetch_light(&self, version: &str, approved: Option<&str>) -> Result<FetchOutcome, String> {
-        self.with_invite(version, |node, version, key| {
-            node.fetch_version(version, key, approved, true, false, |_, _| {})
-        })
+        self.fetch_with(version, crate::SignerPolicy::Publisher(approved), true, |_, _| {})
     }
 
     pub fn fetch(
@@ -592,9 +655,31 @@ impl Nova {
         approved: Option<&str>,
         report: impl FnMut(u64, u64),
     ) -> Result<FetchOutcome, String> {
-        let result = self.with_invite(version, |node, version, key| {
-            node.fetch_version(version, key, approved, false, false, report)
-        });
+        self.fetch_with(version, crate::SignerPolicy::Publisher(approved), false, report)
+    }
+
+    /// Follow this index or invite without adding its signer to the trusted publisher list.
+    pub fn follow_index(
+        &self,
+        version: &str,
+        light: bool,
+        report: impl FnMut(u64, u64),
+    ) -> Result<crate::RemoteIndex, String> {
+        self.fetch_with(version, crate::SignerPolicy::IndexOnly, light, report)?.into_index()
+    }
+
+    fn fetch_with(
+        &self,
+        version: &str,
+        policy: crate::SignerPolicy<'_>,
+        light: bool,
+        report: impl FnMut(u64, u64),
+    ) -> Result<FetchOutcome, String> {
+        let result = self
+            .with_invite(version, |node, version, key| node.fetch_version(version, key, policy, light, false, report));
+        if light {
+            return result;
+        }
         match &result {
             Ok(FetchOutcome::Done { index }) => {
                 // The history key identifies the thing that was downloaded.
@@ -671,6 +756,20 @@ impl Nova {
         &self,
         item: &Queued,
         cancel: &DownloadCancel,
+        choose: impl FnMut(&[FileEntry], &BTreeSet<usize>) -> Result<Turn, String>,
+        progress: impl FnMut(Progress) + Send,
+        saved: impl FnMut(&FileEntry, &Path),
+    ) -> Result<Vec<PathBuf>, String> {
+        self.download_queued_with_retry(item, cancel, false, choose, progress, saved)
+    }
+
+    /// Keep interactive downloads open while waiting for missing blocks. Cancellation
+    /// and scheduler interruptions still release the transfer and its partial file.
+    pub fn download_queued_with_retry(
+        &self,
+        item: &Queued,
+        cancel: &DownloadCancel,
+        wait_for_peers: bool,
         mut choose: impl FnMut(&[FileEntry], &BTreeSet<usize>) -> Result<Turn, String>,
         mut progress: impl FnMut(Progress) + Send,
         mut saved: impl FnMut(&FileEntry, &Path),
@@ -765,7 +864,7 @@ impl Nova {
             let mut reached = 0;
             let mut report = |source: &'static str, mut done, mut blocks: Option<BlockMap>| {
                 via = source;
-                if source == WAITING {
+                if source == WAITING && blocks.is_none() {
                     (done, blocks) = (reached, last.clone());
                 }
                 reached = done;
@@ -798,6 +897,7 @@ impl Nova {
             };
             let version = hit.version.as_deref().and_then(parse_hash);
             let party = Party {
+                wait_for_peers,
                 destination: &dir,
                 root: &root,
                 job: item.id,
@@ -988,7 +1088,9 @@ impl Nova {
             }
         };
         let lanes = Lanes { root, size, cancel, peers: &|| self.addresses(), fetcher: &fetcher, update: &update };
-        lanes.run(start, |bytes| file.write_all(bytes).map_err(err))?;
+        // A bridged file must first be allowed to fall back to its other sources.
+        let wait = party.wait_for_peers && party.rows[party.row].source.is_none();
+        lanes.run(start, wait, |bytes| file.write_all(bytes).map_err(err))?;
         file.sync_all().map_err(err)?;
         drop(file);
         if self.native_file(root, -1).as_ref() != Some(&tmp) {
@@ -1019,9 +1121,10 @@ impl Nova {
         let copy = self.torrent_copy(file);
         if let Some(hash) = file.root.as_ref().map(|r| parse_hash(r).ok_or("Invalid file root")).transpose()?.or(copy) {
             if !begun || self.files.has(&hash) {
-                match self
-                    .retrieve_ranges(party, version, &hash, file.size, cancel, |n, map| progress("Nova", n, Some(map)))
-                {
+                match self.retrieve_ranges(party, version, &hash, file.size, cancel, |n, map| {
+                    let waiting = party.wait_for_peers && map.waiting();
+                    progress(if waiting { WAITING } else { "Nova" }, n, Some(map))
+                }) {
                     Ok(path) => return Ok(Some(path)),
                     // The torrent can replace a copy that was damaged.
                     Err(e) if copy.is_some() && e == DAMAGED => {
@@ -1276,6 +1379,7 @@ const BESIDE: usize = 500;
 
 /// One file among those of its download.
 pub(crate) struct Party<'a> {
+    pub(crate) wait_for_peers: bool,
     pub(crate) destination: &'a Path,
     root: &'a Path,
     job: i64,

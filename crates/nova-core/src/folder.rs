@@ -358,16 +358,7 @@ impl Nova {
             if let Some(version) = hit.version.as_deref().and_then(parse_hash) {
                 source = source.routed(version);
             }
-            if let Some(t) = bridge.torrent_mut() {
-                let (layout, _) = torrent::fetch_layout(&mut source, &self.files, t)?;
-                let trackers = std::mem::take(&mut t.trackers);
-                t.trackers = torrent::ledger::separate(&self.profile, &t.infohash, trackers, layout.private)?;
-            }
-            if let Source::Usenet(m) | Source::Mirrors(m) = bridge {
-                for map in &m.maps {
-                    map.load(self, &mut source)?;
-                }
-            }
+            self.prepare_bridge(&mut source, bridge)?;
         }
         let mut roots = new.root.iter().copied().chain(files.iter().filter_map(|f| parse_hash(&f.root()?)));
         let held = roots.all(|root| self.files.has(&root));
@@ -378,6 +369,20 @@ impl Nova {
             crate::index::add_from(&index, &[new], Some(&source))?;
         }
         Ok(held)
+    }
+
+    pub(crate) fn prepare_bridge(&self, source: &mut crate::net::Fetcher, bridge: &mut Source) -> Result<(), String> {
+        if let Some(t) = bridge.torrent_mut() {
+            let (layout, _) = torrent::fetch_layout(source, &self.files, t)?;
+            let trackers = std::mem::take(&mut t.trackers);
+            t.trackers = torrent::ledger::separate(&self.profile, &t.infohash, trackers, layout.private)?;
+        }
+        if let Source::Usenet(m) | Source::Mirrors(m) = bridge {
+            for map in &m.maps {
+                map.load(self, source)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_folder(

@@ -654,7 +654,7 @@ impl Pane {
         self.tree.queue_draw();
         if let Some(detail) = self.detail.borrow().as_ref() {
             let d = detail.borrow();
-            if d.tab(self.chosen.get()) == Tab::Details {
+            if matches!(d.tab(self.chosen.get()), Tab::Details | Tab::Peers) {
                 self.update_fields();
             }
         }
@@ -702,7 +702,7 @@ impl Pane {
         WidgetExt::set_visible(&self.tabs, tab.is_some());
         WidgetExt::set_visible(&self.filter, tree && folder);
         self.body.set_visible_child_name(match tab {
-            Some(Tab::Details | Tab::Related) => "metadata",
+            Some(Tab::Details | Tab::Related | Tab::Peers) => "metadata",
             Some(Tab::Metadata) if fields => "metadata",
             Some(Tab::Files) if tree => "files",
             _ => "note",

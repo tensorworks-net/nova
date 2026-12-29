@@ -254,6 +254,57 @@ mod tests {
     }
 
     #[test]
+    fn interactive_download_marks_only_the_gap_and_recovers_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder = Nova::open(dir.path().join("holder")).unwrap();
+        let mut node = Nova::open(dir.path().join("reader")).unwrap();
+        let unit = crate::files::RANGE_BYTES as usize;
+        let bytes = vec![7u8; 3 * unit];
+        let (root, _) = holder.files.import_bytes(&bytes).unwrap();
+        let path = holder.files.path(&root);
+        let mut damaged = bytes.clone();
+        damaged[unit + 7] ^= 1;
+        fs::write(&path, damaged).unwrap();
+        let server = holder.serve_direct().unwrap();
+        node.set_peers(vec![(std::net::Ipv4Addr::LOCALHOST, server.port).into()]);
+        let mut hit = folder(&node, dir.path(), &["a"]);
+        hit.file.files = None;
+        hit.file.size = bytes.len() as u64;
+        hit.file.root = Some(hex::encode(root));
+        let item = Queued::new(&hit, &[], Some(&dir.path().join("out")));
+        let cancel = DownloadCancel::new();
+        let (mut repaired, mut cleared) = (false, false);
+        let begun = Instant::now();
+        let got = node
+            .download_queued_with_retry(
+                &item,
+                &cancel,
+                true,
+                |_, _| Ok(Turn::new(0, cancel.child_token())),
+                |p| {
+                    if begun.elapsed() > Duration::from_secs(20) {
+                        cancel.cancel();
+                    }
+                    let map = p.blocks.unwrap();
+                    if p.via == WAITING && p.done == 2 * unit as u64 && !repaired {
+                        assert_eq!(map.unavailable(), &[1]);
+                        assert_eq!(map.groups(3).iter().map(|g| g.downloaded).collect::<Vec<_>>(), [1, 0, 1]);
+                        fs::write(&path, &bytes).unwrap();
+                        repaired = true;
+                    }
+                    if p.done == p.total && map.unavailable().is_empty() {
+                        cleared = true;
+                    }
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(repaired && cleared);
+        assert_eq!(fs::read(&got[0]).unwrap(), bytes);
+        assert!(node.history().unwrap()[0].error.is_none());
+    }
+
+    #[test]
     fn only_a_resumed_download_waits_for_peers() {
         let dir = tempfile::tempdir().unwrap();
         let node = Arc::new(Nova::open(dir.path().join("node")).unwrap());

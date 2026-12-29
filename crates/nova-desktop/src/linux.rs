@@ -1,4 +1,5 @@
 mod bar;
+mod columns;
 mod create;
 mod history;
 mod long;
@@ -133,7 +134,7 @@ fn row_menu(
         item.set_submenu(Some(&sub));
         menu.append(&item);
     };
-    for &action in actions.iter().filter(|a| **a != Action::Expand) {
+    for &action in actions {
         if matches!(action, Action::Remove | Action::DeleteTransfer | Action::Unfollow) {
             submenu(add);
             menu.append(&gtk::SeparatorMenuItem::new());
@@ -856,10 +857,10 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 }
                 area.add(&row);
             }
-            Field::Text(name, _) | Field::Secret(name) => {
+            Field::Text(name, _) | Field::IndexId(name, _) | Field::Secret(name) => {
                 area.add(&label(name, "field"));
                 let entry = gtk::Entry::new();
-                if let Field::Text(_, initial) = field {
+                if let Field::Text(_, initial) | Field::IndexId(_, initial) = field {
                     entry.set_text(initial);
                     if Field::is_search(fields) {
                         entry.set_placeholder_text(Some(crate::filters::KEYWORDS_HINT));
@@ -870,6 +871,19 @@ fn add_fields(area: &Panel, owner: &gtk::Window, fields: &[Field], pressed: impl
                 }
                 entry.set_activates_default(true);
                 area.add(&entry);
+                if matches!(field, Field::IndexId(..)) {
+                    let warning = label(crate::controller::follow_warning(&entry.text()), "key-warning");
+                    area.add(&warning);
+                    entry.connect_changed(move |entry| {
+                        let input = entry.text();
+                        let trimmed = input.trim();
+                        if trimmed.len() != input.len() {
+                            entry.set_text(trimmed);
+                            entry.set_position(-1);
+                        }
+                        warning.set_text(crate::controller::follow_warning(trimmed));
+                    });
+                }
                 if read.is_empty() {
                     entry.grab_focus();
                 }
@@ -933,20 +947,13 @@ fn section_of(menu: &gtk::ListBox) -> usize {
 type Sidebar = Vec<(Item, String)>;
 type DownloadOptions = Rc<RefCell<Vec<(Action, String)>>>;
 
-fn column_widths(page: &Page) -> [i32; 9] {
-    match page {
-        Page::Transfers => [172, 120, 202, 106, 102, 92, 110, 146, 106],
-        Page::Peers => [180, 150, 160, 84, 96, 210, 84, 84, 84],
-        _ => [200, 164, 98, 148, 112, 84, 84, 84, 84],
-    }
-}
-
 /// Gives a cell its part of a row.
 type Draw = Rc<dyn Fn(&gtk::CellRenderer, &Row)>;
 
 /// What the cells of the list show.
 #[derive(Default)]
 struct Shown {
+    files: Cell<bool>,
     transfers: Cell<bool>,
     group: RefCell<TransferSelection>,
     transfers_paused: Cell<bool>,
@@ -1051,7 +1058,9 @@ struct Linux {
     empty_icon: gtk::Image,
     empty_actions: Panel,
     range: gtk::Label,
-    widths: Rc<Cell<[i32; 9]>>,
+    headers: RefCell<Vec<crate::columns::Header>>,
+    tint: Tint,
+    widths: Rc<RefCell<Vec<i32>>>,
     download_options: DownloadOptions,
     peers: gtk::Label,
     status: gtk::Label,
@@ -1234,111 +1243,24 @@ impl Linux {
         empty_actions.set_halign(gtk::Align::Center);
         empty_actions.set_margin_top(14);
         empty.add(&empty_actions);
-        stack.add_named(&empty, "empty");
+        let empty_area = gtk::EventBox::new();
+        empty_area.set_visible_window(false);
+        empty_area.add(&empty);
+        stack.add_named(&empty_area, "empty");
 
         let list = long::Long::new();
         let tree = list.tree.clone();
         let shown = Rc::new(Shown::default());
         page_menu(&nav, &pages, &shown, &bus);
         let tint = Tint::watch(&tree);
-        // Every cell reads its row here and gets the color of it.
-        let draw = |col: &gtk::TreeViewColumn, cell: &gtk::CellRenderer, set: Draw| {
-            let (list, shown, tint) = (Rc::downgrade(&list), shown.clone(), tint.clone());
-            let data = move |_: &gtk::TreeViewColumn,
-                             cell: &gtk::CellRenderer,
-                             model: &gtk::TreeModel,
-                             iter: &gtk::TreeIter| {
-                let at = list.upgrade().and_then(|l| l.place(model, iter));
-                let row = shown.row(at).unwrap_or_else(unread);
-                let background = if at.is_some_and(|i| shown.group.borrow().contains(i)) {
-                    Some(format!("#{:06x}", SELECTED))
-                } else {
-                    tint.color(row.tone(), model, iter)
-                };
-                cell.set_cell_background(background.as_deref());
-                set(cell, &row);
-            };
-            TreeViewColumnExt::set_cell_data_func(col, cell, Some(Box::new(data)));
-        };
-        let arrow = gtk::CellRendererPixbuf::new();
-        for (i, w) in column_widths(&Page::Library).iter().enumerate() {
-            let col = gtk::TreeViewColumn::new();
-            col.set_resizable(true);
-            col.set_expand(i == 0);
-            col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
-            col.set_fixed_width((*w).max(76));
-            col.set_min_width(76);
-            col.set_clickable(true);
-            tree.append_column(&col);
-            if let Some(button) = col.button() {
-                let channel = bus.clone();
-                on_press(&button, move |_, _| channel.send(Event::Sort(i)));
+        let (on_empty, channel) = (shown.clone(), bus.clone());
+        empty_area.connect_button_press_event(move |_, event| {
+            if event.button() == 3 && on_empty.files.get() {
+                columns::menu(&channel, gtk::Menu::new()).popup_at_pointer(Some(event));
+                return glib::Propagation::Stop;
             }
-            if i == PROGRESS {
-                let cell = bar::Bar::new();
-                TreeViewColumnExt::pack_start(&col, &cell, true);
-                let bar = cell.clone();
-                draw(&col, cell.upcast_ref(), Rc::new(move |_, row| bar.set(row.progress_bar())));
-            }
-            if i == 0 {
-                arrow.set_fixed_size(18, -1);
-                TreeViewColumnExt::pack_start(&col, &arrow, false);
-                let set = |cell: &gtk::CellRenderer, row: &Row| {
-                    let icon = row.group.map(|g| if g.open { "pan-down-symbolic" } else { "pan-end-symbolic" });
-                    cell.set_property("icon-name", icon);
-                };
-                draw(&col, arrow.upcast_ref(), Rc::new(set));
-                // Files of a folder start below its name.
-                let indent = gtk::CellRendererText::new();
-                indent.set_fixed_size(24, -1);
-                TreeViewColumnExt::pack_start(&col, &indent, false);
-                draw(&col, indent.upcast_ref(), Rc::new(|cell, row| cell.set_visible(row.child)));
-                let icon = gtk::CellRendererText::new();
-                icon.set_fixed_size(22, -1);
-                CellRendererExt::set_alignment(&icon, 0.5, 0.5);
-                icon.set_foreground(Some("#087449"));
-                icon.set_weight(700);
-                icon.set_scale(1.15);
-                TreeViewColumnExt::pack_start(&col, &icon, false);
-                let set = |cell: &gtk::CellRenderer, row: &Row| {
-                    let state = match row.download_state() {
-                        Some(DownloadState::InProgress) => "↓",
-                        Some(DownloadState::Complete) => "✓",
-                        None => "",
-                    };
-                    cell.set_property("text", state);
-                };
-                draw(&col, icon.upcast_ref(), Rc::new(set));
-                let kind = gtk::CellRendererPixbuf::new();
-                kind.set_fixed_size(24, -1);
-                TreeViewColumnExt::pack_start(&col, &kind, false);
-                let set = |cell: &gtk::CellRenderer, row: &Row| {
-                    let icon = match row.kind {
-                        // It is still being read, or was removed since.
-                        _ if row.cells[0].is_empty() || (row.cells[0] == UNREAD && row.actions.is_empty()) => None,
-                        Kind::Index => Some("view-list-symbolic"),
-                        Kind::Peer => Some("avatar-default-symbolic"),
-                        kind => Some(pane::icon(kind == Kind::Folder)),
-                    };
-                    cell.set_property("icon-name", icon);
-                };
-                draw(&col, kind.upcast_ref(), Rc::new(set));
-            }
-            let cell = gtk::CellRendererText::new();
-            cell.set_foreground(Some("#253650"));
-            cell.set_padding(5, 2);
-            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            cell.set_single_paragraph_mode(true);
-            gtk::prelude::TreeViewColumnExt::pack_start(&col, &cell, true);
-            draw(&col, cell.upcast_ref(), Rc::new(move |cell, row| cell.set_property("text", row.cell(i))));
-        }
-        // Rows with the indent have less room for the name, so the cells of a row are measured together.
-        let name = tree.column(0).unwrap();
-        if let Some(area) = name.area() {
-            for cell in CellLayoutExt::cells(&name) {
-                CellAreaExt::cell_set_property(&area, &cell, "fixed-size", &false.to_value());
-            }
-        }
+            glib::Propagation::Proceed
+        });
         tree.set_fixed_height_mode(true);
         let (rows, channel, place) = (shown.clone(), bus.clone(), Rc::downgrade(&list));
         list.on_seen(move |seen| {
@@ -1349,9 +1271,9 @@ impl Linux {
                 }
             }
         });
-        let widths = Rc::new(Cell::new(column_widths(&Page::Library)));
+        let widths = Rc::new(RefCell::new(Vec::new()));
         let now = widths.clone();
-        keep_widths(&tree, 0, move || now.get().to_vec());
+        keep_widths(&tree, 0, move || now.borrow().clone());
         let table = list.frame.clone();
         table.set_widget_name("results");
         stack.add_named(&table, "table");
@@ -1379,30 +1301,39 @@ impl Linux {
         let channel = bus.clone();
         let (place, rows) = (Rc::downgrade(&list), shown.clone());
         let destinations = download_options.clone();
-        let menu_for = Rc::new(move |at: usize| {
-            let row = rows.row(Some(at))?;
+        let menu_for = Rc::new(move |at: Option<usize>| {
+            let Some((at, row)) = at.zip(rows.row(at)) else {
+                return rows.files.get().then(|| columns::menu(&channel, gtk::Menu::new()));
+            };
             let actions = rows.group.borrow().menu(&rows.rows.borrow(), at, &row.actions);
             let (bus, rows, key) = (channel.clone(), rows.clone(), row.key());
             let catalog = rows.catalog.borrow().clone();
             let add = row.file.as_ref().zip(catalog).map_or(vec![], |(hit, c)| c.add_options(hit));
-            if actions.is_empty() && add.is_empty() {
+            if !rows.files.get() && actions.is_empty() && add.is_empty() {
                 return None;
             }
-            Some(row_menu(&actions, &destinations.borrow(), &add, move |action| {
+            let files = rows.files.get();
+            let menu = row_menu(&actions, &destinations.borrow(), &add, move |action| {
                 // A refresh can move or remove the row while the menu is open.
                 if let Some(row) = rows.rows.borrow().position(&key) {
                     bus.send(Event::Run(action, Some(row)));
                 }
-            }))
+            });
+            Some(if files { columns::menu(&channel, menu) } else { menu })
         });
         let (open, list_of) = (menu_for.clone(), place.clone());
         tree.connect_popup_menu(move |tree| {
             let Some(list) = list_of.upgrade() else { return false };
-            let Some((row, menu)) = list.picked().and_then(|row| Some((row, open(row)?))) else { return false };
-            list.pick(row);
-            popup_at_row(tree, &menu)
+            let Some(menu) = open(list.picked()) else { return false };
+            if let Some(row) = list.picked() {
+                list.pick(row);
+                return popup_at_row(tree, &menu);
+            }
+            menu.popup_at_widget(tree, gdk::Gravity::NorthWest, gdk::Gravity::NorthWest, None);
+            menu.select_first(false);
+            true
         });
-        let (channel, rows) = (bus.clone(), shown.clone());
+        let rows = shown.clone();
         let list_of = place.clone();
         tree.connect_button_press_event(move |tree, event| {
             let Some(list) = list_of.upgrade() else { return glib::Propagation::Proceed };
@@ -1431,22 +1362,18 @@ impl Linux {
                 }
             }
             if event.button() != 3 || event.window() != tree.bin_window() {
-                // The controller opens folders.
-                let toggle = |path: &gtk::TreePath| channel.send(Event::Run(Action::Expand, list.at(path)));
-                let (x, y) = event.position();
-                let path = tree.path_at_pos(x as i32, y as i32).and_then(|hit| hit.0);
-                let folder = rows.row(path.and_then(|path| list.at(&path))).is_some_and(|row| row.group.is_some());
-                return press_row(tree, event, folder.then(|| (arrow.clone().upcast(), &toggle as _)));
+                return press_row(tree, event, None);
             }
             let (x, y) = event.position();
-            let Some((Some(path), ..)) = tree.path_at_pos(x as i32, y as i32) else {
-                return glib::Propagation::Proceed;
-            };
-            tree.grab_focus();
-            if !list.at(&path).is_some_and(|i| rows.group.borrow().contains(i)) {
-                gtk::prelude::TreeViewExt::set_cursor(tree, &path, None::<&gtk::TreeViewColumn>, false);
+            let path = tree.path_at_pos(x as i32, y as i32).and_then(|p| p.0);
+            let at = path.as_ref().and_then(|path| list.at(path));
+            if let Some(path) = path {
+                tree.grab_focus();
+                if !at.is_some_and(|i| rows.group.borrow().contains(i)) {
+                    gtk::prelude::TreeViewExt::set_cursor(tree, &path, None::<&gtk::TreeViewColumn>, false);
+                }
             }
-            if let Some(menu) = list.at(&path).and_then(|row| menu_for(row)) {
+            if let Some(menu) = menu_for(at) {
                 menu.popup_at_pointer(Some(event));
             }
             glib::Propagation::Stop
@@ -1455,7 +1382,7 @@ impl Linux {
         tree.connect_row_activated(move |tree, path, _| {
             let row = place.upgrade().and_then(|l| l.at(path));
             let files = tree.style_context().has_class("files");
-            if let Some(a) = rows.row(row).and_then(|r| default_action(files, &r.actions)) {
+            if let Some(a) = rows.row(row).and_then(|r| r.activation(files)) {
                 channel.send(Event::Run(a, row));
             }
         });
@@ -1472,7 +1399,7 @@ impl Linux {
 
         let channel = bus.clone();
         let entry = search.clone();
-        let (table, rows) = (list.clone(), shown.clone());
+        let table = list.clone();
         window.connect_key_press_event(move |_, key| {
             use gdk::keys::constants as key;
             let ctrl = key.state().contains(gdk::ModifierType::CONTROL_MASK);
@@ -1481,14 +1408,6 @@ impl Linux {
                     entry.grab_focus();
                     entry.select_region(0, -1);
                     return glib::Propagation::Stop;
-                }
-                (false, key @ (key::Left | key::Right)) if table.tree.has_focus() => {
-                    let row = table.picked();
-                    let open = rows.row(row).and_then(|r| r.group).map(|g| g.open);
-                    if open != Some(key == key::Left) {
-                        return glib::Propagation::Proceed;
-                    }
-                    Event::Run(Action::Expand, row)
                 }
                 (false, key::Delete) if table.tree.has_focus() => Event::Run(Action::Remove, table.picked()),
                 _ => return glib::Propagation::Proceed,
@@ -1529,6 +1448,8 @@ impl Linux {
             empty_icon,
             empty_actions,
             range,
+            tint,
+            headers: RefCell::default(),
             widths,
             download_options,
             peers,
@@ -1537,6 +1458,112 @@ impl Linux {
             dialog: RefCell::new(None),
             preview,
         }
+    }
+
+    fn rebuild_columns(&self, screen: &Screen) {
+        let (list, shown, bus, tint) = (&self.list, &self.shown, &self.bus, &self.tint);
+        let tree = &list.tree;
+        for column in tree.columns() {
+            tree.remove_column(&column);
+        }
+        // Every cell reads its row here and gets the color of it.
+        let draw = |col: &gtk::TreeViewColumn, cell: &gtk::CellRenderer, set: Draw| {
+            let (list, shown, tint) = (Rc::downgrade(list), shown.clone(), tint.clone());
+            let data = move |_: &gtk::TreeViewColumn,
+                             cell: &gtk::CellRenderer,
+                             model: &gtk::TreeModel,
+                             iter: &gtk::TreeIter| {
+                let at = list.upgrade().and_then(|l| l.place(model, iter));
+                let row = shown.row(at).unwrap_or_else(unread);
+                let background = if at.is_some_and(|i| shown.group.borrow().contains(i)) {
+                    Some(format!("#{:06x}", SELECTED))
+                } else {
+                    tint.color(row.tone(), model, iter)
+                };
+                cell.set_cell_background(background.as_deref());
+                set(cell, &row);
+            };
+            TreeViewColumnExt::set_cell_data_func(col, cell, Some(Box::new(data)));
+        };
+        for (i, header) in screen.columns.iter().enumerate() {
+            let slot = header.slot;
+            let w = header.width(&screen.location.page);
+            let col = gtk::TreeViewColumn::new();
+            col.set_resizable(true);
+            col.set_expand(i == 0);
+            col.set_sizing(gtk::TreeViewColumnSizing::Fixed);
+            col.set_fixed_width(w.max(76));
+            col.set_min_width(76);
+            col.set_clickable(true);
+            tree.append_column(&col);
+            if let Some(button) = col.button() {
+                if screen.searchable() {
+                    if slot == 0 {
+                        button.style_context().add_class("file-name");
+                    }
+                    let channel = bus.clone();
+                    button.connect_button_press_event(move |_, event| {
+                        if event.button() == 3 {
+                            columns::menu(&channel, gtk::Menu::new()).popup_at_pointer(Some(event));
+                            return glib::Propagation::Stop;
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
+                let channel = bus.clone();
+                on_press(&button, move |_, _| channel.send(Event::Sort(i)));
+            }
+            if slot == PROGRESS && screen.has_progress() {
+                let cell = bar::Bar::new();
+                TreeViewColumnExt::pack_start(&col, &cell, true);
+                let bar = cell.clone();
+                draw(&col, cell.upcast_ref(), Rc::new(move |_, row| bar.set(row.progress_bar())));
+                continue;
+            }
+            if slot == 0 && screen.has_icons() {
+                let icon = gtk::CellRendererText::new();
+                icon.set_visible(screen.has_progress());
+                icon.set_fixed_size(22, -1);
+                CellRendererExt::set_alignment(&icon, 0.5, 0.5);
+                icon.set_foreground(Some("#087449"));
+                icon.set_weight(700);
+                icon.set_scale(1.15);
+                TreeViewColumnExt::pack_start(&col, &icon, false);
+                let set = |cell: &gtk::CellRenderer, row: &Row| {
+                    let state = match row.download_state() {
+                        Some(DownloadState::InProgress) => "↓",
+                        Some(DownloadState::Complete) => "✓",
+                        None => "",
+                    };
+                    cell.set_property("text", state);
+                };
+                draw(&col, icon.upcast_ref(), Rc::new(set));
+                let kind = gtk::CellRendererPixbuf::new();
+                kind.set_fixed_size(24, -1);
+                TreeViewColumnExt::pack_start(&col, &kind, false);
+                let set = |cell: &gtk::CellRenderer, row: &Row| {
+                    let icon = match row.kind {
+                        // It is still being read, or was removed since.
+                        _ if row.cells[0].is_empty() || (row.cells[0] == UNREAD && row.actions.is_empty()) => None,
+                        Kind::Index => Some("view-list-symbolic"),
+                        Kind::Peer => Some("avatar-default-symbolic"),
+                        kind => Some(pane::icon(kind == Kind::Folder)),
+                    };
+                    cell.set_property("icon-name", icon);
+                };
+                draw(&col, kind.upcast_ref(), Rc::new(set));
+            }
+            let cell = gtk::CellRendererText::new();
+            cell.set_foreground(Some("#253650"));
+            cell.set_padding(5, 2);
+            cell.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            cell.set_single_paragraph_mode(true);
+            gtk::prelude::TreeViewColumnExt::pack_start(&col, &cell, true);
+            draw(&col, cell.upcast_ref(), Rc::new(move |cell, row| cell.set_property("text", row.cell(slot))));
+            align(&col, if header.right(&screen.location.page) { 1. } else { 0. });
+        }
+        self.widths.replace(screen.columns.iter().map(|h| h.width(&screen.location.page)).collect());
+        self.headers.replace(screen.columns.clone());
     }
 
     fn owner(&self) -> gtk::Window {
@@ -1604,6 +1631,9 @@ fn is_transfers(location: &Location) -> bool {
 }
 
 impl Ui for Linux {
+    fn edit_columns(&self, picker: crate::columns::Picker) -> Option<Vec<crate::columns::Column>> {
+        columns::edit(&self.owner(), picker)
+    }
     fn transfer_selection(&self) -> Vec<usize> {
         self.shown.group.borrow().indices()
     }
@@ -1633,6 +1663,7 @@ impl Ui for Linux {
             find_again(&old, selected, &s.rows)
         };
         self.shown.transfers.set(transfers);
+        self.shown.files.set(s.searchable());
         let selected = self.shown.group.borrow_mut().restore(&old, &s.rows, selected, keep && transfers);
         // Keep the first row in view where it is, unless that is the first one of all.
         let top = if previous.as_ref() != Some(&s.location) || old.is_empty() || self.list.at_top() {
@@ -1737,8 +1768,9 @@ impl Ui for Linux {
         }
         self.shown.catalog.replace(Some(s.catalog.clone()));
         *self.download_options.borrow_mut() = s.catalog.download_options();
-        let widths = column_widths(&s.location.page);
-        let switch = self.widths.replace(widths) != widths || previous.is_none();
+        if *self.headers.borrow() != s.columns {
+            self.rebuild_columns(s);
+        }
         for (class, on) in [("files", s.searchable()), ("transfers", transfers)] {
             if on {
                 self.list.tree.style_context().add_class(class);
@@ -1746,28 +1778,8 @@ impl Ui for Linux {
                 self.list.tree.style_context().remove_class(class);
             }
         }
-        for (i, (col, title)) in self.list.tree.columns().iter().zip(s.columns).enumerate() {
-            col.set_title(&s.location.heading(i, title));
-            if i == 0 {
-                let cells = CellLayoutExt::cells(col);
-                cells[0].set_visible(transfers);
-                cells[2].set_visible(s.has_progress());
-                cells[3].set_visible(s.has_icons());
-                if switch {
-                    // The column remembers how wide its hidden cells were.
-                    col.queue_resize();
-                }
-            }
-            if i == PROGRESS {
-                let cells = CellLayoutExt::cells(col);
-                cells[0].set_visible(s.has_progress());
-                cells[1].set_visible(!s.has_progress());
-            }
-            col.set_visible(!title.is_empty());
-            align(col, if matches!(title, "Size" | "Downloaded") { 1. } else { 0. });
-        }
-        if switch {
-            set_widths(&self.list.tree, &widths, 0);
+        for (col, header) in self.list.tree.columns().iter().zip(&s.columns) {
+            col.set_title(&s.location.heading(header.slot, &header.title));
         }
         self.list.show(s.rows.len(), selected, top);
         self.pane.show(s.pane());
@@ -2379,6 +2391,19 @@ fn native_forms_and_transfer_menus_keep_their_values() {
     pane::check_files();
     let owner = gtk::Window::new(gtk::WindowType::Toplevel);
     create::check_keys();
+    let follow = Panel::new(Vertical, 0);
+    let (fields, _) = page_form(&Page::Follow).unwrap();
+    let read = add_fields(&follow, &owner, &fields, || {});
+    let input = follow.children()[1].clone().downcast::<gtk::Entry>().unwrap();
+    let warning = follow.children()[2].clone().downcast::<gtk::Label>().unwrap();
+    assert!(warning.text().is_empty());
+    input.set_text("  abc  ");
+    assert_eq!(read[0](), "abc");
+    assert!(warning.text().contains("64"));
+    let id = "a0".repeat(32);
+    input.set_text(&format!("  {id}\n"));
+    assert_eq!(read[0](), id);
+    assert!(warning.text().is_empty());
     let publishing = Panel::new(Vertical, 0);
     let roster = crate::controller::Grid::new(
         &[("Local name", 140), ("Public key", 0)],

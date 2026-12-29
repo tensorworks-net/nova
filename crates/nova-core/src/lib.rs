@@ -20,6 +20,7 @@ mod extensions;
 mod fields;
 mod files;
 mod folder;
+mod fork;
 mod hello;
 mod history;
 mod identity;
@@ -52,6 +53,7 @@ mod sync;
 mod throttle;
 mod torrent;
 mod traffic;
+pub use traffic::PeerScope;
 mod transfers;
 mod url;
 mod usenet;
@@ -151,6 +153,27 @@ pub struct RemoteIndex {
     pub directory: String,
     pub file_count: u64,
     pub files: Vec<FileEntry>,
+}
+
+enum SignerPolicy<'a> {
+    /// Follow the requested hash without trusting the signer for unrelated indexes.
+    IndexOnly,
+    /// Require a trusted or explicitly approved publisher.
+    Publisher(Option<&'a str>),
+}
+
+impl FetchOutcome {
+    fn into_index(self) -> Result<RemoteIndex, String> {
+        match self {
+            Self::Done { index } => Ok(index),
+            Self::NeedsTrust { .. } => Err("Unexpected request for publisher approval".into()),
+        }
+    }
+}
+
+/// Check the format of an index ID, Nova link or invite without opening a profile.
+pub fn validate_invite(text: &str) -> Result<(), String> {
+    access::Invite::parse(text).map(drop)
 }
 
 const FILE_LIST_LIMIT: usize = 10;
@@ -374,7 +397,7 @@ impl Nova {
 
     /// Check an index ID, version hash or invite.
     pub fn check_invite(&self, text: &str) -> Result<(), String> {
-        access::Invite::parse(text).map(drop)
+        validate_invite(text)
     }
 
     /// Check that a signing key opens, without using it.
@@ -702,12 +725,12 @@ impl Nova {
         extensions::set_option(&self.profile, id, option, value)
     }
 
-    /// Approve a new signer only after verifying the chain.
+    /// Check the signer policy only after verifying the chain.
     fn fetch_version(
         &self,
         id_hash: files::Hash,
         encryption: Option<&Secret>,
-        approved: Option<&str>,
+        policy: SignerPolicy<'_>,
         light: bool,
         listed: bool,
         mut report: impl FnMut(u64, u64),
@@ -756,10 +779,6 @@ impl Nova {
             return Err("Stored version belongs to a different index".into());
         }
         let signer = chain.signer.clone();
-        if approved.is_some_and(|key| key != signer) {
-            return Ok(FetchOutcome::NeedsTrust { id, signer });
-        }
-
         if let Some(known) = index::known_index(data_dir, &chain.index_id)? {
             if known.signer != signer {
                 return Err(format!(
@@ -768,12 +787,18 @@ impl Nova {
                 ));
             }
         }
-        let own_key = keys::list(&self.profile).map_err(|e| e.to_string())?.iter().any(|k| k.public_key == signer);
-        if !own_key && !index::is_trusted(&self.profile, &signer)? {
-            if approved != Some(signer.as_str()) {
+        if let SignerPolicy::Publisher(approved) = policy {
+            if approved.is_some_and(|key| key != signer) {
                 return Ok(FetchOutcome::NeedsTrust { id, signer });
             }
-            index::trust_signer(&self.profile, &signer)?;
+
+            let own_key = keys::list(&self.profile).map_err(|e| e.to_string())?.iter().any(|k| k.public_key == signer);
+            if !own_key && !index::is_trusted(&self.profile, &signer)? {
+                if approved != Some(signer.as_str()) {
+                    return Ok(FetchOutcome::NeedsTrust { id, signer });
+                }
+                index::trust_signer(&self.profile, &signer)?;
+            }
         }
 
         if let Some(key) = encryption {

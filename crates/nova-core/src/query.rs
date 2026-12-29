@@ -98,7 +98,8 @@ impl Scalar {
         }
         Self::Text(s.to_lowercase())
     }
-    fn value(v: &Value, ty: Option<&FieldType>) -> Option<Self> {
+    /// The key used to compare a single metadata value in search results.
+    pub fn value(v: &Value, ty: Option<&FieldType>) -> Option<Self> {
         match v {
             Value::Bool(b) => Some(Self::Bool(*b)),
             Value::String(s) => Some(Self::parse(s, ty)),
@@ -170,7 +171,12 @@ fn descend<'a>(v: &'a Value, tail: Option<&str>, out: &mut Vec<&'a Value>) {
     }
 }
 fn metadata<'a>(f: &'a FileEntry, key: &str) -> Vec<&'a Value> {
-    let path = key.strip_prefix("fields.").unwrap_or(key);
+    metadata_values(f, key.strip_prefix("fields.").unwrap_or(key))
+}
+
+/// Values of a local field, using the same dotted paths and array traversal
+/// as search. The path is a raw metadata name, even for a name like "size".
+pub fn metadata_values<'a>(f: &'a FileEntry, path: &str) -> Vec<&'a Value> {
     let mut out = Vec::new();
     if let Some(v) = f.fields.get(path) {
         descend(v, None, &mut out)

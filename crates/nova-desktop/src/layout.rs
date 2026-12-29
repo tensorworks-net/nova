@@ -1,5 +1,7 @@
 //! How the window is arranged. It is kept between starts.
+use crate::columns::Column;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const SIDEBAR: i32 = 188;
@@ -18,6 +20,8 @@ const FILE: &str = "layout.json";
 struct Layout {
     sidebar: Option<i32>,
     preview: Option<i32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    columns: BTreeMap<String, Vec<Column>>,
 }
 
 /// The width of the sidebar in a window of this width. A small window only squeezes it for a while.
@@ -37,11 +41,26 @@ fn read(profile: &Path) -> Layout {
     bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-fn write(profile: &Path, layout: &Layout) {
-    let text = serde_json::to_string(layout).unwrap();
-    if let Err(error) = std::fs::write(profile.join(FILE), text) {
-        eprintln!("Window layout: {error}");
+fn write(profile: &Path, layout: &Layout) -> std::io::Result<()> {
+    let file = tempfile::NamedTempFile::new_in(profile)?;
+    serde_json::to_writer(&file, layout)?;
+    file.persist(profile.join(FILE))?;
+    Ok(())
+}
+
+pub fn columns(profile: &Path) -> BTreeMap<String, Vec<Column>> {
+    read(profile).columns
+}
+
+pub fn save_columns(profile: &Path, scope: Option<&str>, columns: Vec<Column>) -> Result<(), String> {
+    let mut layout = read(profile);
+    let key = scope.unwrap_or("library");
+    if columns == Column::defaults(scope) {
+        layout.columns.remove(key);
+    } else {
+        layout.columns.insert(key.to_owned(), columns);
     }
+    write(profile, &layout).map_err(|e| format!("Could not save the column layout. {e}"))
 }
 
 pub fn load(profile: &Path) -> i32 {
@@ -49,7 +68,9 @@ pub fn load(profile: &Path) -> i32 {
 }
 
 pub fn save(profile: &Path, sidebar: i32) {
-    write(profile, &Layout { sidebar: Some(sidebar), ..read(profile) });
+    if let Err(error) = write(profile, &Layout { sidebar: Some(sidebar), ..read(profile) }) {
+        eprintln!("Window layout: {error}");
+    }
 }
 
 /// What a window did to make room for a preview: how much wider it became, its width then, and its left edge
@@ -75,7 +96,9 @@ pub fn load_preview(profile: &Path) -> i32 {
 }
 
 pub fn save_preview(profile: &Path, preview: i32) {
-    write(profile, &Layout { preview: Some(preview), ..read(profile) });
+    if let Err(error) = write(profile, &Layout { preview: Some(preview), ..read(profile) }) {
+        eprintln!("Window layout: {error}");
+    }
 }
 
 #[test]

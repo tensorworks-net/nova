@@ -172,7 +172,7 @@ pub(super) fn download(base: &Path, hash: &[u8], live: Option<Live>, finished_up
 
 /// The CLI, seeder and desktop can be in different processes. Use the same
 /// freshness window as Details and collapse endpoints shared by several torrents.
-pub(crate) fn connected(base: &Path) -> Result<Vec<crate::Peer>, String> {
+pub(crate) fn connected(base: &Path, hash: Option<&[u8]>) -> Result<Vec<crate::Peer>, String> {
     if !base.join(DB).is_file() || !extensions::is_enabled(base, BITTORRENT) {
         return Ok(vec![]);
     }
@@ -183,12 +183,12 @@ pub(crate) fn connected(base: &Path) -> Result<Vec<crate::Peer>, String> {
     .map_err(err)?;
     let mut read = db
         .prepare(
-            "SELECT download FROM activity WHERE download_at>=unixepoch()-4 AND download IS NOT NULL
-        UNION ALL SELECT seed FROM activity WHERE seed_at>=unixepoch()-4 AND seed IS NOT NULL",
+            "SELECT download FROM activity WHERE (?1 IS NULL OR hash=?1) AND download_at>=unixepoch()-4 AND download IS NOT NULL
+        UNION ALL SELECT seed FROM activity WHERE (?1 IS NULL OR hash=?1) AND seed_at>=unixepoch()-4 AND seed IS NOT NULL",
         )
         .map_err(err)?;
     let mut all = std::collections::BTreeMap::new();
-    for raw in read.query_map([], |r| r.get::<_, String>(0)).map_err(err)? {
+    for raw in read.query_map([hash], |r| r.get::<_, String>(0)).map_err(err)? {
         let Ok(live) = serde_json::from_str::<Live>(&raw.map_err(err)?) else { continue };
         for address in live.peers {
             let Ok(socket) = address.parse::<std::net::SocketAddr>() else { continue };
@@ -431,8 +431,13 @@ fn peers_show_only_current_connections_and_combine_the_same_bridge_endpoint() {
     assert_eq!(p.client, "Test client");
     assert_eq!(p.addr, endpoint);
     assert_eq!((p.download_rate, p.upload_rate), (512, 80));
+    let first = connected(base, Some(&[1; 20])).unwrap();
+    assert_eq!((first[0].download_rate, first[0].upload_rate), (512, 30));
+    let second = connected(base, Some(&[2; 20])).unwrap();
+    assert_eq!((second[0].download_rate, second[0].upload_rate), (0, 50));
+    assert!(connected(base, Some(&[3; 20])).unwrap().is_empty());
     let limits = crate::throttle::Limits::of(base);
-    let mirror = limits.traffic.bridge("gnutella2", endpoint.to_owned());
+    let mirror = limits.traffic.bridge("gnutella2", endpoint.to_owned(), None);
     mirror.received(512);
     assert_eq!(node.peers().len(), 2);
     download(base, &[1; 20], None, 0);

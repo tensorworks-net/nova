@@ -218,7 +218,7 @@ pub struct Cipher {
 }
 
 impl Cipher {
-    fn new(key: &Secret) -> Self {
+    pub(crate) fn new(key: &Secret) -> Self {
         Self {
             records: key.derive("nova encrypted record v1"),
             nonces: key.derive("nova encrypted record nonce v1"),

@@ -303,6 +303,10 @@ fn fields_are_listed_with_names_and_searched_by_part_and_day() -> Result<(), Str
     album("four", json!({"by":[first, second],"title":"Blue 50%","issued":"2025-01-31","mood":"calm"}))?;
     let published = n.publish(&albums, "demo", None)?;
 
+    let keys = n.local_metadata_keys(Some(&albums))?;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[&albums], ["by", "issued", "live", "mood", "rating", "title"]);
+    assert_eq!(n.local_metadata_keys(None)?[&artists], ["title"]);
     let all = n.search_fields(None)?;
     let of = |key: &str| all.iter().find(|f| f.key == key).unwrap_or_else(|| panic!("{key}: {all:?}"));
     assert_eq!(of("dct:creator").label, "Creator");
@@ -352,6 +356,7 @@ fn fields_are_listed_with_names_and_searched_by_part_and_day() -> Result<(), Str
     }
     // A lightweight index has declared fields. Nothing is known about their values.
     let light = reader.search_fields(None)?;
+    assert!(reader.local_metadata_keys(None)?.is_empty());
     assert!(light.iter().any(|f| f.key == "dct:title" && f.values.is_empty()));
     assert!(light.iter().any(|f| f.key == "schema:genre" && f.values.len() == 2));
     Ok(())

@@ -133,6 +133,23 @@ impl Nova {
         approved: Option<&str>,
         report: impl FnMut(u64, u64),
     ) -> Result<FetchOutcome, String> {
+        self.fetch_version(
+            self.listed_version(hit)?,
+            None,
+            crate::SignerPolicy::Publisher(approved),
+            false,
+            true,
+            report,
+        )
+    }
+
+    /// Follow only the index named by this entry, without granting publisher-wide trust.
+    pub fn follow_listed_index(&self, hit: &Hit, report: impl FnMut(u64, u64)) -> Result<crate::RemoteIndex, String> {
+        self.fetch_version(self.listed_version(hit)?, None, crate::SignerPolicy::IndexOnly, false, true, report)?
+            .into_index()
+    }
+
+    fn listed_version(&self, hit: &Hit) -> Result<files::Hash, String> {
         let listed = hit.file.index().ok_or("This entry is not an index.")?;
         let version: files::Hash = parse_hash(&listed.version).ok_or("Bad version hash")?;
         let bytes = self.files.fetch_small(&mut self.fetcher().routed(version), &version).map_err(|e| match e {
@@ -143,7 +160,7 @@ impl Nova {
         if hex::encode(id) != listed.index_id {
             return Err("This entry names one index but points to another.".into());
         }
-        self.fetch_version(version, None, approved, false, true, report)
+        Ok(version)
     }
 }
 

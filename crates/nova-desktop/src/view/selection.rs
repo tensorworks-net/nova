@@ -86,8 +86,7 @@ impl TransferSelection {
                 let Some(row) = rows.get(i) else {
                     return matches!(action, SetLocation | DeleteTransfer) && rows.transfer_key(i).is_some();
                 };
-                !row.child
-                    && row.actions.iter().any(|a| *a == action || matches!((a, action), (Priority(_), Priority(_))))
+                row.actions.iter().any(|a| *a == action || matches!((a, action), (Priority(_), Priority(_))))
             });
             if available {
                 options.push(action)

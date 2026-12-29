@@ -13,6 +13,7 @@ mod torrents;
 mod transfers;
 mod watch;
 
+use crate::columns::{Column, Picker};
 use crate::detail::{Detail, FileActivity, Files, Shared, Tree};
 use crate::filters;
 use crate::history::{self, Told, View};
@@ -22,10 +23,10 @@ use crate::preview;
 use crate::rows::{Rows, Source};
 use crate::shield::{Shield, Shields};
 use crate::view::*;
-use nova_core::{DownloadCancel, DownloadLocation, FetchOutcome, Hit, Nova, Progress, Queued, SearchMode};
+use nova_core::{DownloadCancel, DownloadLocation, Hit, Nova, Progress, Queued, SearchMode};
 pub use settings::Pages;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -85,6 +86,7 @@ pub enum Field<'a> {
     Heading(&'a str),
     Row(&'a str, &'a str, Editor),
     Text(&'a str, &'a str),
+    IndexId(&'a str, &'a str),
     Folder {
         label: &'a str,
         value: &'a str,
@@ -146,6 +148,7 @@ impl Field<'_> {
         match self {
             Field::Row(label, _, editor) => Field::Row(label, value, editor.clone()),
             Field::Text(label, _) => Field::Text(label, value),
+            Field::IndexId(label, _) => Field::IndexId(label, value.trim()),
             Field::Table(table, _, picks) => Field::Table(*table, value, picks.clone()),
             Field::Folder { label, reset, default, .. } => Field::Folder { label, value, reset, default },
             Field::Limit(label, _, limit) => Field::Limit(label, value, limit),
@@ -166,6 +169,20 @@ pub fn with_values<'a>(fields: &'a [Field], values: &'a [String]) -> Vec<Field<'
     fields.iter().zip(values).map(|(field, value)| value.map_or_else(|| field.clone(), |v| field.with(v))).collect()
 }
 
+/// Keep the field quiet until the user starts entering an address.
+pub fn follow_warning(input: &str) -> &'static str {
+    let text = input.trim();
+    if text.is_empty() || nova_core::validate_invite(text).is_ok() {
+        ""
+    } else if text.starts_with("nova-invite-") {
+        "This invite is incomplete or damaged. Copy the entire invite again."
+    } else if text.starts_with("nova:") {
+        "This Nova link is invalid. Copy the full index or entry link."
+    } else {
+        "An index ID needs 64 hexadecimal characters (0–9, A–F)."
+    }
+}
+
 /// The form that a page shows instead of a list, and its button.
 pub fn page_form(page: &Page) -> Option<(Vec<Field<'static>>, &'static str)> {
     use Field::*;
@@ -173,7 +190,7 @@ pub fn page_form(page: &Page) -> Option<(Vec<Field<'static>>, &'static str)> {
         Page::Create => (vec![Text("Index name", "")], "Create index"),
         Page::Follow => (
             vec![
-                Text("Index ID, URL or invite", ""),
+                IndexId("Index ID, URL or invite", ""),
                 Check("Lightweight follow · fetch metadata only when needed", false),
             ],
             "Follow",
@@ -207,6 +224,7 @@ pub trait Ui {
     /// Select a row and scroll to it.
     fn pick(&self, _: usize) {}
     fn status(&self, text: &str, network: NetworkStatus);
+    fn edit_columns(&self, picker: Picker) -> Option<Vec<Column>>;
     fn form(&self, title: &str, hint: &str, fields: &[Field], ok: &str) -> Option<Vec<String>>;
     /// Show a window with a side menu. True means the user saved.
     fn settings(&self, pages: &mut dyn Pages, section: usize) -> bool;
@@ -293,7 +311,7 @@ pub enum Event {
         history: bool,
     },
     Locations(u64, Vec<Option<PathBuf>>),
-    TorrentActivity(u64, Vec<metadata::Shown>),
+    ItemActivity(u64, Arc<nova_core::PeerScope>, Vec<metadata::Shown>, Vec<metadata::Shown>),
     Loaded(u64, Result<Box<Screen>, String>),
     Prepared(Box<Screen>),
     Finished(u64, Result<Outcome, String>),
@@ -397,6 +415,17 @@ impl DownloadJob {
         self.only.is_empty() || nova_core::covers(&self.only, path)
     }
 
+    fn at_folder(&self, hit: &Hit, folder: Option<&Path>) -> bool {
+        self.within(hit)
+            && folder.is_none_or(|path| {
+                self.destination.get().and_then(|d| d.as_deref().ok()).is_some_and(|base| path.parent() == Some(base))
+            })
+    }
+
+    fn shown_in(&self, detail: &Detail) -> bool {
+        detail.hit.as_ref().is_some_and(|hit| self.at_folder(hit, detail.folder_path.as_deref()))
+    }
+
     fn within(&self, hit: &Hit) -> bool {
         self.folder.as_ref().is_some_and(|(index, file, root)| {
             *index == hit.index_id && *file == hit.file.id && hit.file.files.as_ref().is_some_and(|f| *root == f.root)
@@ -405,13 +434,19 @@ impl DownloadJob {
 }
 
 /// Mark the files of a folder that running downloads cover.
-fn sync_tree(tree: &mut Tree, hit: &Hit, jobs: &BTreeMap<u64, DownloadJob>, queue: &schedule::Queue) {
+fn sync_tree(
+    tree: &mut Tree,
+    hit: &Hit,
+    folder: Option<&Path>,
+    jobs: &BTreeMap<u64, DownloadJob>,
+    queue: &schedule::Queue,
+) {
     if !hit.file.is_folder() {
         return;
     }
     let jobs: Vec<_> = jobs
         .iter()
-        .filter(|(_, job)| job.within(hit))
+        .filter(|(_, job)| job.at_folder(hit, folder))
         .map(|(&id, job)| (job, queue.status(id, None).held, queue.files(id)))
         .collect();
     if jobs.is_empty() && tree.state(0) != Some(DownloadState::InProgress) {
@@ -440,13 +475,16 @@ fn sync_tree(tree: &mut Tree, hit: &Hit, jobs: &BTreeMap<u64, DownloadJob>, queu
     });
 }
 
-fn list_files(node: &Nova, hit: &Hit) -> Result<Box<Tree>, String> {
+fn list_files(node: &Nova, hit: &Hit, folder: Option<&Path>) -> Result<Box<Tree>, String> {
     let files = node.folder_files(hit)?;
-    let saved = locations(node, hit, &files);
+    let saved = locations(node, hit, &files, folder);
     Ok(Box::new(Tree::new(hit.file.name.clone(), files, saved)))
 }
 
-fn locations(node: &Nova, hit: &Hit, files: &[nova_core::FolderFile]) -> Vec<Option<PathBuf>> {
+fn locations(node: &Nova, hit: &Hit, files: &[nova_core::FolderFile], folder: Option<&Path>) -> Vec<Option<PathBuf>> {
+    if let Some(path) = folder {
+        return node.folder_download_paths(hit, files, path).unwrap_or_else(|_| vec![None; files.len()]);
+    }
     let mut saved = Vec::with_capacity(files.len());
     for part in files.chunks(1000) {
         let hits: Vec<_> = part.iter().map(|f| Hit { file: hit.file.member(f), ..hit.clone() }).collect();
@@ -458,13 +496,12 @@ fn locations(node: &Nova, hit: &Hit, files: &[nova_core::FolderFile]) -> Vec<Opt
 /// Apply the same controls to a transfer and its corresponding library entry.
 fn controls(row: &mut Row, queue: &schedule::Queue, download: bool) {
     let Some(id) = row.job else { return };
-    let path = row.child.then_some(row.cells[0].as_str());
-    let status = queue.status(id, path);
+    let status = queue.status(id, None);
     let at = row.actions.iter().position(|a| *a == Action::Cancel).unwrap_or(row.actions.len());
     row.actions.insert(at, if status.settings.paused { Action::Resume } else { Action::Pause });
     if download {
         let priority = status.settings.priority;
-        row.actions.insert(at + 1, if row.child { Action::FilePriority(priority) } else { Action::Priority(priority) });
+        row.actions.insert(at + 1, Action::Priority(priority));
     }
     row.held = status.held;
     if let Some(held) = row.held {
@@ -596,8 +633,7 @@ pub struct LinkedEntry {
 }
 
 /// What to follow.
-#[derive(Clone)]
-pub enum Target {
+enum Target {
     /// An index ID, invite, or explicit version, whether to follow it lightly, and the file or folder to show then.
     Text(String, bool, Option<LinkedEntry>),
     /// An index listed in another one.
@@ -610,7 +646,6 @@ pub enum Outcome {
     Preview(Arc<preview::Session>),
     /// Show a page, and one file or folder in it.
     Go(Page, Option<LinkedEntry>, String),
-    Trust(Target, String),
     /// Queue a standalone torrent once its metadata has been verified.
     Torrent(Box<Hit>),
     FirstPublish {
@@ -703,7 +738,8 @@ pub struct Controller {
     /// Recently viewed folders, including file lists still being read.
     folders: VecDeque<Shared>,
     next_detail: u64,
-    reading_torrent: Option<u64>,
+    reading_activity: Option<u64>,
+    peer_scope: Option<(u64, Arc<nova_core::PeerScope>)>,
     relationships: mpsc::Sender<(u64, Hit)>,
     next_job: u64,
     active: BTreeMap<u64, Active>,
@@ -717,8 +753,6 @@ pub struct Controller {
     typing: bool,
     /// The last form that was sent, and its job.
     submitted: Option<(u64, Zeroizing<Vec<String>>)>,
-    /// Folders whose files show in Transfers.
-    open: HashSet<i64>,
     /// A link that came before the first page.
     link: Option<(String, LinkMode)>,
     /// The page and entry that a link leads to, until its row is there.
@@ -785,7 +819,8 @@ impl Controller {
             detail: None,
             folders: VecDeque::new(),
             next_detail: 0,
-            reading_torrent: None,
+            reading_activity: None,
+            peer_scope: None,
             relationships,
             next_job: 0,
             active: BTreeMap::new(),
@@ -796,7 +831,6 @@ impl Controller {
             configuring: None,
             typing: false,
             submitted: None,
-            open: HashSet::new(),
             link: None,
             sought: None,
             shields: Shields::new(),
@@ -874,11 +908,11 @@ impl Controller {
         self.navigation.accept(&mut screen);
         if screen.location.page == Page::Transfers {
             screen.buttons = vec![self.queue.all_action(), Action::Clear];
-            if !self.active.is_empty() || !self.open.is_empty() || screen.rows.is_empty() {
+            if !self.active.is_empty() || screen.rows.is_empty() {
                 self.arrange(&mut screen);
             }
             // The two preservation columns disappear when the last preservation job ends.
-            screen.location.sort = screen.location.sort.filter(|s| !screen.columns[s.column].is_empty());
+            screen.location.sort = screen.location.sort.filter(|s| s.column < screen.columns.len());
         } else if screen.searchable() {
             sync_downloads(&mut screen.rows, &self.downloads, &self.active, &self.queue);
         }
@@ -930,28 +964,11 @@ impl Controller {
             let download = self.downloads.contains_key(&id);
             let mut row = a.row(id, download);
             controls(&mut row, &self.queue, download);
-            let mut files = vec![];
-            if a.folder.as_ref().is_some_and(|f| self.open.contains(&f.id)) {
-                // All remaining files can be paused just after this one finished.
-                let saved = |file: &&str| self.downloads.get(&id).is_some_and(|job| job.saved.contains_key(*file));
-                files = a.at().into_iter().filter(|f| !saved(f)).filter_map(|f| a.child(f, id, download)).collect();
-                files.iter_mut().for_each(|file| controls(file, &self.queue, download));
-            }
-            (row, a.folder.as_ref().map(|f| (f.id, files)))
+            row
         });
-        if let Err(e) = screen.arrange(&self.node, running.collect(), &self.open) {
+        if let Err(e) = screen.arrange(&self.node, running.collect()) {
             eprintln!("Transfers: {e}");
         }
-    }
-
-    fn expand(&mut self, ui: &dyn Ui, id: i64) {
-        if !self.open.remove(&id) {
-            self.open.insert(id);
-        }
-        let Some(mut screen) = self.current.take() else { return };
-        self.arrange(&mut screen);
-        ui.draw(&screen);
-        self.current = Some(screen);
     }
 
     fn redraw_downloads(&mut self, ui: &dyn Ui) {
@@ -996,7 +1013,7 @@ impl Controller {
             let mut guard = detail.borrow_mut();
             let detail = &mut *guard;
             if let (Files::Tree(tree), Some(hit)) = (&mut detail.files, &detail.hit) {
-                sync_tree(tree, hit, &self.downloads, &self.queue);
+                sync_tree(tree, hit, detail.folder_path.as_deref(), &self.downloads, &self.queue);
                 drop(guard);
                 ui.detail_changed();
             }
@@ -1050,7 +1067,12 @@ impl Controller {
             row.map(|r| vec![metadata::Shown::field("Name", &r.cells[0])]).unwrap_or_default()
         };
         let transfers = self.current.as_ref().is_some_and(|s| s.location.page == Page::Transfers);
-        if let Some(detail) = self.detail.as_ref().filter(|d| d.borrow().matches(hit.as_ref())) {
+        let folder_path = row.filter(|r| transfers && r.folder_id.is_some()).and_then(|r| r.saved.clone());
+        let same = |d: &Shared| {
+            let d = d.borrow();
+            d.folder_path == folder_path && d.matches(hit.as_ref())
+        };
+        if let Some(detail) = self.detail.as_ref().filter(|d| same(d)) {
             let mut detail = detail.borrow_mut();
             let refresh = detail
                 .hit
@@ -1090,19 +1112,20 @@ impl Controller {
         let id = self.next_detail;
         let whole = hit.as_ref().filter(|hit| hit.file.is_folder());
         let folder = whole.is_some();
-        let files = if let Some(i) = self.folders.iter().position(|d| whole.is_some() && d.borrow().matches(whole)) {
+        let files = if let Some(i) = self.folders.iter().position(|d| whole.is_some() && same(d)) {
             // Reuse the prepared tree or pending read, but give actions a fresh selection ID.
             let previous = self.folders.remove(i).unwrap();
             let mut files = std::mem::replace(&mut previous.borrow_mut().files, Files::None);
             if let (Files::Tree(tree), Some(hit)) = (&mut files, whole) {
                 tree.clear_filter();
                 tree.rename(&hit.file.name);
-                sync_tree(tree, hit, &self.downloads, &self.queue);
+                sync_tree(tree, hit, folder_path.as_deref(), &self.downloads, &self.queue);
             }
             files
         } else if let Some(hit) = whole {
             let (node, bus, hit) = (self.node.clone(), self.bus.clone(), hit.clone());
-            std::thread::spawn(move || bus.send(Event::Listed(id, list_files(&node, &hit))));
+            let folder = folder_path.clone();
+            std::thread::spawn(move || bus.send(Event::Listed(id, list_files(&node, &hit, folder.as_deref()))));
             Files::Loading(id)
         } else {
             Files::None
@@ -1110,7 +1133,7 @@ impl Controller {
         if let Some(h) = &hit {
             let _ = self.relationships.send((id, h.clone()));
         }
-        let mut detail = Detail { add, own, transfers, ..Detail::new(id, hit, details, files) };
+        let mut detail = Detail { add, own, transfers, folder_path, ..Detail::new(id, hit, details, files) };
         if let Some(row) = row {
             detail.follow(row);
         }
@@ -1147,9 +1170,10 @@ impl Controller {
         let detail = self.folders[i].clone();
         let files = match result {
             Ok(mut tree) => {
-                if let Some(hit) = &detail.borrow().hit {
+                let d = detail.borrow();
+                if let Some(hit) = &d.hit {
                     tree.rename(&hit.file.name);
-                    sync_tree(&mut tree, hit, &self.downloads, &self.queue);
+                    sync_tree(&mut tree, hit, d.folder_path.as_deref(), &self.downloads, &self.queue);
                 }
                 Files::Tree(tree)
             }
@@ -1190,7 +1214,7 @@ impl Controller {
                 let job = self
                     .downloads
                     .iter()
-                    .find(|(_, j)| j.within(&hit) && !j.saved.contains_key(&path) && j.covers(&path))
+                    .find(|(_, j)| j.shown_in(&detail) && !j.saved.contains_key(&path) && j.covers(&path))
                     .map(|(&id, _)| id);
                 drop(detail);
                 if let Some(id) = job {
@@ -1215,7 +1239,7 @@ impl Controller {
             }
             Action::Cancel => {
                 let Some(path) = tree.active(node) else { return };
-                let jobs = self.downloads.iter().filter(|(_, job)| job.within(&hit) && job.covers(path));
+                let jobs = self.downloads.iter().filter(|(_, job)| job.shown_in(&detail) && job.covers(path));
                 self.cancel(jobs.map(|(&id, _)| id).collect());
             }
             Action::Download | Action::DownloadTo(_) => {
@@ -1342,12 +1366,7 @@ impl Controller {
         if let Some(page) = screen.catalog.page(&id) {
             return self.reveal(ui, page, entry);
         }
-        // Any website can have a link opened, so it takes a yes to follow something.
-        let hint =
-            format!("This link leads to an index that is not in your library. Follow it to see its files.\n\n{id}");
-        if ui.confirm("Follow this index?", &hint, Action::FollowRow.label()) {
-            self.fetch(Target::Text(id, false, entry), None);
-        }
+        self.fetch(Target::Text(id, false, entry));
     }
 
     fn reveal(&mut self, ui: &dyn Ui, page: Page, entry: Option<LinkedEntry>) {
@@ -1607,7 +1626,10 @@ impl Controller {
                 let (text, light) = (v[0].trim(), v[1] == "true");
                 let (id, entry) = match self.link_target(text, LinkMode::Show) {
                     Ok(target) => target.unwrap_or_else(|| (text.into(), None)),
-                    Err(e) => return ui.alert("Follow index", &e),
+                    Err(e) => {
+                        self.status = format!("Could not follow index · {e}");
+                        return;
+                    }
                 };
                 let known = self.current.as_ref().and_then(|s| s.catalog.page(&id));
                 match known {
@@ -1619,19 +1641,20 @@ impl Controller {
                     }
                     None => {
                         if let Err(e) = self.node.check_invite(&id) {
-                            return ui.alert("Follow index", &e);
+                            self.status = format!("Could not follow index · {e}");
+                            return;
                         }
                     }
                     _ => (),
                 }
-                self.fetch(Target::Text(id, light, entry), None)
+                self.fetch(Target::Text(id, light, entry))
             }
             _ => return,
         };
         self.submitted = Some((job, v));
     }
 
-    fn fetch(&mut self, target: Target, approved: Option<String>) -> u64 {
+    fn fetch(&mut self, target: Target) -> u64 {
         let root = match &target {
             Target::Listed(hit) => hit.file.index().map(|i| i.index_id),
             Target::Text(id, ..) => self.current.as_ref().and_then(|s| s.catalog.index_id(id)).map(str::to_owned),
@@ -1663,23 +1686,14 @@ impl Controller {
                     None,
                 )
             };
-            let approved = approved.as_deref();
-            let result = match &target {
-                Target::Text(id, true, _) => node.fetch_light(id, approved)?,
-                Target::Text(id, false, _) => node.fetch(id, approved, progress)?,
-                Target::Listed(hit) => node.follow_listed(hit, approved, progress)?,
+            let (result, entry) = match target {
+                Target::Text(id, light, entry) => (node.follow_index(&id, light, progress), entry),
+                Target::Listed(hit) => (node.follow_listed_index(&hit, progress), None),
             };
-            match result {
-                FetchOutcome::NeedsTrust { signer, .. } => Ok(Outcome::Trust(target, signer)),
-                FetchOutcome::Done { index } => {
-                    let message = format!("Following {}", index.name);
-                    // Stay in the list, where the row now shows that it is followed.
-                    Ok(match target {
-                        Target::Listed(_) => Outcome::Message(message),
-                        Target::Text(.., entry) => Outcome::Go(Page::Index(index.index_id), entry, message),
-                    })
-                }
-            }
+            Ok(match result {
+                Ok(index) => Outcome::Go(Page::Index(index.index_id), entry, format!("Following {}", index.name)),
+                Err(error) => Outcome::Message(format!("Could not follow index · {error}")),
+            })
         });
         self.active.get_mut(&job).unwrap().index_id = root;
         job
@@ -1721,14 +1735,12 @@ impl Controller {
             Event::Go(page) => self.go(ui, page),
             Event::Sort(column) => {
                 let Some(screen) = self.current.as_ref() else { return };
-                if screen.location.page != self.target.page
-                    || self.target.page.has_form()
-                    || screen.columns.get(column).is_none_or(|name| name.is_empty())
-                {
+                let Some(header) = screen.columns.get(column) else { return };
+                if screen.location.page != self.target.page || self.target.page.has_form() {
                     return;
                 }
                 // Use the requested order so repeated presses also work during a long read.
-                self.target.cycle(column);
+                self.target.cycle(header.slot);
                 self.refresh(false);
             }
             Event::OpenLink => self.prompt_link(ui),
@@ -1777,13 +1789,18 @@ impl Controller {
                 self.navigation.remember(screen, &self.target);
                 return;
             }
-            Event::TorrentActivity(id, rows) => {
-                if self.reading_torrent == Some(id) {
-                    self.reading_torrent = None;
+            Event::ItemActivity(id, scope, rows, peers) => {
+                if self.reading_activity == Some(id) {
+                    self.reading_activity = None;
                 }
                 if let Some(shared) = &self.detail {
                     let mut detail = shared.borrow_mut();
-                    if detail.id == id && detail.torrent != rows {
+                    if detail.id != id {
+                        return;
+                    }
+                    self.peer_scope = Some((id, scope));
+                    if detail.torrent != rows || detail.peers != peers {
+                        detail.peers = peers;
                         detail.torrent = rows;
                         drop(detail);
                         ui.download_changed();
@@ -1801,7 +1818,6 @@ impl Controller {
                         Arc::make_mut(row).observe(live);
                     } else {
                         let mut next = live.clone();
-                        next.group = row.group;
                         next.actions.clone_from(&row.actions);
                         *row = Arc::new(next);
                     }
@@ -1817,7 +1833,7 @@ impl Controller {
                     let d = &mut *guard;
                     if let (Files::Tree(tree), Some(hit)) = (&mut d.files, &d.hit) {
                         tree.locations(saved);
-                        sync_tree(tree, hit, &self.downloads, &self.queue);
+                        sync_tree(tree, hit, d.folder_path.as_deref(), &self.downloads, &self.queue);
                     }
                     drop(guard);
                     self.follow_download(ui, None);
@@ -1834,12 +1850,13 @@ impl Controller {
                         if let Some(hit) = d.hit.clone().filter(|h| {
                             h.file.is_folder()
                                 && d.tree().is_some()
-                                && !self.downloads.values().any(|job| job.within(h))
+                                && !self.downloads.values().any(|job| job.shown_in(&d))
                         }) {
                             let (id, node, bus) = (d.id, self.node.clone(), self.bus.clone());
+                            let folder = d.folder_path.clone();
                             std::thread::spawn(move || {
                                 if let Ok(files) = node.folder_files(&hit) {
-                                    bus.send(Event::Locations(id, locations(&node, &hit, &files)));
+                                    bus.send(Event::Locations(id, locations(&node, &hit, &files, folder.as_deref())));
                                 }
                             });
                         }
@@ -1851,7 +1868,7 @@ impl Controller {
             Event::Tick => {
                 let _ = self.watcher.try_send(());
                 self.apply_changes();
-                self.refresh_torrent();
+                self.refresh_activity();
                 self.watch_passes(ui);
                 if self.target.page == Page::Peers && !self.reading {
                     self.refresh(false);
@@ -1885,7 +1902,7 @@ impl Controller {
             Event::Run(action, selected) => self.action(ui, action, selected),
             Event::Select(row) => {
                 self.select(ui, row);
-                self.refresh_torrent();
+                self.refresh_activity();
                 return;
             }
             Event::Resolved(generation, pinned, result) => {
@@ -1924,6 +1941,7 @@ impl Controller {
             }
             Event::Listed(id, result) => {
                 self.listed(ui, id, result);
+                self.refresh_activity();
                 return;
             }
             Event::Node(id, node, action) => self.node_action(ui, id, node, action),
@@ -2009,9 +2027,7 @@ impl Controller {
                         return;
                     }
                     job.progress.remove(&key);
-                    for detail in
-                        self.folders.iter().filter(|d| d.borrow().hit.as_ref().is_some_and(|hit| job.within(hit)))
-                    {
+                    for detail in self.folders.iter().filter(|d| job.shown_in(&d.borrow())) {
                         if let Some(tree) = detail.borrow_mut().tree_mut() {
                             tree.save(&key, path.clone());
                         }
@@ -2030,9 +2046,8 @@ impl Controller {
                 let Some(entry) = self.active.get_mut(&id) else { return };
                 let map = |a: &Active| a.chart.as_ref().map(|c| c.id());
                 let folder = |a: &Active| a.folder.as_ref().map(|f| f.id);
-                let changed_file = (map(entry).is_some() && map(entry) != map(&active))
-                    || folder(entry) != folder(&active)
-                    || entry.at() != active.at();
+                let changed_file =
+                    (map(entry).is_some() && map(entry) != map(&active)) || folder(entry) != folder(&active);
                 if let Some(sort) = self.target.sort {
                     self.order_dirty |= match self.target.page {
                         Page::Transfers => sort.changed(entry, &active),
@@ -2061,7 +2076,7 @@ impl Controller {
                         beside.chain((!folder.file.is_empty()).then_some((&folder.file, (bar.clone(), entry.amount))));
                     let bars: Vec<_> = bars.filter(|(path, _)| !job.saved.contains_key(*path)).collect();
                     if !bars.is_empty() {
-                        let shown = |d: &&Shared| d.borrow().hit.as_ref().is_some_and(|h| job.within(h));
+                        let shown = |d: &&Shared| job.shown_in(&d.borrow());
                         let detail = self.detail.as_ref().filter(shown);
                         if let Some(tree) = detail.map(|d| d.borrow_mut()).as_mut().and_then(|d| d.tree_mut()) {
                             bars.iter().for_each(|(path, (bar, done))| tree.report(path, bar.clone(), *done));
@@ -2089,17 +2104,8 @@ impl Controller {
                         }
                         continue;
                     }
-                    let new = if row.child {
-                        entry.child(&row.cells[0], id, download)
-                    } else {
-                        Some(entry.row(id, download))
-                    };
-                    let Some(mut new) = new else { continue };
+                    let mut new = entry.row(id, download);
                     controls(&mut new, &self.queue, download);
-                    new.group = row.group;
-                    if new.group.is_some() {
-                        new.actions.insert(0, Action::Expand);
-                    }
                     *row = Arc::new(new);
                     ui.transfer(i, row);
                 }
@@ -2158,27 +2164,25 @@ impl Controller {
                         self.status(ui);
                         return;
                     }
-                    Ok(Outcome::Message(msg))=>self.status=msg,
+                    Ok(Outcome::Message(msg)) => self.status = msg,
                     Ok(Outcome::Go(page, entry, msg)) => {
                         self.status = msg;
                         self.sought = entry.map(|entry| (page.clone(), entry));
                         self.target = Location { page, ..Default::default() };
                     }
                     Ok(Outcome::Torrent(hit)) => {
-                        let key=hit.file.download_key(&hit.index_id);
-                        if self.downloads.values().any(|job|job.key==key){
-                            self.status="Torrent already queued".into();
-                        } else if self.node.download_paths(std::slice::from_ref(&hit)).is_ok_and(|paths|paths.first().is_some_and(Option::is_some)){
-                            self.status="Torrent already downloaded".into();
+                        let key = hit.file.download_key(&hit.index_id);
+                        if self.downloads.values().any(|job| job.key == key) {
+                            self.status = "Torrent already queued".into();
+                        } else if self
+                            .node
+                            .download_paths(std::slice::from_ref(&hit))
+                            .is_ok_and(|paths| paths.first().is_some_and(Option::is_some))
+                        {
+                            self.status = "Torrent already downloaded".into();
                         } else {
-                            self.status=format!("Queued {}",hit.file.name);
-                            self.download(ui,*hit,vec![],None);
-                        }
-                    }
-                    Ok(Outcome::Trust(target,signer))=>{
-                        if ui.confirm("Trust this signer?", &format!("Check this public key with the publisher. Nova will remember it for future indexes.\n\n{signer}"),"Trust and follow"){
-                            self.fetch(target,Some(signer));
-                            self.redraw_downloads(ui);
+                            self.status = format!("Queued {}", hit.file.name);
+                            self.download(ui, *hit, vec![], None);
                         }
                     }
                     Ok(Outcome::FirstPublish { index_id, private }) => {
@@ -2188,13 +2192,19 @@ impl Controller {
                         } else {
                             "Share this permanent index ID. Followers will receive future updates automatically."
                         };
-                        if ui.form("Index published", hint, &[Field::Read(&index_id)], Action::CopyIndexId.label()).is_some() {
+                        if ui
+                            .form("Index published", hint, &[Field::Read(&index_id)], Action::CopyIndexId.label())
+                            .is_some()
+                        {
                             ui.copy(&index_id);
                             self.status = "Index ID copied".into();
                         }
                     }
                     Err(e) if e == nova_core::DOWNLOAD_CANCELLED => self.status = e,
-                    Err(e)=>{self.status="Operation failed".into();ui.alert("Nova",&e);}
+                    Err(e) => {
+                        self.status = "Operation failed".into();
+                        ui.alert("Nova", &e);
+                    }
                 }
                 self.navigation.invalidate();
                 self.refresh(true);
@@ -2300,9 +2310,10 @@ impl Controller {
             let mut worker = queue.worker(id, token.clone(), bus.clone());
             let item = Queued { folder: Some(folder), ..item };
             let hit = &item.hit;
-            let paths = n.download_queued(
+            let paths = n.download_queued_with_retry(
                 &item,
                 &token,
+                true,
                 |rows, pending| worker.next(rows, pending),
                 |p| report(p, None),
                 |entry, path| {
@@ -2430,11 +2441,35 @@ impl Controller {
             _ => String::new(),
         };
         match a {
+            EditColumns => {
+                if !s.searchable() || self.target.page != s.location.page {
+                    return;
+                }
+                let page = &s.location.page;
+                let node = &self.node;
+                let catalog = &s.catalog;
+                let picker = match keys::wait(ui, || Picker::read(node, catalog, page)) {
+                    Ok(picker) => picker,
+                    Err(e) => return ui.alert(a.label(), &e),
+                };
+                let Some(keys) = ui.edit_columns(picker) else { return };
+                let columns = catalog.columns.get(page.scope());
+                if keys.is_empty() || keys == columns.keys {
+                    return;
+                }
+                let sort = self.target.sort.and_then(|sort| columns.remap_sort(sort, &keys));
+                if let Err(e) = crate::layout::save_columns(node.directory(), page.scope(), keys) {
+                    return ui.alert(a.label(), &e);
+                }
+                self.target.sort = sort;
+                self.navigation.invalidate();
+                self.refresh(true);
+            }
             SetLocation | DeleteTransfer => {
                 if s.location.page != Page::Transfers {
                     return;
                 }
-                let Some(row) = row.filter(|r| !r.child && r.actions.contains(&a)) else { return };
+                let Some(row) = row.filter(|r| r.actions.contains(&a)) else { return };
                 if let Some((target, change)) = transfers::choose(ui, row, a) {
                     self.change_transfer(ui, target, change);
                 }
@@ -2451,8 +2486,7 @@ impl Controller {
             Pause | Resume | Priority(_) | FilePriority(_) => {
                 let Some(row) = row else { return };
                 let Some(job) = row.job else { return };
-                let path = row.child.then_some(row.cells[0].as_str());
-                self.queue.edit(job, path, a);
+                self.queue.edit(job, None, a);
                 self.keep(job);
                 self.mark_downloads(ui);
             }
@@ -2809,8 +2843,7 @@ impl Controller {
                 let text = history::entry(&hit.file, &hit.index_name);
                 self.add_to(ui, own, &text, move |n, id| n.add_entry(id, &hit, None));
             }
-            Info | Copy | Reveal | Download | DownloadTo(_) | Cancel | StopSeeding | Remove | Expand | FollowRow
-            | Open => {
+            Info | Copy | Reveal | Download | DownloadTo(_) | Cancel | StopSeeding | Remove | FollowRow | Open => {
                 let required = if matches!(a, DownloadTo(_)) { Download } else { a };
                 let Some(row) = row.filter(|row| row.actions.contains(&required)) else { return };
                 match a {
@@ -2822,17 +2855,12 @@ impl Controller {
                     Copy => self.copy(ui, &row.copy.clone()),
                     FollowRow => {
                         let Some(hit) = row.file.clone() else { return };
-                        self.fetch(Target::Listed(hit.into()), None);
+                        self.fetch(Target::Listed(hit.into()));
                         self.redraw_downloads(ui);
                     }
                     Open => {
                         if let Some(page) = row.page.clone() {
                             self.go(ui, page);
-                        }
-                    }
-                    Expand => {
-                        if let Some(id) = row.group.as_ref().map(|g| g.id) {
-                            self.expand(ui, id);
                         }
                     }
                     Reveal => {

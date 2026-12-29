@@ -80,7 +80,7 @@ pub(super) fn generate_named(ui: &dyn Ui, node: &Nova, name: &str) -> Result<Opt
     wait(ui, || key.create(node)).map(Some)
 }
 
-fn ask_passphrase(ui: &dyn Ui, name: &str) -> Option<Zeroizing<String>> {
+pub(super) fn ask_passphrase(ui: &dyn Ui, name: &str) -> Option<Zeroizing<String>> {
     super::ask(
         ui,
         "Protect signing key",

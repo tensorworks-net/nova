@@ -101,6 +101,7 @@ fn refused(e: impl std::fmt::Display) -> Trouble {
 }
 
 pub(super) struct Server {
+    pub(super) root: Option<crate::files::Hash>,
     line: Option<Line>,
     profile: std::path::PathBuf,
     route: crate::ConnectionSettings,
@@ -111,7 +112,13 @@ impl Server {
     pub fn connect(base: &Path) -> Result<Self, String> {
         let route = crate::connection::load(base).map_err(|e| e.to_string())?;
         let line = dial(&route).map_err(|(Lost(e) | Refused(e))| e)?;
-        Ok(Self { profile: base.into(), route, line: Some(line), limits: crate::throttle::Limits::of(base) })
+        Ok(Self {
+            root: None,
+            profile: base.into(),
+            route,
+            line: Some(line),
+            limits: crate::throttle::Limits::of(base),
+        })
     }
 
     fn article(&mut self, id: &str, cancel: &DownloadCancel) -> Result<Vec<u8>, Trouble> {
@@ -125,7 +132,7 @@ impl Server {
             Some(line) => line,
             None => dial(&self.route)?,
         };
-        let peer = self.limits.traffic.bridge(crate::USENET, env::var("NOVA_NNTP_HOST").map_err(lost)?);
+        let peer = self.limits.traffic.bridge(crate::USENET, env::var("NOVA_NNTP_HOST").map_err(lost)?, self.root);
         write!(io.get_mut(), "BODY <{id}>\r\n").map_err(lost)?;
         match code(&mut io).map_err(lost)? {
             222 => (),

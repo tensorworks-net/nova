@@ -848,3 +848,33 @@ fn active_preview_seeks_verified_pieces_and_partials_move_with_the_queue() {
     assert!(fs::read(&paths[0]).unwrap() == file);
     assert_eq!(fs::read(new.join("shared/movie.mkv")).unwrap(), b"unrelated");
 }
+
+#[test]
+fn interactive_torrent_waits_for_a_missing_piece_until_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = node(&dir.path().join("reader"), vec![]);
+    let input = dir.path().join("input");
+    fs::write(&input, bytes(1, 100_000)).unwrap();
+    let path = dir.path().join("one.torrent");
+    crate::Torrent::create(&input, &path, &[], false).unwrap();
+    let hit = add(&node, &path);
+    node.set_extension(BITTORRENT, false).unwrap();
+    let item = crate::Queued::new(&hit, &[], Some(&dir.path().join("out")));
+    let cancel = DownloadCancel::new();
+    let err = node
+        .download_queued_with_retry(
+            &item,
+            &cancel,
+            true,
+            |_, _| Ok(Turn::new(0, cancel.child_token())),
+            |p| {
+                if p.via == crate::WAITING {
+                    assert_eq!(p.blocks.unwrap().unavailable(), &[0]);
+                    cancel.cancel();
+                }
+            },
+            |_, _| panic!("missing piece was saved"),
+        )
+        .unwrap_err();
+    assert_eq!(err, crate::DOWNLOAD_CANCELLED);
+}

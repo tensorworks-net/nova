@@ -479,7 +479,7 @@ impl Shown {
     }
 }
 
-fn plain(value: &Value) -> Option<String> {
+pub(crate) fn plain(value: &Value) -> Option<String> {
     match value {
         Value::Bool(yes) => Some(if *yes { "Yes" } else { "No" }.into()),
         Value::Number(n) => Some(n.to_string()),

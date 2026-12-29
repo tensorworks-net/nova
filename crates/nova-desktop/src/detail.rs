@@ -17,11 +17,14 @@ pub struct Detail {
     pub hit: Option<Hit>,
     pub details: Vec<Shown>,
     pub torrent: Vec<Shown>,
+    pub peers: Vec<Shown>,
     pub files: Files,
     /// Its last download.
     pub download: Option<Transfer>,
     /// Selected in Transfers. Each list remembers its own tab.
     pub transfers: bool,
+    /// A historical transfer shows files at its own destination.
+    pub folder_path: Option<PathBuf>,
     /// Your indexes that this entry can be added to.
     pub add: Vec<(Action, String)>,
     pub metadata: Vec<Shown>,
@@ -55,11 +58,17 @@ pub enum Tab {
     Metadata,
     Related,
     Details,
+    Peers,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &str); 4] =
-        [(Tab::Files, "Files"), (Tab::Metadata, "Metadata"), (Tab::Related, "Related"), (Tab::Details, "Details")];
+    pub const ALL: [(Tab, &str); 5] = [
+        (Tab::Files, "Files"),
+        (Tab::Metadata, "Metadata"),
+        (Tab::Related, "Related"),
+        (Tab::Details, "Details"),
+        (Tab::Peers, "Peers"),
+    ];
 }
 
 /// The tab that was chosen last, in file lists and in Transfers. An entry without it shows another one.
@@ -108,6 +117,7 @@ impl Detail {
             hit,
             details,
             torrent: vec![],
+            peers: vec![],
             files,
             add: vec![],
             metadata,
@@ -115,6 +125,7 @@ impl Detail {
             own: false,
             download: None,
             transfers: false,
+            folder_path: None,
         }
     }
 
@@ -126,6 +137,7 @@ impl Detail {
         match tab {
             Tab::Files => !matches!(self.files, Files::None),
             Tab::Metadata | Tab::Related => self.hit.is_some(),
+            Tab::Peers => self.transfers || self.hit.as_ref().is_some_and(|hit| hit.file.index().is_none()),
             Tab::Details => true,
         }
     }
@@ -153,6 +165,8 @@ impl Detail {
             Tab::Files => vec![],
             Tab::Metadata => self.metadata.clone(),
             Tab::Related => self.related.clone(),
+            Tab::Peers if self.peers.is_empty() => vec![Shown::field("Peers", "No active peers for this item")],
+            Tab::Peers => self.peers.clone(),
             Tab::Details => {
                 let mut rows = Vec::new();
                 if let Some(download) = &self.download {
@@ -237,6 +251,7 @@ impl Detail {
         let file = &own.file;
         own.index_id == hit.index_id
             && file.id == hit.file.id
+            && file.source == hit.file.source
             && file.root == hit.file.root
             && file.files.as_ref().map(|f| (&f.root, &f.plain)) == hit.file.files.as_ref().map(|f| (&f.root, &f.plain))
     }
@@ -323,7 +338,7 @@ struct Node {
 /// directory shares its row, so a hostile list cannot create more rows than files.
 pub struct Tree {
     name: String,
-    files: Vec<FolderFile>,
+    pub(crate) files: std::sync::Arc<Vec<FolderFile>>,
     saved: Vec<Option<PathBuf>>,
     nodes: Vec<Node>,
     node_of: Vec<u32>,
@@ -369,11 +384,6 @@ impl Tree {
     }
 
     pub fn set_root(&mut self, row: &Row) {
-        if row.child && self.is_dir(0) {
-            self.root_actions.clear();
-            self.root_bar = None;
-            return;
-        }
         self.root_bar = row.progress_bar();
         if let Some(p) = &row.external {
             if let Some(f) = &p.folder {
@@ -572,7 +582,7 @@ impl Tree {
         }
         let mut tree = Self {
             name,
-            files,
+            files: files.into(),
             saved,
             nodes,
             node_of,

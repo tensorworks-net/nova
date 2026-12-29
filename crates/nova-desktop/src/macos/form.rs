@@ -568,9 +568,10 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                 }
                 add_wide(area, &row);
             }
-            Field::Text(name, _) | Field::Secret(name) => {
+            Field::Text(name, _) | Field::IndexId(name, _) | Field::Secret(name) => {
                 name_of(name);
-                let field = if let Field::Text(_, initial) = field {
+                let follow = matches!(field, Field::IndexId(..));
+                let field = if let Field::Text(_, initial) | Field::IndexId(_, initial) = field {
                     let field = text_box(initial);
                     if Field::is_search(fields) {
                         field.setPlaceholderString(Some(&ns(crate::filters::KEYWORDS_HINT)));
@@ -586,7 +587,25 @@ pub fn add_fields(area: &NSStackView, fields: &[Field], pressed: impl Fn() + 'st
                 if read.is_empty() {
                     first = Some(view_of(&field));
                 }
-                read.push(Box::new(move || field.stringValue().to_string()));
+                let watch = follow.then(|| {
+                    let warning = label("", SMALL, 0xb42332);
+                    add_wide(area, &warning);
+                    let input = field.clone();
+                    let update = move || {
+                        let value = input.stringValue().to_string();
+                        let trimmed = value.trim();
+                        if trimmed.len() != value.len() {
+                            input.setStringValue(&ns(trimmed));
+                        }
+                        set_text(&warning, crate::controller::follow_warning(trimmed));
+                    };
+                    update();
+                    Typed::watch(&field, update)
+                });
+                read.push(Box::new(move || {
+                    let _ = &watch;
+                    field.stringValue().to_string()
+                }));
             }
         }
     }

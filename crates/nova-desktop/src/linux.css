@@ -55,7 +55,7 @@
 #settings treeview:selected, #form treeview:selected { background: #84adfb; color: #12357f; }
 #nova treeview header button, #settings treeview header button, #form treeview header button { background: #e8eef7; border: none; border-right: 1px solid #cbd7e6; border-bottom: 1px solid #bfccde; border-radius: 0; color: #283e5b; padding: 3px 6px; font-weight: 600; }
 #nova treeview header button:last-child { border-right: none; }
-#nova treeview.files header button:first-child { padding-left: 53px; }
+#nova treeview.files header button.file-name { padding-left: 53px; }
 #nova treeview.transfers header button:first-child { padding-left: 71px; }
 #status #network { background: transparent; color: #28645e; border: none; box-shadow: none; text-shadow: none; min-height: 20px; padding: 2px 6px; font-size: 9pt; }
 #status #network:hover { background: #e1eaf0; }

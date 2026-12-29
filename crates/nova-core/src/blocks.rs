@@ -24,6 +24,7 @@ pub struct BlockMap {
     pub(crate) torrent: bool,
     active: Vec<u64>,
     ready: Vec<u64>,
+    unavailable: Vec<u64>,
     // librqbit reports verified pieces only.
     pieces: Option<Arc<[u32]>>,
     stride: u64,
@@ -40,6 +41,7 @@ impl BlockMap {
             torrent: false,
             active: vec![],
             ready: vec![],
+            unavailable: vec![],
             pieces: None,
             stride: 1,
         }
@@ -73,6 +75,21 @@ impl BlockMap {
         self.torrent
     }
 
+    /// Zero-based positions still waiting for a verified copy after a failed request.
+    pub fn unavailable(&self) -> &[u64] {
+        &self.unavailable
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        !self.unavailable.is_empty() && self.active.iter().all(|n| self.unavailable.contains(n))
+    }
+
+    pub(crate) fn mark_unavailable(&mut self, block: u64) {
+        if block >= self.saved && block < self.total && !self.unavailable.contains(&block) {
+            self.unavailable.push(block);
+        }
+    }
+
     pub(crate) fn begin(&mut self, offset: u64) {
         self.active.push(offset / RANGE_BYTES);
     }
@@ -81,13 +98,20 @@ impl BlockMap {
         let block = offset / RANGE_BYTES;
         self.active.retain(|&n| n != block);
         if success {
-            self.ready.push(block);
+            self.unavailable.retain(|&n| n != block);
+            if block >= self.saved {
+                self.ready.push(block);
+            }
+        } else {
+            self.mark_unavailable(block);
         }
     }
 
     pub(crate) fn commit(&mut self, end: u64) {
         self.saved = end.div_ceil(RANGE_BYTES);
         self.ready.retain(|&n| n >= self.saved);
+        self.unavailable.retain(|&n| n >= self.saved);
+        self.active.retain(|&n| n >= self.saved);
     }
 
     pub(crate) fn bytes(&self) -> u64 {

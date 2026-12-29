@@ -18,6 +18,7 @@ const HISTORY: usize = 1;
 const SCHEMA: usize = 2;
 const EXPORT_GRAPH: &str = "Export JSON-LD…";
 const QUERY_GRAPH: &str = "Query graph";
+const SIGNER_COPIED: &str = "Founding key copied";
 const ID_COPIED: &str = "Index ID copied";
 const COPY_INVITE: &str = "Copy invite";
 const COPY_STORAGE: &str = "Copy storage invite";
@@ -26,12 +27,13 @@ const PERMISSIONS: &str = "Publishing keys";
 const CHECKOUT: &str = "Create working copy";
 const UPDATE: &str = "Update working copy";
 const DELETE: &str = "Delete index…";
+const FORK: &str = "Fork index";
 const UNFOLLOW: &str = Action::Unfollow.label();
 const LIGHT: &str = "Lightweight follow";
 
 /// What to do once the window is closed.
-#[derive(Clone, Copy, PartialEq)]
 enum Then {
+    Fork(String, Option<zeroize::Zeroizing<String>>),
     Delete,
     Unfollow,
     Checkout,
@@ -401,6 +403,7 @@ pub struct IndexWindow {
     access: IndexAccess,
     /// Permanent ID (or a draft placeholder) and signer.
     facts: [String; 2],
+    copy_signer: bool,
     published: bool,
     about: String,
     note: String,
@@ -437,7 +440,8 @@ impl IndexWindow {
         match (self.own, self.light, self.access.readable) {
             (true, ..) if self.shared => &[UPDATE, DELETE],
             (true, ..) => &[DELETE],
-            (_, false, true) if self.shared => &[CHECKOUT, UNFOLLOW],
+            (_, false, true) if self.shared => &[CHECKOUT, FORK, UNFOLLOW],
+            (_, _, true) => &[FORK, UNFOLLOW],
             _ => &[UNFOLLOW],
         }
     }
@@ -446,19 +450,7 @@ impl IndexWindow {
         let light = !self.light;
         let node = &self.node;
         let id = &self.facts[0];
-        let fetch = |trust: Option<&str>| {
-            keys::wait(ui, || if light { node.fetch_light(id, trust) } else { node.fetch(id, trust, |_, _| {}) })
-        };
-        let mut result = fetch(None)?;
-        if let nova_core::FetchOutcome::NeedsTrust { signer, .. } = &result {
-            if !ui.confirm("Trust this signing key?", signer, "Trust key") {
-                return Ok(());
-            }
-            result = fetch(Some(signer))?;
-        }
-        let nova_core::FetchOutcome::Done { index } = result else {
-            return Err("The signing key changed during the update.".into());
-        };
+        let index = keys::wait(ui, || node.follow_index(id, light, |_, _| {}))?;
         self.follow_changed = true;
         self.light = light;
         self.title = index.name.clone();
@@ -580,7 +572,11 @@ impl Pages for IndexWindow {
                     } else {
                         Field::Path("Index ID", id)
                     },
-                    Field::Path("Founding key", signer),
+                    if self.published {
+                        Field::Copyable("Founding key", signer, self.note == SIGNER_COPIED)
+                    } else {
+                        Field::Path("Founding key", signer)
+                    },
                 ];
                 if !self.own && self.access.readable {
                     fields.push(Field::Toggle(LIGHT, self.light));
@@ -628,7 +624,12 @@ impl Pages for IndexWindow {
                     p.capture(&values)
                 }
             }
-            OVERVIEW if self.own => self.now[0] = values.swap_remove(0),
+            OVERVIEW => {
+                self.copy_signer = values.get(2).is_some_and(|v| v == Field::COPY);
+                if self.own {
+                    self.now[0] = values.swap_remove(0);
+                }
+            }
             VOCAB => self.vocab.keep(&values),
             ABOUT => self.vocab.about = values.swap_remove(0),
             SCHEMA if self.own => {
@@ -667,6 +668,7 @@ impl Pages for IndexWindow {
         let (node, id) = (&self.node, &self.id);
         let invite = |readable| keys::wait(ui, || node.invite(id, readable));
         let copied = match button {
+            Field::COPY if self.published && self.copy_signer => Ok((self.facts[1].clone().into(), SIGNER_COPIED)),
             Field::COPY if self.published => Ok((self.facts[0].clone().into(), ID_COPIED)),
             COPY_INVITE => invite(true).map(|text| (text, "Invite copied · treat it like a password")),
             COPY_STORAGE => invite(false).map(|text| (text, "Storage invite copied")),
@@ -675,6 +677,37 @@ impl Pages for IndexWindow {
                 let lines: Vec<&str> = lines.iter().flatten().map(|k| k.as_str()).collect();
                 (lines.join("\n").into(), "Keys copied · store them somewhere safe")
             }),
+            FORK if !self.own && self.access.readable => {
+                let mut hint = String::from("Create an unpublished copy in My indexes with a new signing key. You’ll keep following the original.");
+                if self.access.encrypted {
+                    hint.push_str(
+                        " Download all files first. Nova will store a separate copy encrypted with a new key.",
+                    );
+                } else if self.access.peered {
+                    hint.push_str(" Download all files first. The copy will have its own peering key.");
+                }
+                let Some(name) = super::ask(
+                    ui,
+                    FORK,
+                    &hint,
+                    &[Field::Text("Index name", &format!("Fork of {}", self.title))],
+                    FORK,
+                    |v| {
+                        node.check_index_name(&v[0])?;
+                        Ok(v[0].trim().to_owned())
+                    },
+                ) else {
+                    return;
+                };
+                let passphrase = if node.keystore().is_ok() {
+                    None
+                } else {
+                    let Some(pass) = keys::ask_passphrase(ui, &name) else { return };
+                    Some(pass)
+                };
+                self.then = Some(Then::Fork(name, passphrase));
+                return;
+            }
             CHECKOUT | UPDATE => {
                 self.then = Some(Then::Checkout);
                 return;
@@ -804,6 +837,7 @@ impl Controller {
             ),
             access,
             facts,
+            copy_signer: false,
             published: s.catalog.index_id(id).is_some(),
             about,
             note: String::new(),
@@ -838,7 +872,14 @@ impl Controller {
                     format!("Working copy at version {}", updated.published.unwrap().seq),
                 ))
             }),
-            Some(then) => self.remove_index(id, then == Then::Delete, readers),
+            Some(Then::Fork(name, passphrase)) => self.job("Forking index", move |n, _| {
+                let lock =
+                    passphrase.as_ref().map_or(nova_core::KeyLock::Keystore, |p| nova_core::KeyLock::Passphrase(p));
+                let fork = n.fork_index(&id, &name, lock)?;
+                Ok(Outcome::Go(Page::Index(fork.id), None, format!("Created “{}” · Unpublished", fork.name)))
+            }),
+            Some(Then::Delete) => self.remove_index(id, true, readers),
+            Some(Then::Unfollow) => self.remove_index(id, false, readers),
             // A schema can be saved before the name is refused.
             None if window.config_saved || (saved && window.now != before) || window.saved != before => {
                 // Renaming a property changes the visible metadata without touching the file.

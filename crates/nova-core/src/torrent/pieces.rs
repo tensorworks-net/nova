@@ -415,57 +415,77 @@ pub(crate) fn restore(
                 output.seek(SeekFrom::Start(done)).map_err(err)?;
                 data = if block.verifies(&bytes) { Some(bytes) } else { retry.verified_block(&block).ok() };
             }
-            if data.is_none() && permit.is_none() && crate::extensions::is_enabled(node.directory(), crate::BITTORRENT)
-            {
-                *permit = Some(
-                    node.bridge
-                        .queue
-                        .enter(&t.infohash, &policy, cancel, || progress("Queued", done, Some(map.clone())))?,
-                );
-            }
-            let bytes = match data {
-                Some(bytes) => bytes,
-                None if !crate::extensions::is_enabled(node.directory(), crate::BITTORRENT) => {
-                    return Err(format!(
-                        "Missing verified piece {i}. Enable the BitTorrent bridge or retry when Nova peers return."
-                    ));
+            let wait = party.wait_for_peers && !mirror;
+            let mut backoff = crate::queue::Patience::default();
+            let bytes = loop {
+                if data.is_none()
+                    && permit.is_none()
+                    && crate::extensions::is_enabled(node.directory(), crate::BITTORRENT)
+                {
+                    *permit = Some(
+                        node.bridge
+                            .queue
+                            .enter(&t.infohash, &policy, cancel, || progress("Queued", done, Some(map.clone())))?,
+                    );
                 }
-                // The client takes pieces of all files from many peers at once.
-                None if managed && (joined || done == 0 || saved == file.size) => return Ok(false),
-                None => {
-                    via = "Nova + BitTorrent";
-                    if swarm.as_ref().is_none_or(|client| client.is_spent()) {
-                        let initial = node.bridge.candidates.lock().unwrap().take(&t.infohash, &policy);
-                        let payload = layout.offsets.iter().filter(|(_, _, pad)| !*pad).map(|(a, b, _)| b - a).sum();
-                        *swarm = Some(Client::open(
-                            node.directory(),
-                            layout.swarm(full),
-                            cancel.clone(),
-                            initial,
-                            Some(payload),
-                        )?);
-                    }
-                    let client = swarm.as_mut().unwrap();
-                    if !managed && !planned && !client.expects(i, PLAN / 4) {
-                        // Also the files that follow, as small ones take longer to ask for than to get.
-                        let after =
-                            party.members(node, t).unwrap_or_default().into_iter().filter(|m| m.file as u64 != number);
-                        let after = after.filter_map(|m| layout.interval(m.file as u64, m.size).ok());
-                        let after = after.flat_map(|span| layout.indices(&span));
-                        client.expect((i..pieces.end).chain(after).take(PLAN).map(|i| (i, layout.block(i))));
-                        planned = true;
-                    }
-                    match client.fetch(i, &block) {
-                        Ok(data) => {
-                            if let Some(slot) = permit.as_ref() {
-                                slot.received(data.len() as u64)
-                            }
-                            data
+                match data {
+                    Some(bytes) => break bytes,
+                    None if !crate::extensions::is_enabled(node.directory(), crate::BITTORRENT) => {
+                        if !wait {
+                            return Err(format!(
+                                "Missing verified piece {i}. Enable the BitTorrent bridge or retry when Nova peers return."
+                            ));
                         }
-                        Err(_) if managed => return Ok(false),
-                        Err(e) => return Err(e),
                     }
-                }
+                    // The client takes pieces of all files from many peers at once.
+                    None if managed && (joined || done == 0 || saved == file.size) => return Ok(false),
+                    None => {
+                        via = "Nova + BitTorrent";
+                        if swarm.as_ref().is_none_or(|client| client.is_spent()) {
+                            let initial = node.bridge.candidates.lock().unwrap().take(&t.infohash, &policy);
+                            let payload =
+                                layout.offsets.iter().filter(|(_, _, pad)| !*pad).map(|(a, b, _)| b - a).sum();
+                            *swarm = Some(Client::open(
+                                node.directory(),
+                                layout.swarm(full),
+                                cancel.clone(),
+                                initial,
+                                Some(payload),
+                            )?);
+                        }
+                        let client = swarm.as_mut().unwrap();
+                        if !managed && !planned && !client.expects(i, PLAN / 4) {
+                            // Also the files that follow, as small ones take longer to ask for than to get.
+                            let after = party
+                                .members(node, t)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|m| m.file as u64 != number);
+                            let after = after.filter_map(|m| layout.interval(m.file as u64, m.size).ok());
+                            let after = after.flat_map(|span| layout.indices(&span));
+                            client.expect((i..pieces.end).chain(after).take(PLAN).map(|i| (i, layout.block(i))));
+                            planned = true;
+                        }
+                        match client.fetch(i, &block) {
+                            Ok(data) => {
+                                if let Some(slot) = permit.as_ref() {
+                                    slot.received(data.len() as u64)
+                                }
+                                break data;
+                            }
+                            Err(_) if managed => return Ok(false),
+                            Err(e) if wait && e == super::swarm::UNAVAILABLE => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                };
+                let mut missing = map.clone();
+                missing.mark_unavailable(j as u64);
+                progress(crate::WAITING, done, Some(missing));
+                backoff.wait(|| false, cancel);
+                crate::transfers::check_cancel(cancel)?;
+                let fresh = if layout.private { Fetcher::new(node.files.clone(), vec![]) } else { node.fetcher() };
+                data = fresh.cancellable(cancel).verified_block(&block).ok();
             };
             let from = span.start.saturating_sub(start) as usize;
             let to = (span.end - start).min(block.size) as usize;

@@ -540,7 +540,7 @@ impl TableView {
 
     fn row_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        let row = usize::try_from(self.rowAtPoint(point)).ok()?;
+        let Ok(row) = usize::try_from(self.rowAtPoint(point)) else { return self.menu() };
         let open = |row| (self.ivars().hooks.borrow().menu)(row);
         if self.ivars().look.header {
             focus(self);
@@ -716,19 +716,15 @@ impl Table {
     }
 
     /// Name the columns. Those without a name are hidden.
-    pub fn title_columns<'a>(&self, titles: impl IntoIterator<Item = &'a str>) {
-        for (column, title) in self.view.tableColumns().iter().zip(titles) {
+    pub fn title_columns<'a>(&self, titles: impl IntoIterator<Item = (&'a str, bool)>) {
+        for (column, (title, right)) in self.view.tableColumns().iter().zip(titles) {
             if column.title().to_string() != title {
                 column.setTitle(&ns(title));
             }
             if column.isHidden() != title.is_empty() {
                 column.setHidden(title.is_empty());
             }
-            let side = if title.split_whitespace().next() == Some("Size") {
-                NSTextAlignment::Right
-            } else {
-                NSTextAlignment::Left
-            };
+            let side = if right { NSTextAlignment::Right } else { NSTextAlignment::Left };
             column.headerCell().setAlignment(side);
         }
     }

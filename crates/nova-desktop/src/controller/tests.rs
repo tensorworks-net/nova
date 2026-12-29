@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 #[derive(Default)]
 struct TestUi {
+    columns: RefCell<Option<ChooseColumns>>,
     group: RefCell<Vec<usize>>,
     draws: Cell<usize>,
     transfers_paused: Cell<bool>,
@@ -29,8 +30,13 @@ struct TestUi {
 
 /// What a user does in the settings window. True saves.
 type Visit = Box<dyn FnOnce(&TestUi, &mut dyn Pages) -> bool>;
+type ChooseColumns = Box<dyn FnOnce(Picker) -> Option<Vec<Column>>>;
 
 impl Ui for TestUi {
+    fn edit_columns(&self, picker: Picker) -> Option<Vec<Column>> {
+        self.columns.take().expect("Unexpected column dialog")(picker)
+    }
+
     fn transfer_selection(&self) -> Vec<usize> {
         self.group.borrow().clone()
     }
@@ -169,7 +175,8 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         detail: None,
         folders: VecDeque::new(),
         next_detail: 0,
-        reading_torrent: None,
+        reading_activity: None,
+        peer_scope: None,
         relationships: mpsc::channel().0,
         next_job: 0,
         active: BTreeMap::new(),
@@ -180,7 +187,6 @@ fn setup(dir: &std::path::Path) -> (Controller, mpsc::Receiver<Event>, mpsc::Rec
         configuring: None,
         typing: false,
         submitted: None,
-        open: HashSet::new(),
         link: None,
         sought: None,
         shields: Shields::new(),
@@ -320,6 +326,7 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), None);
     assert_eq!(row.actions, [Action::Download, Action::Preview]);
+    assert_eq!(row.bar().collect::<Vec<_>>(), [Action::Preview]);
     c.handle(Event::Run(Action::Download, Some(0)), &ui);
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.download_state(), Some(DownloadState::InProgress));
@@ -332,10 +339,15 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.job, Some(job));
     assert!(row.actions.contains(&Action::Cancel));
+    assert!(row.bar().any(|a| a == Action::Cancel));
+    assert!(row.actions.contains(&Action::Reveal));
+    assert!(!row.bar().any(|a| a == Action::Reveal));
     c.present(&ui, Box::new(index));
     let row = &c.current.as_ref().unwrap().rows[0];
     assert_eq!(row.job, Some(job));
     assert!(row.actions.contains(&Action::Remove));
+    assert!(row.actions.contains(&Action::Cancel));
+    assert_eq!(row.bar().next(), None);
     while !c.downloads.is_empty() {
         c.handle(events.recv_timeout(Duration::from_secs(5)).unwrap(), &ui);
     }
@@ -345,6 +357,7 @@ fn download_actions_track_the_job_across_files_and_transfers() {
     assert!(!row.actions.contains(&Action::Download));
     assert!(row.actions.contains(&Action::Reveal));
     assert!(!row.actions.contains(&Action::Cancel));
+    assert_eq!(row.bar().next(), None);
     for present in [true, false] {
         if !present {
             std::fs::remove_file(folder.join("example.txt")).unwrap();
@@ -978,7 +991,7 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
         assert_eq!(grid.rows[0][0], "BitTorrent bridge");
         assert_eq!(grid.rows.last().unwrap()[0], "Gnutella2");
         assert!(grid.rows.iter().all(|r| !r[1].is_empty()));
-        assert_eq!(*checks, [false; 8]);
+        assert_eq!(*checks, [true, false, false, false, false, false, false, false]);
         let connection = s.names().iter().position(|&name| name == "Connection").unwrap();
         let upnp = "Use UPnP port forwarding from my router";
         let at =
@@ -1094,7 +1107,7 @@ fn settings_change_only_what_the_user_edited_and_reject_bad_limits() {
 }
 
 #[test]
-fn transfers_list_folder_downloads_as_one_row_that_opens() {
+fn folder_files_only_appear_in_the_details_pane() {
     let dir = tempfile::tempdir().unwrap();
     let (mut c, events, _queue) = setup(&dir.path().join("profile"));
     let ui = TestUi::default();
@@ -1119,40 +1132,50 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
     let names = |c: &Controller| -> Vec<String> {
         c.current.as_ref().unwrap().rows.iter().map(|r| r.cells[0].clone()).collect()
     };
-    let opened = ["single.txt", "Album", "Disc 1/1.flac", "Disc 1/2.flac", "cover.png"];
-    assert_eq!(names(&c), opened[..2]);
-    assert_eq!(c.current.as_ref().unwrap().columns[2], "Downloaded");
+    let flat = ["single.txt", "Album"];
+    assert_eq!(names(&c), flat);
+    assert_eq!(c.current.as_ref().unwrap().columns[2].title, "Downloaded");
     assert_eq!(c.current.as_ref().unwrap().rows[0].cell(2), "3 B / 3 B");
     assert_eq!(c.current.as_ref().unwrap().rows[1].cell(2), "11.7 KiB / 11.7 KiB");
     let row = &c.current.as_ref().unwrap().rows[1];
     assert_eq!((row.kind, row.cells[1].as_str(), row.cells[PROGRESS].as_str()), (Kind::Folder, "Complete", "100.0%"));
     assert_eq!((row.download_state(), &row.saved), (Some(DownloadState::Complete), &Some(out.join("Album"))));
-    assert_eq!(default_action(false, &row.actions), Some(Action::Expand));
-    c.handle(Event::Run(Action::Expand, Some(1)), &ui);
-    assert_eq!(names(&c), opened);
+    assert_eq!(row.activation(false), None);
+    for row in c.current.as_ref().unwrap().rows.iter() {
+        assert!(row.actions.contains(&Action::Reveal));
+        assert!(!row.bar().any(|a| a == Action::Reveal));
+    }
     let sorted = Location { sort: Some(Sort { column: 2, descending: true }), ..page.clone() };
     let mut sorted = Screen::load(&c.node, sorted, None).unwrap();
     let active =
         Active { name: "middle".into(), amount: 60, total: Some(90), via: "Nova".into(), ..Default::default() };
-    sorted.arrange(&c.node, vec![(active.row(1, true), None)], &c.open).unwrap();
-    assert_eq!(
-        sorted.rows.iter().map(|r| r.cell(0)).collect::<Vec<_>>(),
-        ["Album", "Disc 1/1.flac", "Disc 1/2.flac", "cover.png", "middle", "single.txt"]
-    );
+    sorted.arrange(&c.node, vec![active.row(1, true)]).unwrap();
+    assert_eq!(sorted.rows.iter().map(|r| r.cell(0)).collect::<Vec<_>>(), ["Album", "middle", "single.txt"]);
     let old = &c.current.as_ref().unwrap().rows;
-    assert_eq!(crate::graph::selection(old, Some(0), &sorted.rows), Some(5));
-    assert_eq!(crate::graph::selection(old, Some(3), &sorted.rows), Some(2));
+    assert_eq!(crate::graph::selection(old, Some(0), &sorted.rows), Some(2));
+    assert_eq!(crate::graph::selection(old, Some(1), &sorted.rows), Some(0));
     let drawn = ui.draws.get();
     let screen = load(&c);
     c.present(&ui, screen);
-    assert_eq!((names(&c), ui.draws.get()), (opened.map(String::from).to_vec(), drawn), "a refresh keeps it open");
-    c.handle(Event::Run(Action::Expand, Some(1)), &ui);
-    assert_eq!(names(&c), opened[..2]);
+    assert_eq!(names(&c), flat);
+    assert_eq!(ui.draws.get(), drawn);
 
+    let check_folder = |c: &mut Controller| {
+        while c.detail.as_ref().unwrap().borrow().loading() {
+            c.handle(events.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), &ui);
+        }
+        let detail = c.detail.as_ref().unwrap().borrow();
+        assert_eq!(
+            detail.tree().unwrap().files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["Disc 1/1.flac", "Disc 1/2.flac", "cover.png"]
+        );
+    };
     // File and folder transfers both start on Files.
     let tabs = |c: &Controller| c.detail.as_ref().unwrap().borrow().tabs().map(|(tab, _)| tab).collect::<Vec<_>>();
     let tab = |c: &Controller| c.detail.as_ref().unwrap().borrow().tab(Chosen::default());
     c.handle(Event::Select(Some(1)), &ui);
+    check_folder(&mut c);
+    assert_eq!(names(&c), flat);
     assert_eq!((tabs(&c), tab(&c)), (Tab::ALL.map(|(tab, _)| tab).to_vec(), Tab::Files));
     c.handle(Event::Select(Some(0)), &ui);
     assert_eq!((tabs(&c), tab(&c)), (Tab::ALL.map(|(tab, _)| tab).to_vec(), Tab::Files));
@@ -1165,13 +1188,14 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
     c.present(&ui, Box::new(Screen::load(&c.node, Location::default(), None).unwrap()));
     let at = c.current.as_ref().unwrap().rows.iter().position(|r| r.cells[0] == "Album").unwrap();
     c.handle(Event::Select(Some(at)), &ui);
-    assert_eq!((tabs(&c).len(), tab(&c)), (4, Tab::Files));
+    check_folder(&mut c);
+    assert_eq!((tabs(&c).len(), tab(&c)), (5, Tab::Files));
     assert!(c.detail.as_ref().unwrap().borrow().download.as_ref().unwrap().chart.is_some());
     let screen = load(&c);
     c.present(&ui, screen);
 
-    // A running folder takes its finished files and adds the current one.
-    let group = c.current.as_ref().unwrap().rows[1].group.as_ref().unwrap().id;
+    // A running folder still occupies one row even with several active files.
+    let group = c.current.as_ref().unwrap().rows[1].folder_id.unwrap();
     let state = |file: &str, done| Active {
         name: file.into(),
         status: "Downloading".into(),
@@ -1193,29 +1217,18 @@ fn transfers_list_folder_downloads_as_one_row_that_opens() {
     c.present(&ui, screen);
     assert_eq!(names(&c), ["Album", "single.txt"]);
     assert_eq!(c.current.as_ref().unwrap().rows[0].cell(2), "12.7 KiB / 19.5 KiB");
-    for _ in 0..2 {
-        c.handle(Event::Run(Action::Expand, Some(0)), &ui);
-        assert_eq!(names(&c), ["Album", "Disc 1/1.flac", "Disc 1/2.flac", "cover.png", "live.flac", "single.txt"]);
-        c.handle(Event::Run(Action::Expand, Some(0)), &ui);
-        assert_eq!(names(&c), ["Album", "single.txt"]);
-        assert_eq!(c.current.as_ref().unwrap().rows[0].cell(2), "12.7 KiB / 19.5 KiB");
-    }
-    c.handle(Event::Run(Action::Expand, Some(0)), &ui);
     c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(state("live.flac", 14_999))))), &ui);
-    assert_eq!(*ui.changed.borrow(), [(0, "75.0%".to_string()), (4, "50.0%".to_string())]);
+    assert_eq!(*ui.changed.borrow(), [(0, "75.0%".to_string())]);
 
-    // Files that arrive at the same time have a row each.
     c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(state("live.flac", 15_000))))), &ui);
     let screen = load(&c);
     c.present(&ui, screen);
-    assert_eq!(names(&c)[4..], ["early.flac", "live.flac", "single.txt"]);
-    let cells = |c: &Controller, i: usize| c.current.as_ref().unwrap().rows[i].cells.clone();
-    assert_eq!((cells(&c, 4)[2].as_str(), cells(&c, 4)[PROGRESS].as_str()), ("100 B / 400 B", "25.0%"));
+    assert_eq!(names(&c), ["Album", "single.txt"]);
     ui.changed.take();
     let mut next = state("live.flac", 16_000);
     next.folder.as_mut().unwrap().beside[0].1 = 200;
     c.handle(Event::Progress(7, Arc::new(Mutex::new(Some(next)))), &ui);
-    assert_eq!(*ui.changed.borrow(), [(0, "80.0%".to_string()), (4, "50.0%".to_string()), (5, "50.0%".to_string())]);
+    assert_eq!(*ui.changed.borrow(), [(0, "80.0%".to_string())]);
     drop(events);
 }
 
@@ -1294,7 +1307,8 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
     submit(&mut c, Page::Create, &["", &keys(None, None)]);
     submit(&mut c, Page::Create, &["Deals", &keys(Some("peering:00"), None)]);
     submit(&mut c, Page::Follow, &["not an invite", "false"]);
-    assert_eq!((ui.alerts.take(), ui.draws.get(), c.active.len()), (3, draws, 0));
+    assert_eq!((ui.alerts.take(), ui.draws.get(), c.active.len()), (2, draws, 0));
+    assert!(c.status.starts_with("Could not follow index"));
     let both = keys(Some(""), Some(""));
     let good = ["Deals", both.as_str()];
     submit(&mut c, Page::Create, &good);
@@ -1313,6 +1327,7 @@ fn private_indexes_are_created_shared_and_shown_as_such() {
     assert_eq!((own.len(), own[0].peered, own[0].encrypted), (1, true, true));
     let id = own[0].id.clone();
     let published = c.node.publish(&id, "key", None).unwrap();
+    assert_eq!(follow_warning(&c.node.invite(&id, true).unwrap()), "");
     for key in c.node.all_keys().unwrap() {
         assert_eq!(key.index_refs, [("Deals".to_owned(), Some(published.index_id.clone()))]);
     }
@@ -1534,6 +1549,7 @@ fn file_menu_opens_links_and_downloads_a_current_entry_once() {
     assert_eq!(ui.alerts.get(), 5);
     assert!(c.active.is_empty());
     // Cancelling the bridge prompt leaves BitTorrent disabled.
+    c.node.set_extension(nova_core::BITTORRENT, false).unwrap();
     ui.answers.borrow_mut().push_back(form(&["magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"]));
     ui.answers.borrow_mut().push_back(None);
     c.handle(Event::OpenLink, &ui);
@@ -1775,7 +1791,7 @@ fn a_selected_folder_lists_its_files_and_downloads_the_checked_ones() {
     answer(&mut c);
     assert_eq!(
         c.current.as_ref().unwrap().adding,
-        [Action::AddFiles, Action::AddFolder, Action::AddIndex, Action::CreateTorrent]
+        [Action::AddFiles, Action::AddFolder, Action::AddIndex, Action::Import, Action::CreateTorrent]
     );
     *ui.picked.borrow_mut() = vec![album.clone()];
     ui.answers.borrow_mut().push_back(Some(vec![r#"{"artist":"Kelvin"}"#.into()]));
@@ -1979,15 +1995,10 @@ fn listed_indexes_are_followed_from_their_row_and_turn_green() {
         let screen = Screen::load(&c.node, location, cache).unwrap();
         c.handle(Event::Loaded(generation, Ok(Box::new(screen))), &ui);
     };
-    // A link to an index that is not in the library asks before anything is fetched.
+    // No follow or signer dialogs. TestUi rejects any unexpected prompt.
     let screen = Screen::load(&c.node, Location::default(), None).unwrap();
     c.present(&ui, Box::new(screen));
     let url = nova_core::url(&head.index_id, Some(1));
-    ui.answers.borrow_mut().push_back(None);
-    c.handle(Event::Open(url.clone()), &ui);
-    assert!(c.active.is_empty() && c.node.followed().unwrap().is_empty());
-    // The first yes is to follow it and the second to trust its signer.
-    ui.answers.borrow_mut().extend([form(&[]), form(&[])]);
     c.handle(Event::Open(url), &ui);
     settle(&mut c);
     let past = c.node.history_entries(&c.node.history_order().unwrap()).unwrap();
@@ -1996,7 +2007,17 @@ fn listed_indexes_are_followed_from_their_row_and_turn_green() {
     assert!(!transfer.actions.contains(&Action::SetLocation));
     assert_eq!(transfer.copy, head.index_id);
     assert_eq!((ui.alerts.get(), ui.answers.borrow().len(), ui.chosen.take()), (0, 0, vec![0]));
-    let page = Page::Index(head.index_id);
+    let page = Page::Index(head.index_id.clone());
+    visit(&ui, move |ui, details| {
+        for (field, expected) in [(2, head.signer), (1, head.index_id)] {
+            change(details, 0, field, Field::COPY);
+            details.press(ui, 0, Field::COPY);
+            assert_eq!(*ui.copied.borrow(), expected);
+            assert!(matches!(details.fields(0)[field], Field::Copyable(_, _, true)));
+        }
+        false
+    });
+    c.handle(Event::Run(Action::Manage, None), &ui);
     let row = |c: &Controller| {
         let screen = c.current.as_ref().unwrap();
         assert_eq!(screen.location.page, page);
@@ -2011,7 +2032,7 @@ fn listed_indexes_are_followed_from_their_row_and_turn_green() {
     let listed = row(&c).file.unwrap().file;
     let change =
         nova_core::Change { kind: nova_core::ChangeKind::Removed, id: listed.id, before: Some(listed), after: None };
-    assert_eq!(history::line(&change).index_id, Some(child.index_id));
+    assert_eq!(history::line(&change).index_id, Some(child.index_id.clone()));
     assert_eq!(c.target.page, page);
     assert_eq!((row(&c).download_state(), default_action(true, &row(&c).actions)), (None, None));
     c.handle(Event::Run(Action::Open, Some(0)), &ui);
@@ -2024,6 +2045,9 @@ fn listed_indexes_are_followed_from_their_row_and_turn_green() {
     c.handle(Event::Run(Action::Resume, Some(0)), &ui);
     settle(&mut c);
     assert_eq!(ui.alerts.get(), 0);
+    assert_eq!(c.current.as_ref().unwrap().location.page, Page::Index(child.index_id));
+    c.go(&ui, page.clone());
+    settle(&mut c);
     assert_eq!(row(&c).download_state(), Some(DownloadState::Complete));
     assert_eq!(row(&c).actions, [Action::Open, Action::CopyUrl, Action::CopyVersionUrl]);
     let listed = row(&c).page.unwrap();
@@ -2063,6 +2087,9 @@ fn a_form_with_an_error_comes_back_as_it_was_filled_in() {
     #[derive(Default)]
     struct Forms(RefCell<Vec<Vec<String>>>);
     impl Ui for Forms {
+        fn edit_columns(&self, _: Picker) -> Option<Vec<Column>> {
+            unreachable!()
+        }
         fn form(&self, _: &str, _: &str, fields: &[Field], _: &str) -> Option<Vec<String>> {
             let shown = fields.iter().map(|f| match f {
                 Field::Text(_, v) => v.to_string(),
@@ -2559,10 +2586,11 @@ fn transfer_metrics_are_separate_from_name_and_status() {
     let storing =
         Active { via: "Preservation".into(), preservation: Some((1_300, 9)), ..Default::default() }.row(2, false);
     assert_eq!((storing.cell(5), storing.cell(7), storing.cell(8)), ("", "1,300", "9"));
-    screen.arrange(&c.node, vec![(storing, None)], &HashSet::new()).unwrap();
-    assert_eq!(screen.columns[5..], ["Speed", "ETA", "Metadata entries", "File chunks"]);
-    screen.arrange(&c.node, vec![(download, None)], &HashSet::new()).unwrap();
-    assert_eq!(screen.columns[5..], ["Speed", "ETA", "", ""]);
+    screen.arrange(&c.node, vec![storing]).unwrap();
+    let extra = |s: &Screen| s.columns[5..].iter().map(|h| h.title.clone()).collect::<Vec<_>>();
+    assert_eq!(extra(&screen), ["Speed", "ETA", "Metadata entries", "File chunks"]);
+    screen.arrange(&c.node, vec![download]).unwrap();
+    assert_eq!(extra(&screen), ["Speed", "ETA"]);
 }
 
 #[test]
@@ -3087,7 +3115,9 @@ fn opening_a_torrent_queues_it_once_without_an_index_or_an_add_dialog() {
     assert_eq!(c.link.take().map(|(url, _)| url).as_deref(), Some(file));
     c.current = Some(Screen::load(&c.node, Location::default(), None).unwrap().into());
 
-    // The bridge stays off without a yes, also for a link from a website.
+    // An explicit opt-out sticks, including when a website opens a link.
+    assert!(on(&c));
+    c.node.set_extension(nova_core::BITTORRENT, false).unwrap();
     for what in [file, "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"] {
         ui.answers.borrow_mut().push_back(None);
         c.handle(Event::Open(what.into()), &ui);
@@ -3269,7 +3299,7 @@ fn create_seed_and_inspect_torrent_in_the_desktop() {
         c.present(&ui, Box::new(screen));
     };
     let drain = |c: &mut Controller| {
-        while !c.active.is_empty() || c.reading_torrent.is_some() {
+        while !c.active.is_empty() || c.reading_activity.is_some() {
             c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
         }
     };
@@ -3283,8 +3313,7 @@ fn create_seed_and_inspect_torrent_in_the_desktop() {
     c.handle(Event::Run(Action::CreateTorrent, None), &ui);
     drain(&mut c);
     assert!(output.is_file());
-    assert!(!c.node.extensions().unwrap()[0].enabled);
-    c.node.set_extension(nova_core::BITTORRENT, true).unwrap();
+    assert!(c.node.extensions().unwrap()[0].enabled);
     c.node.import_torrents(&id, &[output], &Default::default()).unwrap();
     show(&mut c);
     assert!(c.current.as_ref().unwrap().rows[0].actions.contains(&Action::SeedExisting));
@@ -3484,7 +3513,7 @@ fn cli_progress_tracks_bytes_in_index_transfers_and_folder_tree() {
         let s = Screen::load(&c.node, Location { page, ..Default::default() }, None).unwrap();
         let row = &s.rows[0];
         assert_eq!(row.cells[PROGRESS], "25.0%");
-        let mut tree = list_files(&c.node, &hit).unwrap();
+        let mut tree = list_files(&c.node, &hit, None).unwrap();
         tree.set_root(row);
         assert_eq!(tree.bar(0).unwrap().label(), "25.0%");
     }
@@ -3501,4 +3530,300 @@ fn cli_progress_tracks_bytes_in_index_transfers_and_folder_tree() {
     drop(writer);
     assert!(nova_core::live::downloads(c.node.directory()).is_empty());
     assert_eq!(Screen::load(&c.node, loc, None).unwrap().rows[0].cells[PROGRESS], "");
+}
+
+#[test]
+fn fork_index_from_followed_details_opens_a_new_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(dir.path());
+    let ui = TestUi::default();
+    c.node.generate_key("main", None).unwrap();
+    let own = c.node.create_index("Mine").unwrap().id;
+    let version = c.node.publish(&own, "main", None).unwrap();
+    c.node.follow_for_replication(&version.id, Some(&version.signer)).unwrap();
+    let screen = Screen::load(&c.node, Location { page: Page::Library, ..Default::default() }, None).unwrap();
+    c.target = screen.location.clone();
+    c.present(&ui, Box::new(screen));
+    visit(&ui, |_, s| {
+        assert!(!s.fields(0).iter().any(|f| matches!(f, Field::Buttons(b) if b.contains(&"Fork index"))));
+        false
+    });
+    c.index_details(&ui, own);
+    visit(&ui, |ui, s| {
+        assert!(s
+            .fields(0)
+            .iter()
+            .any(|f| matches!(f, Field::Buttons(b) if b.ends_with(&["Fork index",Action::Unfollow.label()]))));
+        s.press(ui, 0, "Fork index");
+        assert!(!s.done());
+        s.press(ui, 0, "Fork index");
+        assert!(s.done());
+        false
+    });
+    ui.answers.borrow_mut().extend([None, form(&["Independent"]), form(&["", ""])]);
+    c.index_details(&ui, version.index_id.clone());
+    while !c.active.is_empty() {
+        c.handle(events.recv_timeout(Duration::from_secs(20)).unwrap(), &ui);
+    }
+    assert_eq!(ui.alerts.get(), 0);
+    let draft = c.node.indexes().unwrap().into_iter().find(|i| i.name == "Independent").unwrap();
+    assert!(draft.published.is_none());
+    assert_eq!(c.target.page, Page::Index(draft.id));
+    assert_eq!(c.node.followed().unwrap()[0].index_id, version.index_id);
+}
+
+#[test]
+fn peer_tab_follows_the_selected_file_and_rejects_stale_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(&dir.path().join("owner"));
+    let ui = TestUi::default();
+    let id = c.node.create_index("Files").unwrap().id;
+    let files = ["first.txt", "second.txt"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path
+    });
+    c.node.add_files(&id, &files, &Default::default()).unwrap();
+    let loc = Location { page: Page::Index(id), ..Default::default() };
+    c.present(&ui, Box::new(Screen::load(&c.node, loc, None).unwrap()));
+    let hit = c.current.as_ref().unwrap().rows[0].file.clone().unwrap();
+    let server = c.node.serve_direct().unwrap();
+    let mut reader = Nova::open(dir.path().join("reader")).unwrap();
+    reader.set_peers(vec![(std::net::Ipv4Addr::LOCALHOST, server.port).into()]);
+    reader.download(&hit, &[], Some(&dir.path().join("out")), |_| {}).unwrap();
+    let read = || loop {
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        if matches!(event, Event::ItemActivity(..)) {
+            break event;
+        }
+    };
+    c.handle(Event::Select(Some(0)), &ui);
+    c.handle(read(), &ui);
+    let rows = || c.detail.as_ref().unwrap().borrow().fields(Tab::Peers);
+    assert!(rows().iter().any(|r| r.value.contains("↑") && r.value.contains("Nova")));
+    c.refresh_activity();
+    let stale = read();
+    c.handle(Event::Select(Some(1)), &ui);
+    c.handle(stale, &ui);
+    assert!(c.detail.as_ref().unwrap().borrow().peers.is_empty());
+    c.handle(read(), &ui);
+    assert_eq!(c.detail.as_ref().unwrap().borrow().fields(Tab::Peers)[0].value, "No active peers for this item");
+}
+
+#[test]
+fn interrupted_folder_tracks_files_finished_by_later_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, events, _queue) = setup(&dir.path().join("profile"));
+    let ui = TestUi::default();
+    let index = c.node.create_index("Music").unwrap();
+    let album = dir.path().join("Album");
+    std::fs::create_dir_all(album.join("Disc")).unwrap();
+    for (name, size) in [("Disc/a", 34), ("Disc/b", 66)] {
+        std::fs::write(album.join(name), vec![1; size]).unwrap();
+    }
+    c.node.add_files(&index.id, &[album], &Default::default()).unwrap();
+    let hit = c.node.file(&index.id, 1).unwrap();
+    let out = dir.path().join("out");
+    let item = Queued::new(&hit, &[], Some(&out));
+    let cancel = DownloadCancel::new();
+    let stopped = c.node.download_queued(
+        &item,
+        &cancel,
+        |_, pending| {
+            if pending.len() == 1 {
+                return Err("Stopped".into());
+            }
+            Ok(nova_core::Turn::new(0, cancel.clone()))
+        },
+        |_| {},
+        |_, _| {},
+    );
+    assert_eq!(stopped.unwrap_err(), "Stopped");
+    let select = |c: &mut Controller| {
+        let page = Location { page: Page::Transfers, ..Default::default() };
+        let screen = Screen::load(&c.node, page, None).unwrap();
+        let at = screen.rows.iter().position(|r| r.folder_id == Some(item.id)).unwrap();
+        c.present(&ui, Box::new(screen));
+        c.handle(Event::Select(Some(at)), &ui);
+        while c.detail.as_ref().unwrap().borrow().loading() {
+            c.handle(events.recv_timeout(Duration::from_secs(10)).unwrap(), &ui);
+        }
+        let row = &c.current.as_ref().unwrap().rows[at];
+        let detail = c.detail.as_ref().unwrap().borrow();
+        let tree = detail.tree().unwrap();
+        (row.cell(1).to_owned(), row.progress_bar().unwrap().label(), tree.bar(0).unwrap().label())
+    };
+    let check = |(status, top, files): (String, String, String), expected, percent| {
+        assert_eq!((status.as_str(), top.as_str(), files.as_str()), (expected, percent, percent));
+    };
+    check(select(&mut c), "Interrupted", "34.0%");
+    // Downloading the missing member elsewhere must not complete this folder.
+    let other = dir.path().join("other");
+    c.node.download(&hit, &["Disc/b".into()], Some(&other), |_| {}).unwrap();
+    c.folders.clear();
+    c.detail = None;
+    check(select(&mut c), "Interrupted", "34.0%");
+    c.node.download(&hit, &["Disc/b".into()], Some(&out), |_| {}).unwrap();
+    c.folders.clear();
+    c.detail = None;
+    check(select(&mut c), "Complete", "100.0%");
+    // A later copy must not hide the earlier one.
+    c.node.download(&hit, &["Disc/a".into()], Some(&other), |_| {}).unwrap();
+    c.folders.clear();
+    c.detail = None;
+    check(select(&mut c), "Complete", "100.0%");
+}
+
+#[test]
+fn empty_library_highlights_follow_and_keeps_create_in_the_sidebar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _, _) = setup(dir.path());
+    let screen = Screen::load(&c.node, Location::default(), None).unwrap();
+    assert!(screen.show_empty_state());
+    assert_eq!(screen.primary(), Some(Action::Follow));
+    assert!(!screen.buttons.contains(&Action::Create));
+    assert!(screen.catalog.navigation().iter().any(|(item, _)| item.page() == Some(&Page::Create)));
+}
+
+#[test]
+fn follow_validates_the_format_without_contacting_peers() {
+    let id = "aB09".repeat(16);
+    assert_eq!(follow_warning(""), "");
+    assert_eq!(follow_warning(&format!(" \t{id}\r\n")), "");
+    assert_eq!(follow_warning(&nova_core::url(&id, None)), "");
+    assert_eq!(follow_warning(&nova_core::version_url(&id, 1)), "");
+    assert!(follow_warning(&id[..63]).contains("64"));
+    assert!(follow_warning(&"z".repeat(64)).contains("hexadecimal"));
+    assert!(follow_warning("nova:index:123").contains("link"));
+    assert!(follow_warning("nova-invite-abc").contains("invite"));
+}
+
+#[test]
+fn edit_columns_keeps_query_order_and_layout_separate_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut c, _events, reads) = setup(&dir.path().join("profile"));
+    let ui = TestUi::default();
+    let id = c.node.create_index("Recordings").unwrap().id;
+    let other = c.node.create_index("Elsewhere").unwrap().id;
+    let file = dir.path().join("summer.txt");
+    std::fs::write(&file, "abcd").unwrap();
+    let fields = serde_json::json!({"year": 2024, "genre": "Blues"});
+    c.node.add_files(&id, std::slice::from_ref(&file), fields.as_object().unwrap()).unwrap();
+    c.node.add_files(&other, &[file], serde_json::json!({"other_field": true}).as_object().unwrap()).unwrap();
+    let page = Page::Index(id.clone());
+    let location = Location { page: page.clone(), query: "summer".into(), ..Default::default() };
+    let answer = |c: &mut Controller| {
+        let (generation, location, cache, _, _) = reads.try_iter().last().unwrap();
+        assert_eq!(location.query, "summer");
+        let screen = Screen::load(&c.node, location, cache).unwrap();
+        c.handle(Event::Loaded(generation, Ok(Box::new(screen))), &ui);
+    };
+    let show = |c: &mut Controller, loc| {
+        c.present(&ui, Box::new(Screen::load(&c.node, loc, None).unwrap()));
+    };
+    let titles =
+        |c: &Controller| c.current.as_ref().unwrap().columns.iter().map(|h| h.title.clone()).collect::<Vec<_>>();
+    show(&mut c, location.clone());
+    crate::layout::save(c.node.directory(), 269);
+    crate::layout::save_preview(c.node.directory(), 500);
+    ui.columns.replace(Some(Box::new(|mut picker| {
+        assert_eq!(picker.rows().len(), 7, "only this index's metadata");
+        assert_eq!(picker.headings[2], "Local field");
+        picker.check(1, false);
+        picker.check(2, false);
+        picker.check(3, false);
+        picker.check(5, true);
+        picker.check(6, true);
+        let at = picker.action(0, Some(6));
+        picker.action(0, at);
+        Some(picker.selected())
+    })));
+    c.handle(Event::Run(Action::EditColumns, Some(0)), &ui);
+    answer(&mut c);
+    assert_eq!(titles(&c), ["Name", "year", "Progress", "genre"]);
+    assert_eq!(c.current.as_ref().unwrap().rows[0].metrics, ["2024", "Blues"]);
+    c.handle(Event::Sort(2), &ui);
+    assert_eq!(c.target.sort.unwrap().column, PROGRESS);
+    answer(&mut c);
+    c.handle(Event::Sort(3), &ui);
+    answer(&mut c);
+    assert_eq!(c.target.sort.unwrap().column, 6);
+    ui.columns.replace(Some(Box::new(|mut picker| {
+        let at = picker.action(0, Some(3));
+        picker.action(0, at);
+        Some(picker.selected())
+    })));
+    c.handle(Event::Run(Action::EditColumns, None), &ui);
+    answer(&mut c);
+    assert_eq!(titles(&c), ["Name", "genre", "year", "Progress"]);
+    assert_eq!(c.target.sort.unwrap().column, 5, "genre remains sorted");
+    ui.columns.replace(Some(Box::new(|mut picker| {
+        picker.check(1, false);
+        Some(picker.selected())
+    })));
+    c.handle(Event::Run(Action::EditColumns, None), &ui);
+    answer(&mut c);
+    assert!(c.target.sort.is_none());
+    let saved = titles(&c);
+    ui.columns.replace(Some(Box::new(|mut picker| {
+        picker.action(2, None);
+        None
+    })));
+    c.handle(Event::Run(Action::EditColumns, None), &ui);
+    assert!(reads.try_recv().is_err(), "cancel leaves the list alone");
+    show(&mut c, Location::default());
+    assert_eq!(titles(&c), ["Name", "Index", "Size", "Source", "Progress"]);
+    let all = Picker::read(&c.node, &c.current.as_ref().unwrap().catalog, &Page::Library).unwrap();
+    assert!(all.rows().any(|r| r.cells[0] == "other_field"));
+    for other in [Page::Index(other), Page::Peers, Page::Transfers, Page::Follow, Page::Create] {
+        show(&mut c, Location { page: other, ..Default::default() });
+        if !c.target.page.files() {
+            c.handle(Event::Run(Action::EditColumns, None), &ui);
+        }
+        assert!(!titles(&c).contains(&"year".to_string()));
+    }
+    crate::layout::save(c.node.directory(), 270);
+    show(&mut c, location);
+    assert_eq!(titles(&c), saved);
+    assert_eq!(crate::layout::load_preview(c.node.directory()), 500);
+    ui.columns.replace(Some(Box::new(|mut picker| {
+        picker.action(2, None);
+        Some(picker.selected())
+    })));
+    c.handle(Event::Run(Action::EditColumns, None), &ui);
+    answer(&mut c);
+    assert_eq!(titles(&c), ["Name", "Added", "Size", "Source", "Progress"]);
+    assert!(crate::layout::columns(c.node.directory()).is_empty());
+    assert_eq!(crate::layout::load(c.node.directory()), 270);
+    assert_eq!(ui.alerts.get(), 0);
+}
+
+#[test]
+fn metadata_columns_cover_later_pages_and_fields_outside_a_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, _events, _reads) = setup(&dir.path().join("profile"));
+    let count = crate::rows::WHOLE + 20;
+    let id = many(&c.node, dir.path(), count);
+    let values = serde_json::json!({"last_only": "Here"});
+    c.node.set_fields(&id, count as u64, values.as_object().unwrap().clone()).unwrap();
+    let page = Page::Index(id.clone());
+    let filtered = Location { page: page.clone(), query: "id=1".into(), ..Default::default() };
+    let first = Screen::load(&c.node, filtered, None).unwrap();
+    assert_eq!(first.rows.len(), 1);
+    let mut picker = Picker::read(&c.node, &first.catalog, &page).unwrap();
+    picker.filter("last_only");
+    assert_eq!(picker.rows().len(), 1);
+    picker.check(0, true);
+    crate::layout::save_columns(c.node.directory(), Some(&id), picker.selected()).unwrap();
+    let location = Location { page, ..Default::default() };
+    let first = Screen::load(&c.node, location.clone(), None).unwrap();
+    assert!(first.more);
+    assert_eq!(first.rows[0].cell(5), "");
+    let whole = Screen::list(&c.node, &location, &first.catalog, 0, &|| false, &Default::default()).unwrap().unwrap();
+    assert!(whole.rows.is_long());
+    assert_eq!(whole.rows.selected_rows(&[count - 1]).unwrap()[0].cell(5), "Here");
+    let sorted = Location { sort: Some(Sort { column: 5, descending: true }), ..location };
+    let list = Screen::load(&c.node, sorted, None).unwrap();
+    assert_eq!(list.rows[0].cell(5), "Here");
+    assert_eq!(list.rows[0].file.as_ref().unwrap().file.id, count as u64);
 }

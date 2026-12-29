@@ -1,4 +1,5 @@
 //! The front end for macOS, made of AppKit's own controls.
+mod columns;
 mod create;
 mod form;
 mod history;
@@ -69,7 +70,7 @@ fn row_menu(
         all.addItem(&item);
     };
     let ends = |a: &Action| matches!(a, Action::Remove | Action::DeleteTransfer | Action::Unfollow);
-    for &action in actions.iter().filter(|a| **a != Action::Expand) {
+    for &action in actions {
         if ends(&action) {
             submenu(add);
             all.addItem(&NSMenuItem::separatorItem(main()));
@@ -105,17 +106,10 @@ fn add_button(bus: &Bus, choices: &[Action], primary: bool) -> Retained<Push> {
     button
 }
 
-fn column_widths(page: &Page) -> [f64; 9] {
-    match page {
-        Page::Transfers => [172., 120., 196., 106., 102., 92., 110., 132., 96.],
-        Page::Peers => [180., 150., 160., 84., 96., 210., 84., 84., 84.],
-        _ => [200., 164., 98., 148., 112., 84., 84., 84., 84.],
-    }
-}
-
 /// What the cells of the list show.
 #[derive(Default)]
 struct Shown {
+    columns: RefCell<Vec<crate::columns::Header>>,
     transfers_paused: Cell<bool>,
     rows: RefCell<Rows>,
     catalog: RefCell<Option<Arc<Catalog>>>,
@@ -137,6 +131,7 @@ impl Shown {
             // It takes long to read.
             return if col == 0 { Shows::text(UNREAD) } else { Shows::default() };
         };
+        let Some(col) = self.columns.borrow().get(col).map(|h| h.slot) else { return Shows::default() };
         if col == PROGRESS && self.progress.get() {
             return Shows { bar: row.progress_bar(), ..Default::default() };
         }
@@ -144,12 +139,6 @@ impl Shown {
         if col > 0 {
             cell.right = col == 2 && (self.files.get() || self.transfers.get());
             return cell;
-        }
-        if self.transfers.get() {
-            cell.leads.push(row.group.map_or(Lead::Gap(18.), |g| Lead::Arrow(g.open)));
-        }
-        if row.child {
-            cell.leads.push(Lead::Gap(24.));
         }
         if self.progress.get() {
             cell.leads.push(match row.download_state() {
@@ -246,7 +235,6 @@ struct Mac {
     empty_title: Retained<NSTextField>,
     empty_hint: Retained<NSTextField>,
     empty_actions: Retained<NSStackView>,
-    widths: Cell<[f64; 9]>,
     download_options: DownloadOptions,
     range: Retained<NSTextField>,
     peers: Retained<NSButton>,
@@ -325,8 +313,8 @@ fn connect_list(list: &Rc<Table>, bus: &Bus, shown: &Rc<Shown>, options: &Downlo
     };
     let (weak, options) = (Rc::downgrade(list), options.clone());
     let menu_list = weak.clone();
-    let [cells, tones, opens, keys, menus, seen] = [(); 6].map(|_| shown.clone());
-    let [open, press, key] = [(); 3].map(|_| run(bus));
+    let [cells, tones, opens, menus, seen] = [(); 5].map(|_| shown.clone());
+    let [open, key] = [(); 2].map(|_| run(bus));
     let [picked, menu_bus, seen_bus, headers] = [(); 4].map(|_| bus.clone());
     list.hook(move |hooks| {
         hooks.cell = Box::new(move |row, col| cells.cell(row, col));
@@ -334,40 +322,37 @@ fn connect_list(list: &Rc<Table>, bus: &Bus, shown: &Rc<Shown>, options: &Downlo
         hooks.pick = Box::new(move |row| picked.send(Event::Select(row)));
         hooks.header = Box::new(move |column| headers.send(Event::Sort(column)));
         hooks.open = Box::new(move |i| {
-            if let Some(action) = opens.row(Some(i)).and_then(|r| default_action(opens.files.get(), &r.actions)) {
+            if let Some(action) = opens.row(Some(i)).and_then(|r| r.activation(opens.files.get())) {
                 open(action, i);
             }
         });
-        // The controller opens folders.
-        hooks.press = Box::new(move |row, _| press(Action::Expand, row));
         hooks.key = Box::new(move |what, i| {
-            let open = keys.row(Some(i)).and_then(|r| r.group).map(|g| g.open);
-            let action = match what {
-                Key::Left if open == Some(true) => Action::Expand,
-                Key::Right if open == Some(false) => Action::Expand,
-                Key::Delete => Action::Remove,
-                _ => return false,
-            };
-            key(action, i);
+            if !matches!(what, Key::Delete) {
+                return false;
+            }
+            key(Action::Remove, i);
             true
         });
         hooks.menu = Box::new(move |i| {
-            let row = menus.row(Some(i))?;
+            let Some(row) = menus.row(Some(i)) else {
+                return menus.files.get().then(|| columns::menu(&menu_bus, menu("")));
+            };
             let selected = TransferSelection::native(menu_list.upgrade()?.selection());
             let actions = selected.menu(&menus.rows.borrow(), i, &row.actions);
             let catalog = menus.catalog.borrow().clone();
             let add = row.file.as_ref().zip(catalog).map_or(vec![], |(hit, c)| c.add_options(hit));
-            if actions.is_empty() && add.is_empty() {
+            if !menus.files.get() && actions.is_empty() && add.is_empty() {
                 return None;
             }
             let (bus, rows, key) = (menu_bus.clone(), menus.clone(), row.key());
-            Some(row_menu(&actions, &options.borrow(), &add, move |action| {
+            let menu = row_menu(&actions, &options.borrow(), &add, move |action| {
                 // A refresh can move or remove the row while the menu is open.
                 let at = rows.rows.borrow().position(&key);
                 if let Some(at) = at {
                     bus.send(Event::Run(action, Some(at)));
                 }
-            }))
+            });
+            Some(if menus.files.get() { columns::menu(&menu_bus, menu) } else { menu })
         });
         hooks.seen = Box::new(move |range| {
             let Some(list) = weak.upgrade() else { return };
@@ -464,10 +449,7 @@ impl Mac {
         searching.addArrangedSubview(&search);
         searching.addArrangedSubview(&advanced);
 
-        let widths = column_widths(&Page::Library);
-        let columns: Vec<_> = FILE_HEADERS.into_iter().zip(widths).collect();
-        let list = Rc::new(Table::new(&columns, Look { grow: 0, ..LIST }, Hooks::default()));
-        list.title_columns(FILE_HEADERS);
+        let list = Rc::new(Table::new(&[], Look { grow: 0, ..LIST }, Hooks::default()));
         let download_options = DownloadOptions::default();
         connect_list(&list, &bus, &shown, &download_options);
 
@@ -585,7 +567,6 @@ impl Mac {
             empty_title,
             empty_hint,
             empty_actions,
-            widths: Cell::new(widths),
             download_options,
             range,
             peers,
@@ -772,6 +753,9 @@ impl Mac {
 }
 
 impl Ui for Mac {
+    fn edit_columns(&self, picker: crate::columns::Picker) -> Option<Vec<crate::columns::Column>> {
+        columns::edit(picker)
+    }
     fn transfer_selection(&self) -> Vec<usize> {
         self.list.selection()
     }
@@ -839,13 +823,31 @@ impl Ui for Mac {
         self.shown.transfers.set(transfers);
         self.shown.progress.set(s.has_progress());
         self.shown.icons.set(s.has_icons());
-        self.shown.files.set(s.searchable());
-        let headings: [_; 9] = std::array::from_fn(|i| s.location.heading(i, s.columns[i]));
-        self.list.title_columns(headings.iter().map(String::as_str));
-        let widths = column_widths(&s.location.page);
-        if self.widths.replace(widths) != widths || previous.is_none() {
+        if self.shown.files.replace(s.searchable()) != s.searchable() {
+            let menu = s.searchable().then(|| columns::menu(&self.bus, menu("")));
+            // SAFETY: the views retain the menu and all actions run on the main thread.
+            unsafe {
+                self.body.setMenu(menu.as_deref());
+                self.empty.setMenu(menu.as_deref());
+                self.list.view.setMenu(menu.as_deref());
+                if let Some(header) = self.list.view.headerView() {
+                    header.setMenu(menu.as_deref());
+                }
+            }
+        }
+        if *self.shown.columns.borrow() != s.columns {
+            let old = self.shown.columns.replace(s.columns.clone());
+            let widths: Vec<_> = s.columns.iter().map(|h| f64::from(h.width(&s.location.page))).collect();
+            self.list.cut_columns(s.columns.len());
+            for (h, &width) in s.columns.iter().zip(&widths).skip(old.len()) {
+                self.list.add_column(&h.title, width);
+            }
             self.list.set_widths(&widths);
         }
+        let headings: Vec<_> = s.columns.iter().map(|h| s.location.heading(h.slot, &h.title)).collect();
+        self.list.title_columns(
+            headings.iter().zip(&s.columns).map(|(title, h)| (title.as_str(), h.right(&s.location.page))),
+        );
         self.list.show(s.rows.len(), selected, top);
         if transfers {
             self.list.restore_selection(&group.indices());

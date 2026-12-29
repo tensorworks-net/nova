@@ -41,6 +41,7 @@ const STALL: Duration = Duration::from_secs(15);
 const BATCH: u64 = 1024 * 1024;
 const LARGE: u64 = 16 * 1024 * 1024;
 const QUICK: Duration = Duration::from_secs(3);
+pub(super) const UNAVAILABLE: &str = "No verified copy of this piece on Nova or sampled swarm peers";
 const DAMAGED: &str = "Damaged piece";
 /// How often to look for peers again after all connections were lost.
 const RETRIES: u32 = 4;
@@ -843,7 +844,7 @@ impl Client {
                     self.found = Instant::now();
                     continue;
                 }
-                return Err("No verified copy of this piece on Nova or sampled swarm peers".into());
+                return Err(UNAVAILABLE.into());
             }
             tokio::select! {
                 Some(peer) = async {self.network.incoming.as_mut()?.next().await},

@@ -242,7 +242,7 @@ impl Pane {
         let detail = self.detail.borrow();
         let detail = detail.as_ref().filter(|_| shown).map(|d| d.borrow());
         let tab = detail.as_ref().map(|d| d.tab(self.chosen.get()));
-        let fields = matches!(tab, Some(Tab::Related | Tab::Details))
+        let fields = matches!(tab, Some(Tab::Related | Tab::Details | Tab::Peers))
             || (tab == Some(Tab::Metadata) && detail.as_ref().is_some_and(|d| !d.metadata.is_empty()));
         let tree = tab == Some(Tab::Files) && detail.as_ref().is_some_and(|d| d.loading() || d.tree().is_some());
         let mut body = RECT { top: area.top + s.px(GAP + HEADER), ..area };
@@ -373,7 +373,7 @@ impl Win {
         });
         if *pane.listed.borrow() != rows {
             let count = rows.len();
-            let same_keys = pane.tab() == Some(Tab::Details)
+            let same_keys = matches!(pane.tab(), Some(Tab::Details | Tab::Peers))
                 && pane.listed.borrow().iter().map(|r| &r.name).eq(rows.iter().map(|r| &r.name));
             pane.listed.replace(rows);
             if !same_keys {
@@ -500,7 +500,7 @@ impl Win {
 
     pub(super) unsafe fn refresh_download(&self) {
         match self.pane.tab() {
-            Some(Tab::Details) => self.update_fields(),
+            Some(Tab::Details | Tab::Peers) => self.update_fields(),
             Some(Tab::Files) => {
                 InvalidateRect(self.pane.tree, null(), 0);
             }

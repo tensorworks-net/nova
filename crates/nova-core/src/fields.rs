@@ -98,6 +98,28 @@ fn declared(config: &Config, conn: Option<&Connection>) -> Result<BTreeMap<Strin
 }
 
 impl Nova {
+    /// Actual field names by index, including untyped fields that cannot be
+    /// expressed in a query. Look up each distinct key once, without loading
+    /// the entries or their values. Lightweight indexes only have a schema.
+    pub fn local_metadata_keys(&self, scope: Option<&str>) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let mut names = BTreeMap::new();
+        for db in self.databases(scope)? {
+            if db.evaluates(SearchMode::Local) {
+                continue;
+            }
+            let keys =
+                db.open().and_then(|conn| distinct(&conn, "key) FROM file_fields WHERE 1", None, i64::MAX as usize));
+            match keys {
+                Ok(keys) => {
+                    names.insert(db.id, keys);
+                }
+                Err(e) if scope.is_some() => return Err(e),
+                Err(_) => continue, // Other readable indexes are still useful.
+            }
+        }
+        Ok(names)
+    }
+
     /// The fields of an index, or of all of them. Properties with the same meaning are one field there,
     /// whatever each publisher calls them.
     pub fn search_fields(&self, scope: Option<&str>) -> Result<Vec<SearchField>, String> {

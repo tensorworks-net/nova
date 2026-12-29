@@ -396,3 +396,29 @@ fn hostile_torrent_paths_stay_inside_the_download_folder() {
     let member = FolderFile { file: None, path: "a\\..\\..\\b.exe".into(), root: None, size: 1, plain: None };
     assert_eq!(FileEntry::default().member(&member).name, member.path);
 }
+
+#[test]
+fn fork_torrent_folder_can_publish_offline_without_the_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join("tiny.torrent");
+    let files = [("a", body(1, 300)), ("b", body(2, 500))];
+    fs::write(&path, torrent("Tiny", &files, 65536, false)).unwrap();
+    let owner = Nova::open(dir.join("owner")).unwrap();
+    owner.set_extension(BITTORRENT, true).unwrap();
+    owner.generate_key("owner", None).unwrap();
+    let id = owner.create_index("Tiny").unwrap().id;
+    owner.import_torrents(&id, &[path], &Map::new()).unwrap();
+    let v = owner.publish(&id, "owner", None).unwrap();
+    let server = owner.serve_direct().unwrap();
+    let mut reader = Nova::open(dir.join("reader")).unwrap();
+    reader.set_peers(vec![local(server.port)]);
+    reader.fetch_light(&v.id, Some(&v.signer)).unwrap();
+    let copy = reader.fork_index(&v.index_id, "Mine", crate::KeyLock::Keystore).unwrap();
+    reader.set_peers(vec![]);
+    drop(server);
+    let hit = reader.file(&copy.id, 1).unwrap();
+    assert_eq!(reader.folder_files(&hit).unwrap().len(), 2);
+    let signer = reader.keys().unwrap().remove(0);
+    assert_eq!(reader.publish(&copy.id, &signer.name, None).unwrap().count, 1);
+}

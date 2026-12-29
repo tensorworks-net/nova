@@ -12,9 +12,10 @@ to start.
 
 1. Get the index ID or a Nova URL from the publisher. For a private collection,
    ask for an invite with the keys you need.
-2. Choose **Follow index** and paste the ID, URL or invite. Check a new
-   publisher's signing key with them through a separate trusted channel.
-3. Open the index and search for a file. Use **All files** to search across
+2. Choose **Follow index** and paste the ID, URL or invite. Nova opens the
+   index directly. In **Index details**, you can copy the **Index ID** and
+   **Founding key** to verify them with the publisher through a trusted channel.
+3. Search for a file. Use **All files** to search across
    indexes. Select a result to see its metadata and related records.
 4. Choose **Preview** to inspect a file or **Download** to keep a copy.
 
@@ -28,6 +29,22 @@ nova-cli search 'dct:creator=urn:team:delta'
 
 The example query finds records that name the Delta survey team as creator.
 Use a creator ID from your own collection to try it.
+
+## Choose file columns
+
+Right-click a file, a column heading or empty space in the list and choose
+**Edit columns**. Check the columns you want to see. Select a checked row
+and use **Move up** or **Move down** to change its position from left to
+right. Choose **Apply** to save, or **Restore defaults** and then **Apply**
+to return to the original columns.
+
+Each index has its own layout. Its list includes the properties in its
+[vocabulary](semantics.md) and local metadata fields. **All files** has a
+separate layout that draws from all your indexes. Search by label, property
+or index name. If one index calls `dct:creator` “Artist” and another calls
+it “Author”, both appear in the **Creator** column. Files without a value
+have a blank cell. These choices stay in your profile and leave the
+published indexes unchanged.
 
 ## Publish a collection
 

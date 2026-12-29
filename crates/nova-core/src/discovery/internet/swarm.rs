@@ -625,6 +625,7 @@ async fn nova_upnp_maps_public_listeners_without_bittorrent() {
     let (gateway, events) = crate::router::tests::router();
     let tmp = tempfile::tempdir().unwrap();
     let mut node = Nova::open(tmp.path()).unwrap();
+    node.set_extension(crate::BITTORRENT, false).unwrap();
     assert!(node.extensions().unwrap().iter().all(|bridge| !bridge.enabled));
     let config = DiscoveryConfig {
         no_lan: true,

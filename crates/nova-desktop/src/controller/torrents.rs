@@ -101,23 +101,60 @@ fn activity(status: nova_core::TorrentStatus) -> Vec<metadata::Shown> {
     rows
 }
 
+fn peer_rows(peers: Vec<nova_core::Peer>) -> Vec<metadata::Shown> {
+    peers
+        .into_iter()
+        .map(|peer| {
+            let identity = if peer.bridge.is_some() {
+                peer.id.clone()
+            } else {
+                format!("Nova · {}…", peer.id.chars().take(16).collect::<String>())
+            };
+            let client = if peer.client == "Unknown" || peer.client == "Nova" {
+                String::new()
+            } else {
+                format!(" · {}", peer.client)
+            };
+            let name = if peer.addr.is_empty() { "Direct peer".into() } else { peer.addr };
+            metadata::Shown::field(
+                name,
+                format!(
+                    "↓ {}/s    ↑ {}/s    ·    {identity}{client}",
+                    size(peer.download_rate),
+                    size(peer.upload_rate)
+                ),
+            )
+        })
+        .collect()
+}
+
 impl Controller {
-    pub(super) fn refresh_torrent(&mut self) {
-        let Some(shared) = &self.detail else { return };
+    pub(super) fn refresh_activity(&mut self) {
+        let Some(shared) = &self.detail else {
+            self.peer_scope = None;
+            return;
+        };
         let detail = shared.borrow();
-        let Some(hit) = detail.hit.as_ref().filter(|h| crate::view::torrent_kind(&h.file).is_some()) else { return };
-        if self.reading_torrent == Some(detail.id) {
+        let Some(hit) = detail.hit.as_ref().filter(|h| h.file.index().is_none()) else { return };
+        if self.reading_activity == Some(detail.id) || detail.loading() {
             return;
         }
         let (id, hit, node, bus) = (detail.id, hit.clone(), self.node.clone(), self.bus.clone());
-        self.reading_torrent = Some(id);
+        let scope = self.peer_scope.as_ref().filter(|(key, _)| *key == id).map(|(_, s)| s.clone());
+        let members = detail.tree().map(|tree| tree.files.clone()).unwrap_or_default();
+        self.reading_activity = Some(id);
         std::thread::spawn(move || {
+            let scope = scope.unwrap_or_else(|| Arc::new(node.peer_scope(&hit, &members)));
+            let peers = match node.item_peers(&scope) {
+                Ok(peers) => peer_rows(peers),
+                Err(e) => vec![metadata::Shown::field("Peers", e)],
+            };
             let rows = match node.torrent_status(&hit) {
                 Ok(Some(status)) => activity(status),
                 Ok(None) => vec![],
                 Err(e) => vec![metadata::Shown::field("BitTorrent", e)],
             };
-            bus.send(Event::TorrentActivity(id, rows));
+            bus.send(Event::ItemActivity(id, scope, rows, peers));
         });
     }
 

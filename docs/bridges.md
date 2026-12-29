@@ -6,7 +6,7 @@ peers for an exact hash or fetch a specific file from another source.
 Bridges have no external keyword search, directory browser, crawler or
 general client command interface.
 
-Every bridge starts disabled. Enable only the sources you want in
+BitTorrent starts enabled. All other bridges start disabled. Choose sources in
 **Settings > Bridges** or with `nova-cli bridge ID on`. Run `nova-cli settings`
 for IDs and `nova-cli bridge ID off` to disable one. **Settings > Peers >
 Private peers only** pauses all bridges without clearing your selections.
@@ -68,11 +68,10 @@ removing a binding or proxy.
 
 ## BitTorrent
 
-Enable the BitTorrent bridge and choose **Import torrents** to add a
+Choose **Import torrents** to add a
 torrent's file list to an index. You can also import from the command line.
 
 ```sh
-nova-cli bridge bittorrent on
 nova-cli import INDEX survey.torrent
 ```
 

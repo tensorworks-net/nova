@@ -204,6 +204,7 @@ impl Nova {
         let cancel = DownloadCancel::new();
         let (root, tmp) = self.fetch_exact(
             &Locator::parse(uri)?,
+            expected,
             size,
             &self.files.publication_dir().map_err(err)?,
             &cancel,
@@ -241,7 +242,9 @@ impl Nova {
             }
             let label = extensions::info(locator.id()).ok_or("Unknown bridge")?.name;
             progress(label, 0);
-            match self.fetch_exact(&locator, file.size, party.destination, cancel, &mut |n| progress(label, n)) {
+            match self
+                .fetch_exact(&locator, Some(root), file.size, party.destination, cancel, &mut |n| progress(label, n))
+            {
                 Ok((hash, tmp)) if hash == root => {
                     self.files.verify(tmp.path(), Some(&root), Some(cancel)).map_err(err)?;
                     return tmp.into_temp_path().keep().map_err(err);
@@ -257,6 +260,7 @@ impl Nova {
     fn fetch_exact(
         &self,
         locator: &Locator<'_>,
+        root: Option<Hash>,
         size: u64,
         dir: &std::path::Path,
         cancel: &DownloadCancel,
@@ -277,7 +281,7 @@ impl Nova {
         let mut address = None;
         let mut input = transport::open(locator, size, &check, &route, &mut address)?;
         let limits = crate::throttle::Limits::of(self.directory());
-        let peer = address.map(|addr| limits.traffic.bridge(locator.id(), addr));
+        let peer = address.map(|addr| limits.traffic.bridge(locator.id(), addr, root));
         let mut sum = blake3::Hasher::new();
         let mut done = 0;
         let mut next_check = 1 << 20;

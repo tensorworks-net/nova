@@ -1,5 +1,6 @@
 mod selection;
 mod sort;
+use crate::columns::{FileLists, Header};
 use crate::graph::Chart;
 use crate::history::{count, date, number};
 use crate::preview;
@@ -34,6 +35,18 @@ pub enum Page {
 }
 
 impl Page {
+    pub fn files(&self) -> bool {
+        matches!(self, Self::Library | Self::Index(_))
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        if let Self::Index(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
     pub fn show_empty_state(&self, rows_empty: bool) -> bool {
         rows_empty && *self != Self::Peers
     }
@@ -92,10 +105,9 @@ pub enum Action {
     /// Fill in a search field by field.
     AdvancedSearch,
     SearchDetails,
+    EditColumns,
     Fields,
     Settings,
-    /// Open or close a folder in the list.
-    Expand,
     /// Opens a menu of the actions below.
     Add,
     AddFiles,
@@ -165,9 +177,9 @@ impl Action {
             PeerSearch => "Peer search",
             AdvancedSearch => "Advanced search",
             SearchDetails => "Search details",
+            EditColumns => "Edit columns",
             Fields => "Edit metadata",
             Settings => "Settings",
-            Expand => "Show files",
             Add => "Add",
             AddFiles => "Add files",
             AddFolder => "Add folder",
@@ -214,11 +226,14 @@ fn is_published_as(index: &IndexSummary, index_id: &str) -> bool {
 pub struct Catalog {
     pub own: Vec<IndexSummary>,
     pub followed: Vec<KnownIndex>,
+    pub columns: FileLists,
     pub keys: Vec<KeyInfo>,
     pub extensions: Vec<ExtensionState>,
     pub other_locations: Vec<DownloadLocation>,
     /// Indexes that need a key.
     pub locked: HashSet<String>,
+    /// Storage-only copies have no readable entries or vocabulary.
+    pub unreadable: HashSet<String>,
     /// Peering and encryption keys that can be read, without their secrets.
     pub secrets: Vec<StoredKey>,
     /// Whether a preview was added that shows whole folders.
@@ -229,13 +244,27 @@ impl Catalog {
     pub fn read(node: &Nova) -> Result<Self, String> {
         let (own, followed) = (node.indexes()?, node.followed()?);
         let ids = own.iter().map(|i| &i.id).chain(followed.iter().map(|i| &i.index_id));
-        let locked = ids.filter(|id| node.index_access(id).is_ok_and(|a| a.peered || a.encrypted)).cloned().collect();
+        let mut locked = HashSet::new();
+        let mut unreadable = HashSet::new();
+        for id in ids.clone() {
+            if let Ok(access) = node.index_access(id) {
+                if access.peered || access.encrypted {
+                    locked.insert(id.clone());
+                }
+                if !access.readable {
+                    unreadable.insert(id.clone());
+                }
+            }
+        }
+        let columns = FileLists::read(node, ids.map(String::as_str), &unreadable);
         let mut secrets = node.all_keys()?;
         secrets.retain(|k| k.kind != KeyKind::Signing && k.readable);
         Ok(Self {
             own,
             followed,
+            columns,
             locked,
+            unreadable,
             secrets,
             folder_previews: preview::Library::load(node.directory()).shows_folders(),
             keys: node.keys()?,
@@ -396,16 +425,7 @@ pub enum Kind {
     Peer,
 }
 
-/// The files of a folder in the list.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Group {
-    pub id: i64,
-    pub open: bool,
-}
-
 pub const PROGRESS: usize = 4;
-pub type Headers = [&'static str; 9];
-pub const FILE_HEADERS: Headers = ["Name", "Index", "Size", "Source", "Progress", "", "", "", ""];
 
 /// Transfer progress in tenths of a percent. Round once, before sorting or drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -482,7 +502,7 @@ impl NetworkStatus {
 #[derive(Clone, Default)]
 pub struct Row {
     pub cells: [String; 5],
-    /// Additional cells for transfers and peers, in header order.
+    /// Additional cells for transfers, peers, or selected metadata fields.
     pub metrics: Vec<String>,
     /// Transfer values before rounding and formatting.
     pub amount: u64,
@@ -493,9 +513,7 @@ pub struct Row {
     pub history_id: Option<i64>,
     pub external: Option<nova_core::live::Snapshot>,
     pub kind: Kind,
-    pub group: Option<Group>,
-    /// Belongs to the folder above it.
-    pub child: bool,
+    pub folder_id: Option<i64>,
     pub details: String,
     pub copy: String,
     pub actions: Vec<Action>,
@@ -542,7 +560,7 @@ impl Tone {
 /// What a row stands for. A menu opened on it can outlive the list it was in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowKey {
-    Job(u64, Option<String>),
+    Job(u64),
     Folder(i64),
     History(i64),
     Entry(String, i64),
@@ -556,6 +574,10 @@ pub fn find_again(old: &Rows, selected: Option<usize>, new: &Rows) -> Option<usi
 }
 
 impl Row {
+    pub fn activation(&self, files: bool) -> Option<Action> {
+        default_action(files, &self.actions).filter(|_| self.folder_id.is_none())
+    }
+
     pub fn cell(&self, i: usize) -> &str {
         if i < self.cells.len() {
             &self.cells[i]
@@ -570,8 +592,7 @@ impl Row {
             && self.cells == other.cells
             && self.metrics == other.metrics
             && self.kind == other.kind
-            && self.child == other.child
-            && self.group == other.group
+            && self.folder_id == other.folder_id
             && self.actions == other.actions
             && self.job == other.job
             && self.held == other.held
@@ -633,14 +654,20 @@ impl Row {
 
     /// The actions with a button beside the pane's tabs. Download has its own above the list.
     pub fn bar(&self) -> impl Iterator<Item = Action> + '_ {
-        self.actions.iter().copied().filter(|a| {
+        // Only entries in My Indexes offer Fields. Keep their file and folder
+        // actions in the row menu, including while a download is running.
+        let menu_only = matches!(self.kind, Kind::File | Kind::Folder) && self.actions.contains(&Action::Fields);
+        self.actions.iter().copied().filter(move |a| {
+            // Transfer rows keep Open folder in the context menu.
+            if menu_only || (*a == Action::Reveal && self.file.is_none()) {
+                return false;
+            }
             if self.job.is_some() {
                 return matches!(a, Action::Pause | Action::Resume | Action::Cancel | Action::Reveal);
             }
             !matches!(
                 a,
-                Action::Expand
-                    | Action::Download
+                Action::Download
                     | Action::CopyUrl
                     | Action::CopyVersionUrl
                     | Action::SetLocation
@@ -650,10 +677,10 @@ impl Row {
     }
 
     pub fn key(&self) -> RowKey {
-        match (&self.file, self.job, &self.group) {
+        match (&self.file, self.job, self.folder_id) {
             (Some(hit), ..) => RowKey::Entry(hit.index_id.clone(), hit.file.id as i64),
-            (_, Some(job), _) => RowKey::Job(job, self.child.then(|| self.cells[0].clone())),
-            (.., Some(group)) => RowKey::Folder(group.id),
+            (_, Some(job), _) => RowKey::Job(job),
+            (.., Some(group)) => RowKey::Folder(group),
             _ if self.kind == Kind::Peer => RowKey::Other(format!("{} {}", self.cells[0], self.copy)),
             _ => self.history_id.map(RowKey::History).unwrap_or_else(|| RowKey::Other(self.details.clone())),
         }
@@ -745,12 +772,12 @@ fn file_actions(hit: &Hit, own: bool, downloading: bool, saved: bool, published:
     actions
 }
 
-/// What a double click does. Folders in Transfers open in the list. Files open where they were saved and never start a download.
+/// What a double click does. Files open where they were saved and never start a download.
 /// Indexes open once they are in the library.
 pub fn default_action(files: bool, actions: &[Action]) -> Option<Action> {
     actions.iter().copied().find(|&a| {
         !matches!(a, Action::CopyUrl | Action::CopyVersionUrl | Action::SetLocation | Action::DeleteTransfer)
-            && (!files || matches!(a, Action::Expand | Action::Reveal | Action::Open))
+            && (!files || matches!(a, Action::Reveal | Action::Open))
     })
 }
 
@@ -785,7 +812,7 @@ pub struct Screen {
     pub title: String,
     pub subtitle: String,
     pub buttons: Vec<Action>,
-    pub columns: Headers,
+    pub columns: Vec<Header>,
     pub rows: Rows,
     /// Finished transfers, in order.
     pub past: Vec<Past>,
@@ -963,7 +990,19 @@ fn file_source(f: &nova_core::FileEntry, cat: &Catalog) -> String {
 
 /// The rows of these entries. One that is gone is blank.
 pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Option<Hit>>) -> Vec<Arc<Row>> {
+    let metadata = cat.columns.get(scope).cells(node, &hits);
+    build_file_rows(node, cat, scope, hits, metadata)
+}
+
+fn build_file_rows(
+    node: &Nova,
+    cat: &Catalog,
+    scope: Option<&str>,
+    hits: Vec<Option<Hit>>,
+    metadata: Vec<Vec<String>>,
+) -> Vec<Arc<Row>> {
     let own = scope.and_then(|id| cat.own(id));
+    let mut metadata = metadata.into_iter();
     let known: Vec<_> = hits.iter().flatten().cloned().collect();
     let saved = node.download_paths(&known).unwrap_or_else(|error| {
         eprintln!("Download locations: {error}");
@@ -993,12 +1032,14 @@ pub fn file_rows(node: &Nova, cat: &Catalog, scope: Option<&str>, hits: Vec<Opti
     let external = external_rows(node.directory());
     let mut saved = saved.into_iter();
     let row = |hit: Option<Hit>| {
+        let metrics = metadata.next().unwrap_or_default();
         let Some(hit) = hit else { return Row::default() };
         let (id, added) = (hit.file.id, hit.file.added_at);
         let live = external.iter().find(|r| r.observes(&hit));
         let mut row = file_row(hit, own.is_some(), cat, saved.next().flatten());
+        row.metrics = metrics;
         if let Some(past) = past.next().flatten() {
-            let past = past_row(past, Slot::Folder(0, false));
+            let past = past_row(past, Slot::Folder(0));
             if row.kind == Kind::Folder
                 && row.saved.is_none()
                 && past.amount > 0
@@ -1067,9 +1108,6 @@ pub fn external_rows(dir: &std::path::Path) -> Vec<Row> {
         })
         .collect()
 }
-
-/// How many files of a running folder Transfers lists.
-const BESIDE: usize = 100;
 
 #[derive(Clone, Default)]
 pub struct Active {
@@ -1148,40 +1186,10 @@ impl Active {
             chart,
             facts,
             entry: self.entry.as_ref().map(|(hit, _)| hit.clone()),
+            folder_id: self.folder.as_ref().map(|f| f.id),
             job: Some(job),
             ..Default::default()
         }
-    }
-
-    /// The files that a folder download is at, by name.
-    pub fn at(&self) -> Vec<&str> {
-        let Some(folder) = &self.folder else { return vec![] };
-        let beside = folder.beside.iter().take(BESIDE).map(|(path, ..)| path.as_str());
-        let mut files: Vec<_> = beside.chain([folder.file.as_str()]).filter(|path| !path.is_empty()).collect();
-        files.sort_unstable();
-        files
-    }
-
-    pub fn child(&self, file: &str, job: u64, download: bool) -> Option<Row> {
-        let folder = self.folder.as_ref()?;
-        let mut alone = Self {
-            name: file.into(),
-            status: self.status.clone(),
-            via: self.via.clone(),
-            entry: self.entry.clone(),
-            kind: Kind::File,
-            ..Default::default()
-        };
-        if file == folder.file {
-            (alone.speed, alone.chart) = (self.speed.clone(), self.chart.clone());
-            (alone.amount, alone.total, alone.percent) = (self.amount, self.total, self.percent);
-        } else {
-            let (_, done, total) = folder.beside.iter().find(|(path, ..)| path == file)?;
-            (alone.amount, alone.total, alone.percent) = (*done, Some(*total), Some(Percent::of(*done, *total)));
-        }
-        let mut child = Row { child: true, ..alone.row(job, download) };
-        child.actions.retain(|a| !matches!(a, Action::SetLocation | Action::DeleteTransfer));
-        Some(child)
     }
 }
 
@@ -1203,16 +1211,16 @@ pub fn past_row(past: Result<Transfer, PastFolder>, slot: Slot) -> Row {
     match past {
         Ok(transfer) => {
             let mut row = transfer_row(transfer);
-            if let Slot::File(id) | Slot::Member(id) = slot {
+            if let Slot::File(id) = slot {
                 row.history_id = Some(id);
             }
             row
         }
-        Err(folder) => folder_row(folder, matches!(slot, Slot::Folder(_, true))),
+        Err(folder) => folder_row(folder),
     }
 }
 
-fn folder_row(past: PastFolder, open: bool) -> Row {
+fn folder_row(past: PastFolder) -> Row {
     let PastFolder { folder, done, failed, cancelled, via, finished, entry } = past;
     let status = if cancelled {
         "Cancelled".into()
@@ -1235,10 +1243,10 @@ fn folder_row(past: PastFolder, open: bool) -> Row {
         copy: path,
         facts,
         entry,
-        actions: vec![Action::Expand, Action::Reveal, Action::SetLocation, Action::DeleteTransfer],
+        actions: vec![Action::Reveal, Action::SetLocation, Action::DeleteTransfer],
         chart: whole_chart(folder.id, folder.size, done),
         saved: Some(folder.path),
-        group: Some(Group { id: folder.id, open }),
+        folder_id: Some(folder.id),
         ..Default::default()
     }
 }
@@ -1290,7 +1298,6 @@ fn transfer_row(t: Transfer) -> Row {
         amount: done,
         total: Some(t.size),
         kind: if index { Kind::Index } else { Kind::File },
-        child: t.folder.is_some(),
         details: transfer_details(&t.name, &facts),
         copy,
         facts,
@@ -1348,7 +1355,7 @@ impl Screen {
     }
 
     pub fn searchable(&self) -> bool {
-        matches!(self.location.page, Page::Library | Page::Index(_))
+        self.location.page.files()
     }
 
     pub fn range(&self) -> String {
@@ -1376,7 +1383,7 @@ impl Screen {
             return Ok(None);
         };
         if let Some(sort) = location.sort {
-            sort.files(&mut list, node, catalog, scope.is_none(), live, stop)?;
+            sort.files(&mut list, node, catalog, scope.as_deref(), live, stop)?;
             if stop() {
                 return Ok(None);
             }
@@ -1387,22 +1394,14 @@ impl Screen {
         Ok(Some(All { rows: Rows::of(feed, at)?, more: false, capped, warnings, coverage }))
     }
 
-    /// Put running work above the finished transfers, and the files of open folders below them.
-    pub fn arrange(
-        &mut self,
-        node: &Arc<Nova>,
-        mut active: Vec<crate::rows::Running>,
-        open: &HashSet<i64>,
-    ) -> Result<(), String> {
-        self.columns = ["Name", "Status", "Downloaded", "Source", "Progress", "Speed", "ETA", "", ""];
-        if active.iter().any(|(row, _)| row.cells[3] == "Preservation") {
-            self.columns[7..].copy_from_slice(&["Metadata entries", "File chunks"]);
-        }
-        active.extend(external_rows(node.directory()).into_iter().map(|row| {
-            let folder = row.external.as_ref().and_then(|p| p.folder.as_ref()).map(|f| (f.id, vec![]));
-            (row, folder)
-        }));
-        let (mut slots, running) = transfer_slots(node, &self.past, active, open)?;
+    /// Put running work above the finished transfers.
+    pub fn arrange(&mut self, node: &Arc<Nova>, mut active: Vec<Row>) -> Result<(), String> {
+        let titles =
+            ["Name", "Status", "Downloaded", "Source", "Progress", "Speed", "ETA", "Metadata entries", "File chunks"];
+        let count = if active.iter().any(|row| row.cells[3] == "Preservation") { 9 } else { 7 };
+        self.columns = Header::fixed(&titles[..count]);
+        active.extend(external_rows(node.directory()));
+        let (mut slots, running) = transfer_slots(&self.past, active);
         if let Some(sort) = self.location.sort {
             sort.transfers(&mut slots, &running, &self.history_keys);
         }
@@ -1451,7 +1450,7 @@ impl Screen {
             title: String::new(),
             subtitle: String::new(),
             buttons: vec![],
-            columns: FILE_HEADERS,
+            columns: vec![],
             rows: Rows::default(),
             past: vec![],
             history_keys: Default::default(),
@@ -1465,7 +1464,8 @@ impl Screen {
         };
         match location.page {
             Page::Library | Page::Index(_) => {
-                let scope = if let Page::Index(ref id) = location.page { Some(id.as_str()) } else { None };
+                let scope = location.page.scope();
+                s.columns = cat.columns.get(scope).headers.clone();
                 s.buttons.push(Download);
                 if let Some(id) = scope {
                     s.config = Some(node.index_config(id)?);
@@ -1552,10 +1552,7 @@ impl Screen {
                         s.buttons.push(PeerSearch)
                     }
                     s.empty = if cat.own.is_empty() && cat.followed.is_empty() {
-                        (
-                            "Start your library",
-                            "Create an index to share files or follow one with an index ID, URL or invite.",
-                        )
+                        ("Start your library", "Follow an index with an index ID, URL or invite.")
                     } else {
                         ("Your library is empty", "Choose an index in the sidebar to add files.")
                     };
@@ -1608,11 +1605,7 @@ impl Screen {
                 (s.rows, s.more, s.capped) = (list.rows, list.more, list.capped);
                 if scope.is_none() && s.rows.is_empty() && location.is_whole() {
                     // The page of an empty library offers how to start one.
-                    s.buttons.splice(..1, [Create, Follow]);
-                }
-                if scope.is_some() {
-                    // Every row would name the same index.
-                    s.columns[1] = "Added";
+                    s.buttons[0] = Follow;
                 }
             }
             Page::Peers => {
@@ -1626,7 +1619,7 @@ impl Screen {
                         format!("~{} recently active, including this device", count.active)
                     };
                 }
-                s.columns = ["Address", "Client", "Peer ID", "Ping", "Last seen", "Speed", "", "", ""];
+                s.columns = Header::fixed(&["Address", "Client", "Peer ID", "Ping", "Last seen", "Speed"]);
                 let other = node.other_libp2p_peers();
                 if other > 0 {
                     let noun = if other == 1 { "peer" } else { "peers" };
@@ -1691,7 +1684,7 @@ impl Screen {
                         return Ok(None);
                     }
                 }
-                s.arrange(node, vec![], &HashSet::new())?;
+                s.arrange(node, vec![])?;
             }
         }
         Ok(Some(s))

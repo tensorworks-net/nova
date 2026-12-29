@@ -500,6 +500,7 @@ mod tests {
         let file = dir.path().join("sample.torrent");
         std::fs::write(&file, bencode::tests::sample_torrent()).unwrap();
         let torrent = node.read_torrent(&file).unwrap();
+        node.set_extension(BITTORRENT, false).unwrap();
         assert!(node.add_torrent(&id, &torrent).unwrap_err().contains("BitTorrent bridge"));
         node.set_extension(BITTORRENT, true).unwrap();
         let (hit, new) = node.add_torrent(&id, &torrent).unwrap();

@@ -187,6 +187,7 @@ pub(crate) struct Lanes<'a> {
 
 struct Running<'a> {
     lanes: &'a Lanes<'a>,
+    wait_for_peers: bool,
     stop: DownloadCancel,
     board: Mutex<Board>,
     changed: Condvar,
@@ -194,11 +195,21 @@ struct Running<'a> {
 
 impl Lanes<'_> {
     /// Pass on every range from `start` in order.
-    pub fn run(&self, start: u64, mut save: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    pub fn run(
+        &self,
+        start: u64,
+        wait_for_peers: bool,
+        mut save: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let ranges = (self.size - start).div_ceil(RANGE_BYTES) as usize;
         let board = Board { next: start, saved: start, lanes: 2, ..Default::default() };
-        let run =
-            Running { lanes: self, stop: self.cancel.child_token(), board: board.into(), changed: Condvar::new() };
+        let run = Running {
+            lanes: self,
+            wait_for_peers,
+            stop: self.cancel.child_token(),
+            board: board.into(),
+            changed: Condvar::new(),
+        };
         std::thread::scope(|scope| {
             // A single range may need a second try.
             for lane in 0..MOST.min(ranges + 1).min(ranges * MOST) {
@@ -400,6 +411,13 @@ impl Running<'_> {
             (true, false) => DOUBT,
             (true, true) => PATIENCE,
         };
+        // Interactive transfers keep the verified ranges in the bounded window.
+        // Retry the holes with fresh peers, without restarting the whole file.
+        if self.wait_for_peers && !self.stop.is_cancelled() {
+            board.again.insert(offset, now + Duration::from_secs(1 << failures.min(4)));
+            board.refreshed = None;
+            return;
+        }
         if now - since >= patience && (patience.is_zero() || failures + 1 >= DOUBTS) {
             board.failed = Some(if self.stop.is_cancelled() { DOWNLOAD_CANCELLED.into() } else { error });
             return;

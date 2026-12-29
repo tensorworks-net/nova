@@ -27,9 +27,7 @@ pub enum Slot {
     /// Work that is not in the history yet, by its place in `running`.
     Running(u32),
     File(i64),
-    /// Whether its files follow.
-    Folder(i64, bool),
-    Member(i64),
+    Folder(i64),
 }
 
 impl paging::Feed for Feed {
@@ -53,8 +51,8 @@ impl paging::Feed for Feed {
                 let slots = &slots[range];
                 let past = slots.iter().filter_map(|slot| match *slot {
                     Slot::Running(_) => None,
-                    Slot::File(id) | Slot::Member(id) => Some(Past::File(id)),
-                    Slot::Folder(id, _) => Some(Past::Folder(id)),
+                    Slot::File(id) => Some(Past::File(id)),
+                    Slot::Folder(id) => Some(Past::Folder(id)),
                 });
                 let mut past = node.history_entries(&past.collect::<Vec<_>>())?.into_iter();
                 Ok(slots
@@ -77,11 +75,11 @@ impl Feed {
         match (self, key) {
             (Feed::Files { list, .. }, RowKey::Entry(index, id)) => list.position(index, *id as u64),
             (Feed::Transfers { slots, .. }, RowKey::History(id)) => {
-                slots.iter().position(|s| matches!(s, Slot::File(other) | Slot::Member(other) if other == id))
+                slots.iter().position(|s| matches!(s, Slot::File(other) if other == id))
             }
             (Feed::Transfers { slots, running, .. }, RowKey::Folder(id)) => slots.iter().position(|s| match s {
-                Slot::Folder(other, _) => other == id,
-                Slot::Running(i) => running[*i as usize].group.as_ref().is_some_and(|g| g.id == *id),
+                Slot::Folder(other) => other == id,
+                Slot::Running(i) => running[*i as usize].folder_id == Some(*id),
                 _ => false,
             }),
             (Feed::Transfers { slots, running, .. }, key @ RowKey::Job(..)) => {
@@ -92,49 +90,16 @@ impl Feed {
     }
 }
 
-/// A folder stays grouped when none of its remaining files can run.
-pub type Running = (Row, Option<(i64, Vec<Row>)>);
-
-/// Put running work on top and the files of open folders below them.
-pub fn transfer_slots(
-    node: &Nova,
-    past: &[Past],
-    active: Vec<Running>,
-    open: &HashSet<i64>,
-) -> Result<(Vec<Slot>, Vec<Arc<Row>>), String> {
-    let (mut slots, mut running) = (vec![], vec![]);
-    let mut hold = |slots: &mut Vec<Slot>, row: Row| {
-        slots.push(Slot::Running(running.len() as u32));
-        running.push(Arc::new(row));
-    };
-    let mut taken = HashSet::new();
-    for (mut row, folder) in active {
-        let Some((id, files)) = folder else {
-            hold(&mut slots, row);
-            continue;
-        };
-        taken.insert(id);
-        row.actions.insert(0, crate::view::Action::Expand);
-        row.group = Some(crate::view::Group { id, open: open.contains(&id) });
-        hold(&mut slots, row);
-        if open.contains(&id) {
-            slots.extend(node.history_members(id)?.into_iter().map(Slot::Member));
-            files.into_iter().for_each(|file| hold(&mut slots, file));
-        }
-    }
-    for entry in past {
-        match *entry {
-            Past::File(id) => slots.push(Slot::File(id)),
-            Past::Folder(id) if taken.contains(&id) => (),
-            Past::Folder(id) => {
-                slots.push(Slot::Folder(id, open.contains(&id)));
-                if open.contains(&id) {
-                    slots.extend(node.history_members(id)?.into_iter().map(Slot::Member));
-                }
-            }
-        }
-    }
-    Ok((slots, running))
+/// A running folder replaces its history row until the transfer finishes.
+pub fn transfer_slots(past: &[Past], active: Vec<Row>) -> (Vec<Slot>, Vec<Arc<Row>>) {
+    let taken: HashSet<_> = active.iter().filter_map(|row| row.folder_id).collect();
+    let mut slots: Vec<_> = (0..active.len() as u32).map(Slot::Running).collect();
+    slots.extend(past.iter().filter_map(|entry| match *entry {
+        Past::File(id) => Some(Slot::File(id)),
+        Past::Folder(id) if taken.contains(&id) => None,
+        Past::Folder(id) => Some(Slot::Folder(id)),
+    }));
+    (slots, active.into_iter().map(Arc::new).collect())
 }
 
 #[derive(Clone, Default)]
@@ -245,9 +210,9 @@ impl Rows {
         }
         let Feed::Transfers { slots, running, .. } = &self.held.source()?.feed else { return None };
         Some(match *slots.get(i)? {
-            Slot::File(id) | Slot::Member(id) => RowKey::History(id),
+            Slot::File(id) => RowKey::History(id),
             Slot::Running(i) => running[i as usize].key(),
-            Slot::Folder(id, _) => RowKey::Folder(id),
+            Slot::Folder(id) => RowKey::Folder(id),
         })
     }
 

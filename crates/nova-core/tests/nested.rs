@@ -82,6 +82,13 @@ fn a_reader_follows_an_index_listed_in_another_one() {
     let asked = stranger.follow_listed(&hit, None, |_, _| {}).unwrap();
     assert!(matches!(asked, FetchOutcome::NeedsTrust { signer: s, .. } if s == signer));
     assert!(stranger.followed().unwrap().is_empty());
+    assert!(stranger.follow_listed_index(&forged, |_, _| {}).err().unwrap().contains("another"));
+    let followed = stranger.follow_listed_index(&hit, |_, _| {}).unwrap();
+    assert_eq!(followed.index_id, first.index_id);
+    assert!(matches!(stranger.fetch_light(&head.index_id, None).unwrap(), FetchOutcome::NeedsTrust { .. }));
+    let light = stranger.follow_index(&head.index_id, true, |_, _| {}).unwrap();
+    assert_eq!(light.index_id, head.index_id);
+    assert!(matches!(stranger.fetch(&head.index_id, None, |_, _| {}).unwrap(), FetchOutcome::NeedsTrust { .. }));
 }
 
 #[test]

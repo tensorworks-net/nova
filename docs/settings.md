@@ -10,8 +10,8 @@ The same **Peers** tab lets you manage your peer ID. Configure
 [BitTorrent peer discovery](bridges.md#connections-and-queueing)
 under **Settings > BitTorrent**.
 
-Choose external sources in **Settings > Bridges**. Every bridge starts disabled.
-When you enable BitTorrent, Nova automatically seeds verified downloads.
+Choose external sources in **Settings > Bridges**. BitTorrent starts enabled
+and automatically seeds verified downloads. All other bridges start disabled.
 Use **Stop seeding** to remove a seed or **Settings > Seeding Limits** to
 set ratio and time limits.
 

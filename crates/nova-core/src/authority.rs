@@ -253,7 +253,7 @@ impl Nova {
         store_draft(&path, &policy)
     }
 
-    fn stored_manifest(&self, version: &str) -> Result<(Hash, Manifest), String> {
+    pub(crate) fn stored_manifest(&self, version: &str) -> Result<(Hash, Manifest), String> {
         let hash = parse_hash(version).ok_or("Invalid version hash")?;
         let bytes = self.files.fetch_small(&mut self.files.clone(), &hash).map_err(protocol::err)?;
         let m = Manifest::decode(&bytes)?;

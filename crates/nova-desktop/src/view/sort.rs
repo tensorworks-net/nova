@@ -1,5 +1,7 @@
 //! Presentation order is independent of the search text and the transfer queue.
-use super::{file_rows, file_source, past_row, percent, Catalog, Kind, Location, Page, Percent, Row, Slot, PROGRESS};
+use super::{
+    build_file_rows, file_source, past_row, percent, Catalog, Kind, Location, Page, Percent, Row, Slot, PROGRESS,
+};
 use nova_core::{Listing, Nova, Past, Peer};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -101,18 +103,30 @@ impl Sort {
         });
     }
 
-    /// Only Source and Progress require reading entries. Keep just the keys between batches.
+    /// Source, Progress and metadata require reading entries. Keep just the keys between batches.
     pub(super) fn files(
         self,
         list: &mut Listing,
         node: &Nova,
         cat: &Catalog,
-        library: bool,
+        scope: Option<&str>,
         live: &ProgressOrder,
         stop: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         match self.column {
-            1 if library => list.sort_by_index(self.descending),
+            1 if scope.is_none() => list.sort_by_index(self.descending),
+            crate::columns::FIRST_FIELD.. => {
+                let columns = cat.columns.get(scope);
+                let mut keys = Vec::with_capacity(list.len());
+                for start in (0..list.len()).step_by(crate::rows::WHOLE) {
+                    if stop() {
+                        return Ok(());
+                    }
+                    let hits = list.read(start..start + crate::rows::WHOLE)?;
+                    keys.extend(columns.sort_keys(node, &hits, self));
+                }
+                list.sort_by_keys(keys, self.descending)?;
+            }
             3 | PROGRESS => {
                 let mut sources = Vec::new();
                 let mut progress = Vec::new();
@@ -122,7 +136,9 @@ impl Sort {
                     }
                     let hits = list.read(start..start + crate::rows::WHOLE)?;
                     if self.column == PROGRESS {
-                        progress.extend(file_rows(node, cat, None, hits).iter().map(|row| live.value(row)));
+                        // Progress needs the transfer state, but no metadata or reference lookups.
+                        let rows = build_file_rows(node, cat, None, hits, vec![]);
+                        progress.extend(rows.iter().map(|row| live.value(row)));
                     } else {
                         sources.extend(hits.into_iter().map(|hit| match hit {
                             None => String::new(),
@@ -183,7 +199,7 @@ impl Sort {
                     break;
                 }
                 for (&id, item) in part.iter().zip(node.history_entries(part)?) {
-                    if let Some(value) = item.and_then(|t| self.transfer(&past_row(t, Slot::Folder(0, false)))) {
+                    if let Some(value) = item.and_then(|t| self.transfer(&past_row(t, Slot::Folder(0)))) {
                         keys.insert(id, value);
                     }
                 }
@@ -192,27 +208,21 @@ impl Sort {
         Ok(keys)
     }
 
-    /// Move a folder and its members as a unit. Ties retain their native queue or history order.
-    pub(super) fn transfers(self, slots: &mut Vec<Slot>, running: &[Arc<Row>], past: &HashMap<Past, Value>) {
-        let mut groups: Vec<(_, std::ops::Range<usize>)> = Vec::new();
-        for (i, &slot) in slots.iter().enumerate() {
-            let value = match slot {
-                Slot::Member(_) => continue,
-                Slot::Running(n) if running[n as usize].child => continue,
-                Slot::Running(n) => self.transfer(&running[n as usize]),
-                Slot::File(id) => past.get(&Past::File(id)).cloned(),
-                Slot::Folder(id, _) => past.get(&Past::Folder(id)).cloned(),
-            };
-            if let Some((_, range)) = groups.last_mut() {
-                range.end = i;
-            }
-            groups.push((value, i..slots.len()));
-        }
-        groups.sort_by(|(a, _), (b, _)| match (a, b) {
+    /// Ties retain their native queue or history order.
+    pub(super) fn transfers(self, slots: &mut [Slot], running: &[Arc<Row>], past: &HashMap<Past, Value>) {
+        let value = |slot: &Slot| match *slot {
+            Slot::Running(n) => self.transfer(&running[n as usize]),
+            Slot::File(id) => past.get(&Past::File(id)).cloned(),
+            Slot::Folder(id) => past.get(&Past::Folder(id)).cloned(),
+        };
+        let mut keyed: Vec<_> = slots.iter().map(|slot| (value(slot), *slot)).collect();
+        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
             (Some(a), Some(b)) => self.compare(a.cmp(b)),
             _ => b.is_some().cmp(&a.is_some()),
         });
-        *slots = groups.into_iter().flat_map(|(_, range)| slots[range].iter().copied()).collect();
+        for (slot, (_, sorted)) in slots.iter_mut().zip(keyed) {
+            *slot = sorted;
+        }
     }
 }
 

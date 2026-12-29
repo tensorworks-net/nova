@@ -301,6 +301,7 @@ fn disabled_torrent_import_is_local_and_explicit() {
     let path = dir.path().join("example.torrent");
     fs::write(&path, b"d4:infod6:lengthi12e4:name7:example12:piece lengthi16384e6:pieces20:01234567890123456789ee")
         .unwrap();
+    node.set_extension(BITTORRENT, false).unwrap();
     assert!(node.import_torrents(&i.id, std::slice::from_ref(&path), &Default::default()).is_err());
     node.set_extension(BITTORRENT, true).unwrap();
     assert_eq!(node.import_torrents(&i.id, &[path], &Default::default()).unwrap().added, 1);

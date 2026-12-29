@@ -36,7 +36,7 @@ fn get(
         }
     };
     let lanes = Lanes { root, size: size as u64, cancel: &cancel, peers, fetcher: &fetcher, update: &update };
-    lanes.run(0, |bytes| {
+    lanes.run(0, false, |bytes| {
         out.extend_from_slice(bytes);
         each(out.len());
         Ok(())
@@ -184,7 +184,7 @@ fn cancelling_and_a_full_disk_end_every_lane() {
         let fetcher = |peers| Fetcher::new(files.clone(), peers);
         let peers = || vec![peer];
         let size = bytes.len() as u64;
-        Lanes { root: &root, size, cancel, peers: &peers, fetcher: &fetcher, update: &|_, _| () }.run(0, save)
+        Lanes { root: &root, size, cancel, peers: &peers, fetcher: &fetcher, update: &|_, _| () }.run(0, false, save)
     };
     let begun = Instant::now();
     let cancel = DownloadCancel::new();

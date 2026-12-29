@@ -133,7 +133,7 @@ impl Pane {
 
         let columns = [("Name", 270.), ("Size", 100.), ("Progress", 178.), ("Priority", 96.)];
         let files = Table::new(&columns, LIST, Hooks::default());
-        files.title_columns(columns.map(|(name, _)| name));
+        files.title_columns(columns.map(|(name, _)| (name, name == "Size")));
         let columns = [(FIELD_COLUMNS[0], 190.), (FIELD_COLUMNS[1], 350.)];
         let fields = Table::new(&columns, Look { grow: 1, ..LIST }, Hooks::default());
         for frame in [&files.frame, &fields.frame] {
@@ -430,7 +430,12 @@ impl Pane {
 
     pub fn download(&self) {
         self.files.refresh();
-        if self.detail.borrow().as_ref().is_some_and(|d| d.borrow().tab(self.chosen.get()) == Tab::Details) {
+        if self
+            .detail
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| matches!(d.borrow().tab(self.chosen.get()), Tab::Details | Tab::Peers))
+        {
             self.update_fields();
         }
     }
@@ -479,7 +484,8 @@ impl Pane {
         self.tabs.setHidden(tab.is_none());
         self.filter.setHidden(!(tree && folder));
         (self.fit_filter)();
-        let fields = matches!(tab, Some(Tab::Details | Tab::Related)) || (tab == Some(Tab::Metadata) && fields);
+        let fields =
+            matches!(tab, Some(Tab::Details | Tab::Related | Tab::Peers)) || (tab == Some(Tab::Metadata) && fields);
         self.files.frame.setHidden(!tree);
         self.fields.frame.setHidden(!fields);
         self.message.setHidden(tree || fields);

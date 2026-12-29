@@ -216,7 +216,11 @@ impl Nova {
                     party.native_partial(self, &root, -2)?,
                     cancel,
                     &mut report,
-                    || Server::connect(self.directory()),
+                    || {
+                        let mut server = Server::connect(self.directory())?;
+                        server.root = Some(root);
+                        Ok(server)
+                    },
                 )
             });
             match result {

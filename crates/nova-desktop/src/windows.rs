@@ -1,4 +1,5 @@
 //! Native handles and text buffers belong to the UI thread.
+mod columns;
 mod create;
 mod facts;
 mod history;
@@ -8,6 +9,7 @@ mod pane;
 mod preview;
 mod rows;
 mod shell;
+use crate::columns::Header;
 use crate::controller::{page_form, read_height, with_values, Bus, Controller, Editor, Event, Field, Pages, Ui};
 use crate::detail::Shared;
 use crate::graph;
@@ -98,13 +100,12 @@ const GUTTER: i32 = 12;
 const ROW_HEIGHT: i32 = 22;
 const STATUS_SLOT: i32 = 22;
 const ICON_SLOT: i32 = 22;
-/// Holds the arrow in front of a folder in Transfers.
-const ARROW_SLOT: i32 = 18;
 const NAV_HEIGHT: i32 = 26;
 /// Room below a list for the buttons of its rows, and below the pane, which has them beside its tabs.
 const FOOT: i32 = 63;
 const PANE_FOOT: i32 = 31;
 const FORM_WIDTH: i32 = 544;
+const FOLLOW_WARNING: i32 = 746;
 const CREATE_WIDTH: i32 = 724;
 /// Sent to the window by the button of a page's form.
 const SUBMIT: usize = 409;
@@ -520,7 +521,7 @@ struct Display {
     /// Buttons above the list that do nothing now.
     idle: Vec<Action>,
     pane: bool,
-    columns: Headers,
+    columns: Vec<Header>,
     title: String,
     subtitle: String,
     range: String,
@@ -530,7 +531,7 @@ struct Display {
 }
 
 impl Display {
-    fn arrows(&self) -> bool {
+    fn is_transfers(&self) -> bool {
         self.location.page == Page::Transfers
     }
 
@@ -538,7 +539,7 @@ impl Display {
     fn inset(&self) -> i32 {
         let icon = if self.icons { ICON_SLOT } else { 0 };
         let state = if self.progress { STATUS_SLOT } else { 0 };
-        icon + state + if self.arrows() && self.progress { ARROW_SLOT } else { 0 }
+        icon + state
     }
 
     fn show_empty_state(&self) -> bool {
@@ -806,14 +807,51 @@ impl PageForm {
     }
 }
 
+// A single-line Windows edit can discard everything after the first newline.
+// Strip surrounding whitespace before that happens, without changing the clipboard.
+unsafe extern "system" fn follow_edit(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_PASTE && OpenClipboard(hwnd) != 0 {
+        let data = GetClipboardData(CF_UNICODETEXT as u32);
+        let mut paste = None;
+        if !data.is_null() {
+            let ptr = GlobalLock(data) as *const u16;
+            if !ptr.is_null() {
+                let units = std::slice::from_raw_parts(ptr, GlobalSize(data) / 2);
+                if let Some(end) = units.iter().position(|&u| u == 0) {
+                    let input = zeroize::Zeroizing::new(String::from_utf16_lossy(&units[..end]));
+                    paste = Some(zeroize::Zeroizing::new(wide(input.trim())));
+                }
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+        if let Some(paste) = paste {
+            SendMessageW(hwnd, EM_REPLACESEL, 1, paste.as_ptr() as isize);
+            return 0;
+        }
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
 unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND if w == IDOK as usize => SendMessageW(GetParent(hwnd), WM_COMMAND, SUBMIT, 0),
+        WM_COMMAND if w & 0xffff == 10 && w >> 16 == EN_CHANGE as usize => {
+            let warning = GetDlgItem(hwnd, FOLLOW_WARNING);
+            if !warning.is_null() {
+                let input = zeroize::Zeroizing::new(text(l as HWND));
+                let message = crate::controller::follow_warning(&input);
+                if text(warning) != message {
+                    SetWindowTextW(warning, wide(message).as_ptr());
+                }
+            }
+            0
+        }
         // The Follow form has two full-width inputs. Create lays out its own
         // controls, including the index name, in its subclass.
         WM_SIZE if !GetDlgItem(hwnd, 11).is_null() => {
             let width = l as u16 as i32;
-            for id in [10, 11] {
+            for id in [10, 11, FOLLOW_WARNING] {
                 let input = GetDlgItem(hwnd, id);
                 let mut r = RECT::default();
                 GetWindowRect(input, &mut r);
@@ -831,7 +869,8 @@ unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let (dc, control) = (w as HDC, l as HWND);
-            let color = if GetDlgCtrlID(control) == create::WARNING { rgb(180, 35, 50) } else { INK };
+            let color =
+                if matches!(GetDlgCtrlID(control), create::WARNING | FOLLOW_WARNING) { rgb(180, 35, 50) } else { INK };
             SetTextColor(dc, color);
             SetBkColor(dc, PAGE_BG);
             SetDCBrushColor(dc, PAGE_BG);
@@ -1037,13 +1076,7 @@ impl TransferReport {
         if row.held.is_some() && self.finished.is_none() {
             return None;
         }
-        let update = self.active.as_ref().and_then(|active| {
-            if row.child {
-                active.child(row.cell(0), id, true)
-            } else {
-                Some(active.row(id, true))
-            }
-        });
+        let update = self.active.as_ref().map(|active| active.row(id, true));
         let Some(status) = self.finished else { return update };
         let mut next = update.unwrap_or_else(|| row.clone());
         next.cells[1] = status.into();
@@ -1093,13 +1126,6 @@ unsafe extern "system" fn table_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
             return 0;
         }
         select_in(hwnd, row);
-        if msg == WM_LBUTTONDOWN {
-            APP.with(|app| {
-                if let Some(ui) = app.get().filter(|ui| ui.on_arrow(point.x, row)) {
-                    ui.bus.send(Event::Run(Action::Expand, row));
-                }
-            });
-        }
         return 0;
     }
     if msg == WM_KEYDOWN && matches!(w as u16, VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT) {
@@ -1122,6 +1148,11 @@ unsafe extern "system" fn header_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     APP.with(|app| {
         let Some(ui) = app.get() else { return DefSubclassProc(hwnd, msg, w, l) };
         match msg {
+            WM_RBUTTONUP if id == TABLE && ui.view.borrow().location.page.files() => {
+                let mut point = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+                ClientToScreen(hwnd, &mut point);
+                ui.columns_menu(point);
+            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if id == TABLE => {
                 let pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
                 let mut hit = HDHITTESTINFO { pt, flags: 0, iItem: -1 };
@@ -1269,17 +1300,8 @@ impl Win {
         SetWindowTheme(table, w!("Explorer"), null());
         SetWindowSubclass(table, Some(table_proc), TABLE, 0);
         list_style(table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
-        for (i, title) in FILE_HEADERS.iter().enumerate() {
-            let mut caption = wide(title);
-            let c = LVCOLUMNW {
-                mask: LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-                pszText: caption.as_mut_ptr(),
-                iSubItem: i as i32,
-                cx: 100,
-                ..Default::default()
-            };
-            SendMessageW(table, LVM_INSERTCOLUMNW, i, &c as *const _ as isize);
-        }
+        let columns = Header::fixed(&["Name", "Index", "Size", "Source", "Progress"]);
+        columns::sync(table, &[], &columns, &Page::Library);
         let header = SendMessageW(table, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowSubclass(header, Some(header_proc), TABLE, 0);
         let push = |id, caption: &str| button(hwnd, id, caption, BS_PUSHBUTTON as u32);
@@ -1320,7 +1342,7 @@ impl Win {
             bar,
             status: RefCell::default(),
             tray: shell::Tray::new(hwnd, icon),
-            view: RefCell::new(Display::default()),
+            view: RefCell::new(Display { columns, ..Default::default() }),
             group: Default::default(),
             pane: pane::Pane::new(hwnd),
             kinds: Cell::new(kind_icons(scale)),
@@ -1440,22 +1462,11 @@ impl Win {
         }
     }
 
-    fn fixed_widths(view: &Display) -> [i32; 8] {
-        match view.location.page {
-            Page::Transfers => {
-                let [entries, chunks] = if view.columns[7].is_empty() { [0, 0] } else { [132, 96] };
-                [105, 181, 92, 96, 93, 103, entries, chunks]
-            }
-            Page::Peers => [146, 162, 84, 92, 196, 0, 0, 0],
-            _ => [140, 88, 122, 108, 0, 0, 0, 0],
-        }
-    }
-
     unsafe fn column_widths(&self, area: i32, view: &Display) {
-        let fixed = Self::fixed_widths(view);
-        let name = (area - fixed.iter().sum::<i32>() - 22).max(140);
-        let widths = std::iter::once(name).chain(fixed);
-        for (i, width) in widths.enumerate() {
+        let preferred = |h: &Header| h.width(&view.location.page);
+        let space = area - 22 - view.columns.iter().map(preferred).sum::<i32>();
+        for (i, header) in view.columns.iter().enumerate() {
+            let width = preferred(header) + if i == 0 { space.max(0) } else { 0 };
             set_column_width(self.table, i, self.scale.get().px(width));
         }
     }
@@ -1654,7 +1665,7 @@ impl Win {
         let mut changed = Vec::new();
         {
             let view = self.view.borrow();
-            if !view.arrows() {
+            if !view.is_transfers() {
                 return;
             }
             let mut rows = view.rows.borrow_mut();
@@ -1795,33 +1806,37 @@ impl Win {
         let view = self.view.borrow();
         let list = GetParent(header);
         let keys = GetDlgCtrlID(list) as usize == create::LIST;
-        let (columns, inset) = if keys {
-            (&crate::controller::create::HEADINGS[..], 0)
+        let fixed = if keys {
+            Some(&crate::controller::create::HEADINGS[..])
         } else if list == self.pane.tree {
-            (&pane::COLUMNS[..], 0)
+            Some(&pane::COLUMNS[..])
         } else if list == self.pane.fields {
-            (&pane::FIELD_COLUMNS[..], 0)
+            Some(&pane::FIELD_COLUMNS[..])
         } else {
-            (&view.columns[..], view.inset())
+            None
         };
-        for (i, name) in columns.iter().enumerate() {
+        let count = fixed.map_or(view.columns.len(), |columns| columns.len());
+        for i in 0..count {
+            let (title, inset, right) = if let Some(titles) = fixed {
+                let right =
+                    matches!(titles[i], "Size" | "Downloaded") || (keys && i == crate::controller::create::ID_COLUMN);
+                (titles[i].to_owned(), 0, right)
+            } else {
+                let h = &view.columns[i];
+                let inset = if h.slot == 0 { view.inset() } else { 0 };
+                (view.location.heading(h.slot, &h.title), inset, h.right(&view.location.page))
+            };
             let mut r = RECT::default();
             if SendMessageW(header, HDM_GETITEMRECT, i, &mut r as *mut RECT as isize) == 0 || r.left >= r.right {
                 continue;
             }
-            if !keys || i + 1 < columns.len() {
+            if !keys || i + 1 < count {
                 fill(dc, RECT { left: r.right - 1, ..r }, rgb(203, 215, 230));
             }
-            r.left += s.px(6);
-            if i == 0 {
-                r.left += s.px(inset);
-            }
+            r.left += s.px(6 + inset);
             r.right -= s.px(6);
             if r.right > r.left {
-                let right =
-                    matches!(*name, "Size" | "Downloaded") || (keys && i == crate::controller::create::ID_COLUMN);
                 let align = if right { DT_RIGHT } else { DT_LEFT };
-                let title = if list == self.table { view.location.heading(i, name) } else { name.to_string() };
                 DrawTextW(
                     dc,
                     wide(&title).as_ptr(),
@@ -2005,23 +2020,18 @@ impl Win {
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, fonts.normal);
         let blank = !unread && row.cells.iter().all(String::is_empty);
-        for (i, text) in row.cells.iter().chain(&row.metrics).enumerate().filter(|_| !blank) {
+        for (i, header_cell) in view.columns.iter().enumerate().filter(|_| !blank) {
+            let slot = header_cell.slot;
+            let text = row.cell(slot);
             let Some(mut r) = cell_rect(header, draw.rc, i, s) else { continue };
             if unread {
                 r.left += s.px(view.inset());
                 draw_text(dc, fonts.normal, MUTED, r, UNREAD, false);
                 break;
             }
-            if i == 0 && view.icons {
+            if slot == 0 && view.icons {
                 let cell = SaveDC(dc);
                 IntersectClipRect(dc, r.left, r.top, r.right.max(r.left), r.bottom);
-                if view.arrows() {
-                    if let Some(open) = row.group.map(|g| g.open) {
-                        let bounds = RECT { right: r.right.min(r.left + s.px(12)), ..r };
-                        draw_text(dc, fonts.badge, INK, bounds, if open { "\u{e70d}" } else { "\u{e76c}" }, true);
-                    }
-                    r.left += s.px(ARROW_SLOT + if row.child { ICON_SLOT } else { 0 });
-                }
                 if let Some(state) = state {
                     let icon = match state {
                         DownloadState::InProgress => "\u{e896}",
@@ -2040,7 +2050,7 @@ impl Win {
                 r.left += s.px(ICON_SLOT);
                 RestoreDC(dc, cell);
             }
-            if i == PROGRESS && view.progress {
+            if slot == PROGRESS && view.progress {
                 if let Some(bar) = row.progress_bar() {
                     draw_bar(dc, s, fonts.small, r, &bar);
                 }
@@ -2048,7 +2058,7 @@ impl Win {
             }
             if r.right > r.left {
                 SetTextColor(dc, INK);
-                let align = if matches!(view.columns[i], "Size" | "Downloaded") { DT_RIGHT } else { DT_LEFT };
+                let align = if header_cell.right(&view.location.page) { DT_RIGHT } else { DT_LEFT };
                 DrawTextW(
                     dc,
                     wide(text).as_ptr(),
@@ -2064,6 +2074,27 @@ impl Win {
 
     unsafe fn notify(&self, lparam: LPARAM) -> LRESULT {
         let hdr = &*(lparam as *const NMHDR);
+        if hdr.code == NM_CUSTOMDRAW
+            && hdr.hwndFrom == self.tools[0]
+            && self.view.borrow().tools.first() == Some(&Action::Follow)
+        {
+            let draw = &*(lparam as *const NMCUSTOMDRAW);
+            if draw.dwDrawStage == CDDS_PREPAINT {
+                let dc = draw.hdc;
+                let saved = SaveDC(dc);
+                let hot = draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
+                fill(dc, draw.rc, if hot { DEEP_BLUE } else { BLUE });
+                let font = SendMessageW(hdr.hwndFrom, WM_GETFONT, 0, 0) as HFONT;
+                draw_text(dc, font, rgb(255, 255, 255), draw.rc, Action::Follow.label(), true);
+                if draw.uItemState & CDIS_FOCUS != 0 {
+                    let mut focus = draw.rc;
+                    InflateRect(&mut focus, -3, -3);
+                    DrawFocusRect(dc, &focus);
+                }
+                RestoreDC(dc, saved);
+                return CDRF_SKIPDEFAULT as _;
+            }
+        }
         if hdr.hwndFrom == self.pane.tree {
             return self.tree_notify(lparam);
         }
@@ -2090,7 +2121,8 @@ impl Win {
                 *item.pszText = 0;
                 let v = self.view.borrow();
                 if let Some(value) = v.row(Some(item.iItem as usize)) {
-                    let value = value.cell(item.iSubItem as usize);
+                    let Some(header) = v.columns.get(item.iSubItem as usize) else { return 0 };
+                    let value = value.cell(header.slot);
                     let value = wide(value);
                     let mut n = (value.len() - 1).min(item.cchTextMax as usize - 1);
                     if n > 0 && (0xd800..=0xdbff).contains(&value[n - 1]) {
@@ -2136,32 +2168,41 @@ impl Win {
     }
     unsafe fn row_menu(&self, location: LPARAM) {
         let Some((row, point)) = menu_target(self.table, location, self.scale.get().px(16)) else {
+            let mut point = POINT { x: location as i16 as i32, y: (location >> 16) as i16 as i32 };
+            if location == -1 {
+                point = POINT { x: self.scale.get().px(16), y: self.scale.get().px(24) };
+                ClientToScreen(self.table, &mut point);
+            }
+            self.columns_menu(point);
             return;
         };
         let (menu, actions, key) = {
             let view = self.view.borrow();
             let at = row;
-            let Some(row) = view.row(Some(row)) else { return };
-            let actions: Vec<_> = self
-                .group
-                .borrow()
-                .menu(&view.rows.borrow(), at, &row.actions)
-                .into_iter()
-                .filter(|a| *a != Action::Expand)
-                .collect();
+            let Some(row) = view.row(Some(row)) else {
+                drop(view);
+                return self.columns_menu(point);
+            };
+            let actions = self.group.borrow().menu(&view.rows.borrow(), at, &row.actions);
             let add = row.file.as_ref().zip(view.catalog.as_ref()).map_or(vec![], |(hit, c)| c.add_options(hit));
-            if actions.is_empty() && add.is_empty() {
+            if actions.is_empty() && add.is_empty() && !view.location.page.files() {
                 return;
             }
-            let default = default_action(view.pane, &actions).filter(|_| row.group.is_none());
-            let (menu, actions) = row_popup(&actions, &view.download_options, &add, default);
+            let default = default_action(view.pane, &actions).filter(|_| row.folder_id.is_none());
+            let (menu, mut actions) = row_popup(&actions, &view.download_options, &add, default);
+            if view.location.page.files() {
+                columns::append(menu, &mut actions);
+            }
             (menu, actions, row.key())
         };
         let id = shell::track(self.hwnd, menu, point);
-        // A refresh can move or remove the row while the menu is open.
-        let Some(row) = self.view.borrow().rows.borrow().position(&key) else { return };
         if let Some(&action) = id.checked_sub(1).and_then(|i| actions.get(i)) {
-            self.bus.send(Event::Run(action, Some(row)));
+            if action == Action::EditColumns {
+                self.bus.send(Event::Run(action, None));
+            } else if let Some(row) = self.view.borrow().rows.borrow().position(&key) {
+                // A refresh can move or remove the row while the menu is open.
+                self.bus.send(Event::Run(action, Some(row)));
+            }
         }
     }
     /// The menu of the page under the pointer, or of the current one for the keyboard.
@@ -2206,27 +2247,10 @@ impl Win {
         self.marked.replace(page);
         RedrawWindow(self.nav, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
     }
-    fn open_state(&self, row: Option<usize>) -> Option<bool> {
-        Some(self.view.borrow().row(row)?.group?.open)
-    }
-
-    unsafe fn on_arrow(&self, x: i32, row: Option<usize>) -> bool {
-        let header = SendMessageW(self.table, LVM_GETHEADER, 0, 0) as HWND;
-        let mut r = RECT::default();
-        SendMessageW(header, HDM_GETITEMRECT, 0, &mut r as *mut RECT as isize);
-        MapWindowPoints(header, self.table, (&mut r as *mut RECT).cast(), 2);
-        let end = r.left + self.scale.get().px(6 + ARROW_SLOT);
-        self.open_state(row).is_some() && (r.left..end).contains(&x)
-    }
-
     unsafe fn activate(&self) {
         let row = self.selected();
-        if self.open_state(row).is_some() {
-            self.bus.send(Event::Run(Action::Expand, row));
-            return;
-        }
         let view = self.view.borrow();
-        if let Some(a) = view.row(row).and_then(|r| default_action(view.pane, &r.actions)) {
+        if let Some(a) = view.row(row).and_then(|r| r.activation(view.pane)) {
             self.bus.send(Event::Run(a, row));
         }
     }
@@ -2300,11 +2324,6 @@ impl Win {
                 return true;
             }
             (false, VK_F1) => Event::Run(Action::About, None),
-            (false, key @ (VK_LEFT | VK_RIGHT))
-                if msg.hwnd == self.table && self.open_state(self.selected()) == Some(key == VK_LEFT) =>
-            {
-                Event::Run(Action::Expand, self.selected())
-            }
             (false, VK_DELETE) if msg.hwnd == self.table => Event::Run(Action::Remove, self.selected()),
             (false, VK_RETURN) if self.in_form(msg.hwnd) && SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, 0, 0) == 0 => {
                 let keys = self.form.borrow().as_ref().and_then(|form| form.keys.clone());
@@ -2333,6 +2352,12 @@ impl Win {
 }
 
 impl Ui for Win {
+    fn edit_columns(&self, picker: crate::columns::Picker) -> Option<Vec<crate::columns::Column>> {
+        unsafe {
+            let fonts = self.fonts.borrow().form();
+            columns::edit(self.owner(), self.scale.get(), fonts, picker)
+        }
+    }
     fn transfer_selection(&self) -> Vec<usize> {
         self.group.borrow().indices()
     }
@@ -2391,7 +2416,7 @@ impl Ui for Win {
                 icons: s.has_icons(),
                 idle: s.buttons.iter().copied().filter(|a| !s.is_enabled(*a)).collect(),
                 pane: s.pane(),
-                columns: s.columns,
+                columns: s.columns.clone(),
                 title: s.title.clone(),
                 subtitle: s.subtitle.clone(),
                 range: s.range(),
@@ -2442,22 +2467,10 @@ impl Ui for Win {
                     SetWindowTextW(self.search, wide(&v.location.query).as_ptr());
                 }
             }
-            for (i, name) in s.columns.iter().enumerate() {
-                if *name == old.columns[i] {
-                    continue;
-                }
-                let mut caption = wide(name);
-                let col = LVCOLUMNW {
-                    mask: LVCF_TEXT | LVCF_SUBITEM | LVCF_FMT,
-                    fmt: if matches!(*name, "Size" | "Downloaded") { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                    iSubItem: i as i32,
-                    cchTextMax: caption.len() as i32,
-                    pszText: caption.as_mut_ptr(),
-                    ..Default::default()
-                };
-                SendMessageW(self.table, LVM_SETCOLUMNW, i, &col as *const _ as isize);
+            if old.columns != v.columns {
+                columns::sync(self.table, &old.columns, &v.columns, &v.location.page);
             }
-            if Self::fixed_widths(&old) != Self::fixed_widths(&v) {
+            if old.columns != v.columns || old.pages.is_empty() {
                 self.column_widths(self.client().0 - self.side() - MARGIN - GUTTER, &v);
             }
             if old.rows.borrow().len() != s.rows.len() {
@@ -2555,7 +2568,7 @@ impl Ui for Win {
     fn transfer(&self, index: usize, row: &Row) {
         unsafe {
             let v = self.view.borrow();
-            let transfers = v.arrows();
+            let transfers = v.is_transfers();
             let (mut appeared, mut differs) = (false, false);
             if let Some(shown) = v.rows.borrow_mut().get_mut(index) {
                 differs = !shown.same(row);
@@ -2822,6 +2835,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, MENU as isize);
             0
         }
+        WM_COMMAND if w == columns::FILTER_ID | ((EN_CHANGE as usize) << 16) => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, columns::FILTER_ID as isize);
+            0
+        }
         WM_COMMAND if w >> 16 == EN_CHANGE as usize => {
             let track = GetDlgItem(hwnd, (w & 0xffff) as i32 - 10 + SLIDER as i32);
             if !track.is_null() {
@@ -3061,6 +3078,7 @@ fn field_height(field: &Field) -> i32 {
         Field::Row(..) => 37,
         Field::Heading(_) => 29,
         Field::Check(..) | Field::Toggle(..) => 32,
+        Field::IndexId(..) => 92,
         Field::Meter(..) => facts::METER,
         Field::Facts(rows) => facts::height(rows) + facts::GAP,
         Field::Read(t) if t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()) => 44,
@@ -3256,6 +3274,28 @@ unsafe extern "system" fn index_picker_proc(
     DefSubclassProc(list, msg, w, l)
 }
 
+unsafe fn grid_row(list: HWND, row: usize, cells: &[String], color: Option<&graph::Color>, checked: Option<bool>) {
+    for (col, value) in cells.iter().enumerate() {
+        let mut text = wide(value);
+        let swatch = color.filter(|_| col == 0);
+        let item = LVITEMW {
+            mask: LVIF_TEXT | if swatch.is_some() { LVIF_PARAM } else { 0 },
+            lParam: swatch.map_or(0, |&(r, g, b)| rgb(r.into(), g.into(), b.into()) as isize + 1),
+            iItem: row as i32,
+            iSubItem: col as i32,
+            pszText: text.as_mut_ptr(),
+            ..Default::default()
+        };
+        let msg = if col == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW };
+        SendMessageW(list, msg, 0, &item as *const _ as isize);
+    }
+    if let Some(on) = checked {
+        // State image 1 is a clear box, 2 a checked one.
+        let state = LVITEMW { state: (1 + u32::from(on)) << 12, stateMask: LVIS_STATEIMAGEMASK, ..Default::default() };
+        SendMessageW(list, LVM_SETITEMSTATE, row, &state as *const _ as isize);
+    }
+}
+
 /// Add controls from `y` down. Labels are returned apart, for removal.
 unsafe fn add_fields(
     dlg: HWND,
@@ -3305,29 +3345,7 @@ unsafe fn add_fields(
                     SendMessageW(list, LVM_INSERTCOLUMNW, i, &column as *const _ as isize);
                 }
                 for (row, cells) in grid.rows.iter().enumerate() {
-                    for (col, value) in cells.iter().enumerate() {
-                        let mut text = wide(value);
-                        let swatch = grid.colors.get(row).filter(|_| col == 0);
-                        let item = LVITEMW {
-                            mask: LVIF_TEXT | if swatch.is_some() { LVIF_PARAM } else { 0 },
-                            lParam: swatch.map_or(0, |&(r, g, b)| rgb(r.into(), g.into(), b.into()) as isize + 1),
-                            iItem: row as i32,
-                            iSubItem: col as i32,
-                            pszText: text.as_mut_ptr(),
-                            ..Default::default()
-                        };
-                        let msg = if col == 0 { LVM_INSERTITEMW } else { LVM_SETITEMW };
-                        SendMessageW(list, msg, 0, &item as *const _ as isize);
-                    }
-                    if let Some(on) = checks {
-                        // State image 1 is a clear box, 2 a checked one.
-                        let state = LVITEMW {
-                            state: (1 + u32::from(on[row])) << 12,
-                            stateMask: LVIS_STATEIMAGEMASK,
-                            ..Default::default()
-                        };
-                        SendMessageW(list, LVM_SETITEMSTATE, row, &state as *const _ as isize);
-                    }
+                    grid_row(list, row, cells, grid.colors.get(row), checks.map(|on| on[row]));
                 }
                 if !grid.index_ids.is_empty() {
                     let ids = Box::into_raw(Box::new(grid.index_ids.clone()));
@@ -3503,7 +3521,7 @@ unsafe fn add_fields(
                 y += 37;
                 control
             }
-            Field::Text(name, _) | Field::Secret(name) => {
+            Field::Text(name, _) | Field::IndexId(name, _) | Field::Secret(name) => {
                 if Field::is_search(fields) {
                     labels.push(static_text(dlg, s, fonts.header, name, (left, y, width, 22)));
                 } else {
@@ -3511,18 +3529,27 @@ unsafe fn add_fields(
                 }
                 let style = ES_AUTOHSCROLL | if matches!(field, Field::Secret(_)) { ES_PASSWORD } else { 0 };
                 let edit = edit_box(dlg, id, WS_VISIBLE | style as u32);
-                if let Field::Text(_, value) = field {
+                if let Field::Text(_, value) | Field::IndexId(_, value) = field {
                     SetWindowTextW(edit, wide(value).as_ptr());
                     if Field::is_search(fields) {
                         SendMessageW(edit, EM_SETCUEBANNER, 1, wide(crate::filters::KEYWORDS_HINT).as_ptr() as isize);
                     }
                 }
                 s.place(edit, left, y + 23, width, 31);
-                y += 72;
+                if let Field::IndexId(_, value) = field {
+                    let hint = crate::controller::follow_warning(value);
+                    let warning = static_text(dlg, s, fonts.compact, hint, (left, y + 57, width, 32));
+                    SetWindowLongPtrW(warning, GWLP_ID, FOLLOW_WARNING as isize);
+                    SetWindowSubclass(edit, Some(follow_edit), 0, 0);
+                }
+                y += field_height(field);
                 edit
             }
         };
-        let editable = matches!(field, Field::Text(..) | Field::Secret(_) | Field::Folder { .. } | Field::Limit(..));
+        let editable = matches!(
+            field,
+            Field::Text(..) | Field::IndexId(..) | Field::Secret(_) | Field::Folder { .. } | Field::Limit(..)
+        );
         set_font(control, if editable { fonts.input } else { font });
         controls.push(control);
     }
@@ -3846,6 +3873,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 ui.tray.install();
             }
             WM_CONTEXTMENU if w as HWND == ui.table => ui.row_menu(l),
+            WM_CONTEXTMENU if w as HWND == hwnd && ui.view.borrow().show_empty_state() => {
+                let point = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+                let mut pos = point;
+                ScreenToClient(hwnd, &mut pos);
+                let (width, height) = ui.client();
+                let s = ui.scale.get();
+                let left = ui.side() + MARGIN;
+                let top = if ui.view.borrow().search { 89 } else { 58 };
+                let area = s.rect(left, top, width - left - GUTTER, height - top - FOOT);
+                if PtInRect(&area, pos) != 0 {
+                    ui.columns_menu(point);
+                }
+            }
             WM_CONTEXTMENU if w as HWND == ui.nav => ui.nav_menu(l),
             WM_CONTEXTMENU if w as HWND == ui.pane.tree => ui.tree_menu(l),
             WM_CONTEXTMENU if w as HWND == ui.pane.fields => ui.field_menu(l),
@@ -3930,7 +3970,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 return GetStockObject(DC_BRUSH) as isize;
             }
             WM_ENABLE => {
-                if w == 0 && ui.view.borrow().arrows() {
+                if w == 0 && ui.view.borrow().is_transfers() {
                     SetTimer(hwnd, TRANSFER_TIMER, 150, None);
                 } else {
                     KillTimer(hwnd, TRANSFER_TIMER);
@@ -5003,63 +5043,6 @@ fn a_bar_fills_to_its_percentage_with_text_on_both_sides() {
 }
 
 #[test]
-fn a_folder_in_transfers_opens_from_its_arrow_and_from_the_keyboard() {
-    thread_local! { static SENT: RefCell<Vec<Option<usize>>> = const { RefCell::new(Vec::new()) }; }
-    unsafe {
-        let mut ui = offscreen_window();
-        ui.bus = Bus(Arc::new(|event| {
-            if let Event::Run(Action::Expand, row) = event {
-                SENT.with(|s| s.borrow_mut().push(row));
-            }
-        }));
-        {
-            let mut view = ui.view.borrow_mut();
-            view.location.page = Page::Transfers;
-            let row = |kind, group, child| Row {
-                cells: ["Name", "Complete", "12 B", "Nova", "100%"].map(String::from),
-                saved: Some("done".into()),
-                kind,
-                group,
-                child,
-                ..Default::default()
-            };
-            let folder = row(Kind::Folder, Some(Group { id: 1, open: true }), false);
-            view.rows = Rows::from(vec![folder, row(Kind::File, None, true), row(Kind::Index, None, false)]).into();
-            view.progress = true;
-        }
-        SendMessageW(ui.table, LVM_SETITEMCOUNT, 3, 0);
-        ui.layout(true);
-        let (hwnd, table) = (ui.hwnd, ui.table);
-        APP.with(|app| assert!(app.set(ui).is_ok()));
-        APP.with(|app| {
-            let ui = app.get().unwrap();
-            let press = |row: usize, x: i32| {
-                let mut r = RECT::default();
-                SendMessageW(table, LVM_GETITEMRECT, row, &mut r as *mut _ as isize);
-                let y = (r.top + r.bottom) / 2;
-                SendMessageW(table, WM_LBUTTONDOWN, 1, (y << 16 | ui.scale.get().px(x)) as isize);
-                SENT.take()
-            };
-            assert_eq!(press(0, 12), [Some(0)]);
-            assert_eq!(press(0, 120), []);
-            assert_eq!(press(1, 12), []);
-            assert_eq!(press(2, 12), []);
-            let key = |key: u16| {
-                ui.shortcut(&MSG { hwnd: table, message: WM_KEYDOWN, wParam: key as usize, ..Default::default() });
-                SENT.take()
-            };
-            ui.select(Some(0));
-            assert_eq!(key(VK_RIGHT), []);
-            assert_eq!(key(VK_LEFT), [Some(0)]);
-            assert_eq!(key(VK_RETURN), [Some(0)]);
-            ui.select(Some(2));
-            assert_eq!(key(VK_LEFT), []);
-        });
-        DestroyWindow(hwnd);
-    }
-}
-
-#[test]
 fn settings_keep_each_section_and_stay_open_until_valid() {
     #[derive(Default)]
     struct Sample {
@@ -5214,6 +5197,27 @@ fn tabs_show_each_section_and_a_button_apart_from_them() {
         assert!(!ui.settings(&mut pages, 0));
         KillTimer(ui.hwnd, 80);
         assert_eq!(pages.1, ["3 Stop preserving"]);
+        DestroyWindow(ui.hwnd);
+    }
+}
+
+#[test]
+fn follow_form_checks_the_id_as_it_changes() {
+    unsafe {
+        let ui = offscreen_window();
+        register_page();
+        let dir = tempfile::tempdir().unwrap();
+        let node = nova_core::Nova::open(dir.path()).unwrap();
+        let catalog = Catalog::read(&node).unwrap();
+        let form =
+            PageForm::new(ui.hwnd, &ui.bus, ui.scale.get(), ui.fonts.borrow().form(), &Page::Follow, &catalog, &[])
+                .unwrap();
+        let warning = GetDlgItem(form.panel, FOLLOW_WARNING);
+        assert!(!warning.is_null() && text(warning).is_empty());
+        SetWindowTextW(form.controls[0], w!("xyz"));
+        assert!(text(warning).contains("64"));
+        SetWindowTextW(form.controls[0], wide(&"a0".repeat(32)).as_ptr());
+        assert!(text(warning).is_empty());
         DestroyWindow(ui.hwnd);
     }
 }

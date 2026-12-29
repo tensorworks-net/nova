@@ -154,6 +154,10 @@ pub struct Settings {
     pub extensions: BTreeMap<String, ExtensionSettings>,
 }
 
+fn bittorrent_defaults() -> ExtensionSettings {
+    ExtensionSettings { enabled: true, ..Default::default() }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -171,7 +175,7 @@ impl Default for Settings {
             torrent: Default::default(),
             connection: Default::default(),
             proxy_password: Default::default(),
-            extensions: Default::default(),
+            extensions: BTreeMap::from([(BITTORRENT.to_owned(), bittorrent_defaults())]),
         }
     }
 }
@@ -201,7 +205,8 @@ pub fn load(data_dir: &Path) -> Result<Settings, String> {
                 settings.connection.proxy.get_or_insert(old);
             }
             // BitTorrent seeding follows the bridge and the profile limits. Drop the old global switch on the next save.
-            if let Some(bridge) = settings.extensions.get_mut(BITTORRENT) {
+            {
+                let bridge = settings.extensions.entry(BITTORRENT.to_owned()).or_insert_with(bittorrent_defaults);
                 bridge.options.remove("seed");
                 // Before UPnP was shared, only the BitTorrent option existed.
                 if let Some(old) = bridge.options.remove(FORWARD) {
@@ -327,12 +332,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extensions_default_off_and_persist() {
+    fn only_bittorrent_defaults_on_and_explicit_settings_persist() {
         let dir = std::env::temp_dir().join(format!("nova-ext-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        assert!(!is_enabled(&dir, BITTORRENT));
+        assert!(is_enabled(&dir, BITTORRENT));
         assert!(load(&dir).unwrap().connection.upnp);
         assert!(load(&dir).unwrap().estimate_peers);
         let settings: Settings = serde_json::from_str("{}").unwrap();
@@ -343,10 +348,10 @@ mod tests {
         assert!(!load(&dir).unwrap().connection.upnp);
         let list = states(&dir).unwrap();
         assert_eq!(list.len(), 8);
-        assert!(list.iter().all(|e| !e.enabled));
+        assert!(list[1..].iter().all(|e| !e.enabled));
         assert!(!list[1].enabled);
         assert_eq!(list[0].id, BITTORRENT);
-        assert!(!list[0].enabled);
+        assert!(list[0].enabled);
         assert_eq!(list[0].options[0].id, FORWARD);
 
         set_enabled(&dir, BITTORRENT, true).unwrap();
@@ -376,7 +381,7 @@ mod tests {
         fs::write(dir.join(SETTINGS_FILE), br#"{"extensions":{"ipfs":{"enabled":true}}}"#).unwrap();
         assert_eq!(states(&dir).unwrap().len(), 8);
         assert!(is_enabled(&dir, "ipfs"));
-        assert!(!is_enabled(&dir, BITTORRENT));
+        assert!(is_enabled(&dir, BITTORRENT));
         fs::write(dir.join(SETTINGS_FILE), b"junk").unwrap();
         assert!(load(&dir).is_err());
     }
