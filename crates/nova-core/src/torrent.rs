@@ -1166,7 +1166,13 @@ mod preservation_tests {
         }
         swarm::TEST_PEER.set(None);
         rt.block_on(seed.stop());
-        let mut meta = Nova::open(root.join("meta")).unwrap();
+        // From here on only Nova peers may help.
+        let nova_only = |name: &str| {
+            let node = Nova::open(root.join(name)).unwrap();
+            node.set_extension(BITTORRENT, false).unwrap();
+            node
+        };
+        let mut meta = nova_only("meta");
         meta.set_peers(vec![local(server.port)]);
         meta.fetch_light(&v.id, Some(&v.signer)).unwrap();
         let status = meta.replicate(&v.index_id, Policy { content: false, ..Default::default() }).unwrap();
@@ -1182,7 +1188,7 @@ mod preservation_tests {
         assert_eq!(protocol::catalog(&publisher.files, &next.id).unwrap().0.content, directory.content);
         drop(server);
         drop(publisher);
-        let mut reader = Nova::open(root.join("reader")).unwrap();
+        let mut reader = nova_only("reader");
         reader.set_peers(peers.clone());
         let status = reader.fetch_light(&v.id, Some(&v.signer)).unwrap();
         assert!(matches!(status, crate::FetchOutcome::Done { .. }));
@@ -1193,7 +1199,7 @@ mod preservation_tests {
         let original = fs::read(&tampered).unwrap();
         fs::write(&tampered, vec![0u8; original.len()]).unwrap();
         let restart = root.join("restart");
-        let mut interrupted = Nova::open(&restart).unwrap();
+        let mut interrupted = nova_only("restart");
         interrupted.set_peers(peers.clone());
         interrupted.fetch_light(&v.id, Some(&v.signer)).unwrap();
         let chosen = interrupted.file(&v.index_id, 1).unwrap();
@@ -1255,7 +1261,7 @@ mod preservation_tests {
         assert!(nobody.accept().is_err(), "a peer was asked");
         reader.remove_replication(&v.index_id).unwrap();
         let pins = reader.serve_direct().unwrap();
-        let mut copy = Nova::open(root.join("copy")).unwrap();
+        let mut copy = nova_only("copy");
         copy.set_peers(vec![local(pins.port)]);
         let copied = copy.download(&chosen, &main, Some(&root.join("from-pins")), |_| {}).unwrap();
         assert_eq!(fs::read(&copied[0]).unwrap(), content);
