@@ -948,6 +948,7 @@ mod tests {
         let node = crate::Nova::open(root.path()).unwrap();
         let mut bridge = Bridge::new(root.path());
         bridge.opts.disable_dht = true;
+        node.set_extension(crate::BITTORRENT, false).unwrap();
         assert!(bridge.session().await.is_err());
         node.set_extension(crate::BITTORRENT, true).unwrap();
         bridge.session().await.unwrap();
@@ -1147,6 +1148,7 @@ mod preservation_tests {
             n.set_peers(vec![local(server.port)]);
             n.fetch_light(&v.id, Some(&v.signer)).unwrap();
             let policy = Policy { budget: Some(260000), metadata: false, prefixes, ..Default::default() };
+            n.set_extension(BITTORRENT, false).unwrap();
             let off = n.replicate(&v.index_id, policy.clone()).unwrap();
             assert!(off.failed > 0);
             n.set_extension(BITTORRENT, true).unwrap();

@@ -391,7 +391,9 @@ fn shared_limits_migrate_and_old_options_update_the_same_profile() {
     assert_eq!(profile["seeding_limits"], values);
     assert!(profile["torrent"].get("seed_ratio").is_none());
     assert_eq!(profile["torrent"]["seed_action"], "remove");
-    assert!(profile["extensions"].as_object().unwrap().is_empty());
+    let extensions = profile["extensions"].as_object().unwrap();
+    assert_eq!(extensions.keys().collect::<Vec<_>>(), ["bittorrent"], "only the default is saved");
+    assert_eq!(extensions["bittorrent"]["enabled"], true);
     let bt = call(&["bittorrent"]);
     for key in ["seed_ratio", "seed_minutes", "inactive_minutes", "require_all"] {
         assert_eq!(bt["torrent"][key], values[key]);
