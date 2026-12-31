@@ -7,8 +7,8 @@ Bridges have no external keyword search, directory browser, crawler or
 general client command interface.
 
 BitTorrent starts enabled. All other bridges start disabled. Choose sources in
-**Settings > Bridges** or with `nova-cli bridge ID on`. Run `nova-cli settings`
-for IDs and `nova-cli bridge ID off` to disable one. **Settings > Peers >
+**Settings > Bridges** or with `nova bridge ID on`. Run `nova settings`
+for IDs and `nova bridge ID off` to disable one. **Settings > Peers >
 Private peers only** pauses all bridges without clearing your selections.
 External sources can be added only to public indexes you own.
 
@@ -32,10 +32,10 @@ Changing the proxy server, type or username requires reentering the
 password. Disabling authentication clears it.
 
 ```sh
-nova-cli connection --list-interfaces
-nova-cli connection --proxy-type socks5 --proxy 127.0.0.1:1080 --proxy-lookup on
-nova-cli connection --proxy-username example --proxy-password-stdin
-nova-cli connection --proxy off
+nova connection --list-interfaces
+nova connection --proxy-type socks5 --proxy 127.0.0.1:1080 --proxy-lookup on
+nova connection --proxy-username example --proxy-password-stdin
+nova connection --proxy off
 ```
 
 To use a VPN, connect it first and select its **Network interface**.
@@ -46,9 +46,9 @@ Nova blocks new connections if the chosen interface or address disappears.
 It does not start the VPN or change routing for other applications.
 
 ```sh
-nova-cli connection --interface wg0 --dns-server 10.0.0.1
-nova-cli connection --bind-ip 10.0.0.2
-nova-cli connection --interface off --bind-ip off --dns-server off
+nova connection --interface wg0 --dns-server 10.0.0.1
+nova connection --bind-ip 10.0.0.2
+nova connection --interface off --bind-ip off --dns-server off
 ```
 
 With an interface or IP binding alone, BitTorrent can use incoming and
@@ -72,14 +72,14 @@ Choose **Import torrents** to add a
 torrent's file list to an index. You can also import from the command line.
 
 ```sh
-nova-cli import INDEX survey.torrent
+nova import INDEX survey.torrent
 ```
 
 Nova supports v1, hybrid and v2 torrents. You can search the file list
 before downloading any pieces. Nova checks incoming pieces against the
 torrent's hashes. A folder and a matching torrent can share one index entry.
 The enabled bridge may contact trackers, the DHT and BitTorrent peers
-during downloads and preservation. Use `nova-cli bridge bittorrent off`
+during downloads and preservation. Use `nova bridge bittorrent off`
 to stop contact with BitTorrent peers.
 
 ### Create a torrent
@@ -97,8 +97,8 @@ an index containing it. Anyone with the `.torrent` file can see all its
 tracker URLs, including any personal keys.
 
 ```sh
-nova-cli create-torrent ./survey survey.torrent
-nova-cli create-torrent ./report.pdf report.torrent --tracker https://tracker.example/announce --seed INDEX
+nova create-torrent ./survey survey.torrent
+nova create-torrent ./report.pdf report.torrent --tracker https://tracker.example/announce --seed INDEX
 ```
 
 Repeat `--tracker` to include more trackers. Add `--private` to mark the
@@ -115,13 +115,13 @@ ones that cross files. If verification fails, the entry stays in the index
 and Nova adds nothing to the seed list.
 
 ```sh
-nova-cli bittorrent on
-nova-cli seed-torrent INDEX survey.torrent ./survey
-nova-cli serve
+nova bittorrent on
+nova seed-torrent INDEX survey.torrent ./survey
+nova serve
 ```
 
 `seed-torrent` adds the torrent if needed. It also works with v2 and hybrid
-torrents. Leave the desktop app or `nova-cli serve` running to seed. They
+torrents. Leave the desktop app or `nova serve` running to seed. They
 share the same seed list when using the same profile.
 
 ### Monitor transfers and set limits
@@ -146,9 +146,9 @@ Tracker updates are best effort. Turning off BitTorrent or changing the
 connection can prevent a final update.
 
 ```sh
-nova-cli torrent-status INDEX FILE_ID
-nova-cli seeding
-nova-cli seeding-limits --ratio 1.5 --minutes 120
+nova torrent-status INDEX FILE_ID
+nova seeding
+nova seeding-limits --ratio 1.5 --minutes 120
 ```
 
 The CLI reads live activity from this profile, including another running
@@ -163,15 +163,15 @@ supplied. Choose **Settings > BitTorrent > At a seeding limit** to set the
 torrent action. The default stops that torrent at the first limit.
 
 ```sh
-nova-cli seeding-limits --inactive-minutes 30 --require-all on
-nova-cli bittorrent --seed-action stop
-nova-cli seeding-limits --ratio 0 --minutes 0 --inactive-minutes 0
+nova seeding-limits --inactive-minutes 30 --require-all on
+nova bittorrent --seed-action stop
+nova seeding-limits --ratio 0 --minutes 0 --inactive-minutes 0
 ```
 
 The stop action keeps your files. Remove retires the seed. Remove and
 delete also frees unneeded seed data in Nova’s store. Super seeding
 advertises individual pieces to peers. **Stop seeding** or
-`nova-cli seeding --stop INFOHASH` stops sharing the torrent and leaves
+`nova seeding --stop INFOHASH` stops sharing the torrent and leaves
 your files in place. Deleting a transfer also stops BitTorrent seeding
 for the files it saved, even when you keep the downloads. Clearing history
 leaves seeds intact.
@@ -188,7 +188,7 @@ list. Volunteer copies are never seeded to BitTorrent.
 
 ### Connections and queueing
 
-The earlier `nova-cli bittorrent --proxy` option updates the same
+The earlier `nova bittorrent --proxy` option updates the same
 [app-wide connection](#connection). Existing SOCKS5 profiles migrate
 automatically. Use **Settings > BitTorrent** for the peer protocol, connection
 limits and upload slots. Open **IP filtering** to select a local filter file
@@ -216,13 +216,13 @@ only to public torrents. **Append trackers from list URL** reads up to
 caches the list locally. Use `--tracker-list-url off` to remove it.
 
 ```sh
-nova-cli bittorrent --protocol tcp --max-connections 300 --connections-per-torrent 60
-nova-cli bittorrent --upload-slots 12 --slots-per-torrent 3 --filter-path blocklist.p2p
-nova-cli bittorrent --dht off --pex off --local-discovery off --anonymous on
-nova-cli bittorrent --queueing on --max-downloads 3 --max-uploads 3 --max-active 5
-nova-cli bittorrent --ignore-slow on --slow-download-kib 2 --slow-upload-kib 2 --slow-seconds 60
-nova-cli bittorrent --append-trackers on --tracker https://tracker.example.org/announce
-nova-cli bittorrent --tracker-list-url https://example.org/trackers.txt
+nova bittorrent --protocol tcp --max-connections 300 --connections-per-torrent 60
+nova bittorrent --upload-slots 12 --slots-per-torrent 3 --filter-path blocklist.p2p
+nova bittorrent --dht off --pex off --local-discovery off --anonymous on
+nova bittorrent --queueing on --max-downloads 3 --max-uploads 3 --max-active 5
+nova bittorrent --ignore-slow on --slow-download-kib 2 --slow-upload-kib 2 --slow-seconds 60
+nova bittorrent --append-trackers on --tracker https://tracker.example.org/announce
+nova bittorrent --tracker-list-url https://example.org/trackers.txt
 ```
 
 With direct connections, peers use TCP and uTP, with IPv4 and IPv6. Nova chooses a port the
@@ -231,7 +231,7 @@ Use UPnP port forwarding from my router** applies to Nova and enabled bridges.
 Nova requests mappings for the listening protocols, renews them while active
 and requests removal when forwarding stops. If your router does not support
 UPnP, you can forward the BitTorrent ports to this computer yourself. You can change the port in
-**Settings > BitTorrent** or with `nova-cli bittorrent --port 28000`.
+**Settings > BitTorrent** or with `nova bittorrent --port 28000`.
 
 ### Private trackers
 
@@ -260,8 +260,8 @@ torrent in an index, import it explicitly from that index.
 With the BitTorrent bridge enabled, the CLI can also download directly.
 
 ```sh
-nova-cli download-torrent survey.torrent --output ./downloads
-nova-cli download-torrent "$MAGNET_LINK"
+nova download-torrent survey.torrent --output ./downloads
+nova download-torrent "$MAGNET_LINK"
 ```
 
 A magnet link only holds a hash, so Nova asks BitTorrent peers for the list of
@@ -276,17 +276,17 @@ API port 5001 and a known file CID, byte count and BLAKE3 hash, run
 
 ```sh
 export NOVA_KUBO_PORT=5001
-nova-cli bridge ipfs on
-nova-cli import-source INDEX "ipfs://CID" dataset.bin BYTE_COUNT BLAKE3_HEX
+nova bridge ipfs on
+nova import-source INDEX "ipfs://CID" dataset.bin BYTE_COUNT BLAKE3_HEX
 ```
 
 To attach another source to an existing entry, choose the file or a single
 folder member. Enable its bridge first.
 
 ```sh
-nova-cli bridge http on
-nova-cli attach-source INDEX FILE_ID "https://files.example/dataset.bin"
-nova-cli attach-source INDEX FOLDER_ID "https://files.example/data.bin" --path subdir/data.bin
+nova bridge http on
+nova attach-source INDEX FILE_ID "https://files.example/dataset.bin"
+nova attach-source INDEX FOLDER_ID "https://files.example/data.bin" --path subdir/data.bin
 ```
 
 Replace the uppercase placeholders with your own values. Quote the locator,
@@ -348,12 +348,12 @@ Set `NOVA_NNTP_HOST` to the provider hostname. Nova uses TLS on port 563
 unless you set `NOVA_NNTP_PORT`. If login is required, supply
 `NOVA_NNTP_USER` and `NOVA_NNTP_PASSWORD` in the process environment.
 These settings stay local. Enable **Usenet bridge** in Settings or run
-`nova-cli usenet on`. Choose the command that fits the entry.
+`nova usenet on`. Choose the command that fits the entry.
 
 ```sh
-nova-cli import-nzb INDEX release.nzb dataset.bin BYTE_COUNT BLAKE3_HEX
-nova-cli attach-nzb INDEX FILE_ID release.nzb
-nova-cli attach-nzb INDEX FOLDER_ID release.nzb --path data/part.bin --number 2
+nova import-nzb INDEX release.nzb dataset.bin BYTE_COUNT BLAKE3_HEX
+nova attach-nzb INDEX FILE_ID release.nzb
+nova attach-nzb INDEX FOLDER_ID release.nzb --path data/part.bin --number 2
 ```
 
 `--number` counts files in the NZB from 1 and defaults to the first.
@@ -371,7 +371,7 @@ new article and verifies the final native root before sharing the file.
 The Usenet bridge is off by default. Enabling it lets downloads contact
 your provider and consume your allowance. Background preservation uses
 Nova's verified ranges and does not initiate Usenet requests. Use
-`nova-cli usenet off` to disable Usenet. Private indexes and **Private
+`nova usenet off` to disable Usenet. Private indexes and **Private
 peers only** exclude this bridge. The importer handles the posted bytes
 directly, without archive extraction or PAR2 repair.
 

@@ -1,7 +1,9 @@
 # Install Nova
 
 Download Nova from the [latest release](https://github.com/tensorworks-net/nova/releases/latest).
-Every download contains the desktop app and the command-line client `nova-cli`.
+Every download contains the desktop app and the command-line client `nova`.
+Releases through 0.4.0 used `nova-cli`. When upgrading, change that command
+to `nova` in your scripts.
 
 The builds have no verified publisher yet. Windows and macOS therefore warn you
 the first time. Only continue with a file from the release page. You can
@@ -12,19 +14,18 @@ the first time. Only continue with a file from the release page. You can
 You need Windows 10 version 1703 or newer on an x64 PC.
 
 - **Installer:** open the `.msi` file. It installs Nova for all users, adds a
-  Start menu shortcut and adds the install folder to the system `PATH`.
-  Close and reopen your terminal, then run `nova-cli --help`. The command
-  `nova` opens the desktop app. Removing Nova in **Settings > Apps** also
-  removes the folder from `PATH`.
-- **Without installation:** extract the `.zip` file and open `nova.exe`.
+  Start menu shortcut and adds the `bin` folder to the system `PATH`.
+  Close and reopen your terminal, then run `nova --help`. Removing Nova
+  in **Settings > Apps** also removes the folder from `PATH`.
+- **Without installation:** extract the `.zip` file and open `nova-desktop.exe`.
   To use the CLI, open PowerShell in the extracted folder and run
-  `.\nova-cli.exe --help`.
+  `.\nova.exe --help`.
 
-The original 0.2.0 MSI left `PATH` unchanged. With that installer, run the
-CLI by its full path in PowerShell.
+If another program already uses the command, run the installed CLI by its
+full path in PowerShell.
 
 ```powershell
-& "$env:ProgramFiles\Tensorworks\Nova\nova-cli.exe" --help
+& "$env:ProgramFiles\Tensorworks\Nova\bin\nova.exe" --help
 ```
 
 If Windows shows **Windows protected your PC**, choose **More info > Run anyway**.
@@ -39,8 +40,10 @@ silicon and Intel.
 3. Open **System Settings > Privacy & Security**, scroll down and choose **Open
    Anyway** next to Nova. You only do this once for each version.
 
-To use `nova-cli`, copy it from the disk image to a folder in your path and
-allow it with `xattr -d com.apple.quarantine nova-cli`.
+To use the CLI, copy the file named `nova` from the disk image into a folder
+on your `PATH`. In that folder, run `xattr -d com.apple.quarantine ./nova`,
+then check `nova --help`. If you already use another `nova` command, keep the
+file in a separate folder and run it by its full path.
 
 ## Linux
 
@@ -51,10 +54,13 @@ The packages are for x64.
 
   ```sh
   sudo apt install ./Nova-*-linux-x64.deb
+  nova --help
   ```
 
 - **Other systems, or without installation:** extract the `.tar.gz` file and run
-  `nova`. It needs GTK 3, OpenSSL 3 and glibc 2.34 or newer.
+  `./nova-desktop` for the app or `./nova --help` for the CLI. The app needs
+  GTK 3, OpenSSL 3 and glibc 2.34 or newer. Use this archive if another
+  package such as OpenStack's `python3-novaclient` owns `/usr/bin/nova`.
 
 File previews also need WebKitGTK 4.1 and `bubblewrap`. The `.deb` file
 recommends both.

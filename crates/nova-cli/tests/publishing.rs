@@ -5,7 +5,7 @@ use std::process::Command;
 fn configure_publish_and_revoke_from_cli() {
     let profile = tempfile::tempdir().unwrap();
     let run = |args: &[&str], ok: bool| {
-        let out = Command::new(env!("CARGO_BIN_EXE_nova-cli"))
+        let out = Command::new(env!("CARGO_BIN_EXE_nova"))
             .env("NOVA_KEYSTORE", "0")
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
             .env("NOVA_DATA_DIR", profile.path())

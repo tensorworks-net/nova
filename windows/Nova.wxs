@@ -11,16 +11,19 @@
       <Directory Id="CompanyFolder" Name="Tensorworks">
         <Directory Id="INSTALLFOLDER" Name="Nova">
           <Component Id="Desktop">
-            <File Source="$(Payload)\nova.exe" KeyPath="yes">
+            <!-- Preserve the path used by login and link handlers on upgrade. -->
+            <File Id="NovaDesktop" Source="$(Payload)\nova-desktop.exe" Name="nova.exe" KeyPath="yes">
               <Shortcut Id="NovaShortcut" Name="Nova" Directory="ProgramMenuFolder"
                         Advertise="yes" WorkingDirectory="INSTALLFOLDER" Icon="Nova.ico" />
             </File>
           </Component>
-          <Component Id="CommandLine">
-            <File Source="$(Payload)\nova-cli.exe" KeyPath="yes" />
-            <Environment Id="NovaCliPath" Name="Path" Value="[INSTALLFOLDER]"
-                         Action="set" Part="last" System="yes" Permanent="no" />
-          </Component>
+          <Directory Id="BINFOLDER" Name="bin">
+            <Component Id="CommandLine">
+              <File Id="NovaCli" Source="$(Payload)\nova.exe" KeyPath="yes" />
+              <Environment Id="NovaCliPath" Name="Path" Value="[BINFOLDER]"
+                           Action="set" Part="last" System="yes" Permanent="no" />
+            </Component>
+          </Directory>
           <Component Id="License">
             <File Source="$(Payload)\LICENSE" KeyPath="yes" />
           </Component>

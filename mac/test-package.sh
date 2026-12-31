@@ -11,11 +11,12 @@ cleanup() {
 trap cleanup EXIT
 hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$1"
 app="$mount/Nova.app"
-cli="$mount/nova-cli"
+cli="$mount/nova"
 test -L "$mount/Applications"
 test -s "$mount/LICENSE"
 lipo "$app/Contents/MacOS/nova" -verify_arch arm64 x86_64
 lipo "$cli" -verify_arch arm64 x86_64
 codesign --verify --strict --all-architectures "$app"
 codesign --verify --strict --all-architectures "$cli"
-NOVA_KEYSTORE=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null NOVA_DATA_DIR="$work/profile" "$cli" --version
+export NOVA_KEYSTORE=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null NOVA_DATA_DIR="$work/profile"
+"$cli" --version | grep -Ex "nova [0-9]+\.[0-9]+\.[0-9]+"

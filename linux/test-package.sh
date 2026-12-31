@@ -7,7 +7,7 @@ out=$(cd "${1:-"$(dirname "$0")/../target/linux"}" && pwd)
 (cd "$out" && sha256sum --check SHA256SUMS)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export NOVA_KEYSTORE=0 NOVA_DATA_DIR="$work/profile"
+export NOVA_KEYSTORE=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null NOVA_DATA_DIR="$work/profile"
 
 # starts PROGRAM: it opens a window and stays.
 starts() {
@@ -18,15 +18,16 @@ starts() {
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -q "$out"/Nova-*-linux-x64.deb >/dev/null
-nova-cli --version
+[ "$(command -v nova)" = /usr/bin/nova ]
+nova --version | grep -Fx "nova $(dpkg-query -W -f '${Version}' tensorworks-nova)"
 starts /usr/lib/tensorworks-nova/nova
 desktop-file-validate /usr/share/applications/net.tensorworks.nova.desktop
 mkdir "$work/archive"
 tar -C "$work/archive" -xzf "$out"/Nova-*-linux-x64.tar.gz
-"$work"/archive/Nova-*/nova-cli --version
-starts "$(echo "$work"/archive/Nova-*/nova)"
+"$work"/archive/Nova-*/nova --version
+starts "$(echo "$work"/archive/Nova-*/nova-desktop)"
 apt-get remove -y -q tensorworks-nova >/dev/null
-for path in /usr/lib/tensorworks-nova /usr/bin/nova-cli /usr/share/applications/net.tensorworks.nova.desktop; do
+for path in /usr/lib/tensorworks-nova /usr/bin/nova /usr/share/applications/net.tensorworks.nova.desktop; do
   if [ -e "$path" ]; then echo "$path is still there." >&2; exit 1; fi
 done
 echo "The Linux packages work."

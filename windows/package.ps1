@@ -33,7 +33,7 @@ function Set-NovaSignature([string]$Path) {
 }
 
 try {
-    foreach ($file in 'nova.exe', 'nova-cli.exe') {
+    foreach ($file in 'nova-desktop.exe', 'nova.exe') {
         $path = Join-Path $Bin $file
         $bytes = [IO.File]::ReadAllBytes((Resolve-Path $path).Path)
         $pe = [BitConverter]::ToInt32($bytes, 0x3c)
@@ -64,7 +64,7 @@ try {
                 'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
         } | ConvertTo-Json | Set-Content -Encoding Ascii "$work\signing.json"
         Set-NovaSignature "$payload\nova.exe"
-        Set-NovaSignature "$payload\nova-cli.exe"
+        Set-NovaSignature "$payload\nova-desktop.exe"
     }
     $msi = "$payload\Nova-$version-x64.msi"
     & "$work\wix\tools\net6.0\any\wix.exe" build "$PSScriptRoot\Nova.wxs" -arch x64 -d "Version=$version" `

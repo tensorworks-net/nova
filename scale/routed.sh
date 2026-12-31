@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Two subnets joined by a router that also runs the seed. Build nova-cli and nova-scale in release mode first.
+# Two subnets joined by a router that also runs the seed. Build nova and nova-scale in release mode first.
 set -eu
 target=${CARGO_TARGET_DIR:-target}/release
-SCALE=$(realpath "$target/nova-scale") CLI=$(realpath "$target/nova-cli")
+SCALE=$(realpath "$target/nova-scale") CLI=$(realpath "$target/nova")
 export SCALE CLI
 unshare -Urnm --propagation private bash -se <<'PRIVATE'
 set -eu

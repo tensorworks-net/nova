@@ -82,7 +82,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct Cli {
-    #[arg(long, default_value = "target/release/nova-cli")]
+    #[arg(long, default_value = "target/release/nova")]
     cli: PathBuf,
 }
 

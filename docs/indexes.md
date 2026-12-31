@@ -2,11 +2,11 @@
 
 The first time you publish, choose **Copy index ID**. This ID stays the same
 for the life of the index. Later publishes show **Published successfully**
-in the status bar. In the JSON from `nova-cli publish`, share `index_id`.
+in the status bar. In the JSON from `nova publish`, share `index_id`.
 The `id` field identifies the individual version.
 
 Paste the ID or the URL of the index into **Follow index**, or run
-`nova-cli follow INDEX_ID`. Nova checks the publisher's signature and chain of
+`nova follow INDEX_ID`. Nova checks the publisher's signature and chain of
 versions before downloading metadata for the newest verified version it finds.
 Followers keep checking for updates. For a new signer, [verify the public
 key](README.md#follow-a-collection) before approving it.
@@ -90,10 +90,10 @@ Nova stops when it detects a fork. It cannot merge published branches.
 
 ### Command line
 
-Use `nova-cli publishing-keys INDEX` to inspect the policy and current
+Use `nova publishing-keys INDEX` to inspect the policy and current
 version. Save just the `policy` object as JSON. For first publication you
 can create the file directly. Replace the placeholders with full public
-keys from `nova-cli keys`.
+keys from `nova keys`.
 
 ```json
 {
@@ -105,17 +105,17 @@ keys from `nova-cli keys`.
 ```
 
 ```sh
-nova-cli publish LOCAL_ID owner --policy policy.json
-nova-cli publishing-keys LOCAL_ID
-nova-cli publish LOCAL_ID issuer --policy edited.json --parent REVIEWED_VERSION_HASH
-nova-cli checkout FOLLOWED_INDEX_ID
-nova-cli checkout LOCAL_ID
-nova-cli publish LOCAL_ID writer
+nova publish LOCAL_ID owner --policy policy.json
+nova publishing-keys LOCAL_ID
+nova publish LOCAL_ID issuer --policy edited.json --parent REVIEWED_VERSION_HASH
+nova checkout FOLLOWED_INDEX_ID
+nova checkout LOCAL_ID
+nova publish LOCAL_ID writer
 ```
 
 Use `--also KEY_NAME` once for each additional signature. With
 `--passphrase-stdin`, supply one line per protected key in argument order.
-Use `nova-cli versions INDEX` to see which keys approved each version.
+Use `nova versions INDEX` to see which keys approved each version.
 
 ## Link to an entry
 
@@ -144,7 +144,7 @@ private or encrypted index. Historical reads require the signed records to
 be available locally or from peers. They do not restore files or change the
 version you follow.
 
-Use `nova-cli resolve URL` to read a published record from your library as JSON.
+Use `nova resolve URL` to read a published record from your library as JSON.
 The result includes the version URL and, for removed entries, `removed_in`.
 
 ## Open Nova links
@@ -175,7 +175,7 @@ and a double click opens them.
 An entry holds the index ID and a version, never a key. Private and
 encrypted indexes therefore cannot be listed, but they can list public ones.
 Publishing updates each entry to the newest version Nova knows. Followers
-then receive later versions as usual. The CLI has `nova-cli add-index`.
+then receive later versions as usual. The CLI has `nova add-index`.
 
 To add something you found to an index of your own, right-click the file,
 folder or index and choose **Add to index**. It works in file lists, in the
@@ -183,13 +183,13 @@ files of a folder and on indexes in the sidebar. The new entry points to
 the same contents. Download the file separately to serve it to readers.
 Entries of private and encrypted indexes cannot be added elsewhere, and
 files can only be added this way to public indexes. The CLI has
-`nova-cli add-from`.
+`nova add-from`.
 
 ## History
 
 Items in your index that are new or changed since its last version have an amber
 background until you publish. **Publish** is gray while nothing has changed, and
-`nova-cli publish` then returns an error.
+`nova publish` then returns an error.
 
 **Index details > History** lists every published version, for your own indexes
 and those you follow. Select one to see which entries it added, changed and
@@ -201,9 +201,9 @@ Versions from before you followed an index are fetched from peers. Dates are
 when this device published or received a version, as versions have no date.
 
 ```
-nova-cli versions INDEX                # all versions
-nova-cli versions INDEX 3              # what version 3 changed
-nova-cli versions INDEX unpublished
+nova versions INDEX                # all versions
+nova versions INDEX 3              # what version 3 changed
+nova versions INDEX unpublished
 ```
 
 [All guides](README.md)

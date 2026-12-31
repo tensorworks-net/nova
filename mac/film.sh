@@ -4,7 +4,7 @@
 #   mac/film.sh [options]
 #
 #   --app FILE         the application (default: target/mac/Nova.app)
-#   --cli FILE         the command line client that makes the demo files (default: target/mac/nova-cli)
+#   --cli FILE         the command line client that makes the demo files (default: target/mac/nova)
 #   --out FILE         the video (default: target/mac/nova.mov)
 #   --profile FOLDER   an existing profile to show (default: a new one with demo files, offline)
 #   --size WxH         size of the window (default: 1280x760)
@@ -70,7 +70,7 @@ set frontmost to true"; }
 wait_for() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 0.3; done; }
 
 main() {
-  local app="$ROOT/target/mac/Nova.app" cli="$ROOT/target/mac/nova-cli" out="$ROOT/target/mac/nova.mov"
+  local app="$ROOT/target/mac/Nova.app" cli="$ROOT/target/mac/nova" out="$ROOT/target/mac/nova.mov"
   local profile="" size=1280x760
   while [ $# -gt 0 ]; do
     case $1 in

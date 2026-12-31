@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "nova-desktop"
+path = "src/main.rs"
+
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
 

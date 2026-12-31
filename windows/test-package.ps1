@@ -21,16 +21,17 @@ function Invoke-Installer([string]$Operation, [string]$Properties = '') {
 }
 
 function Test-Payload([string]$Folder) {
-    foreach ($file in 'nova.exe', 'nova-cli.exe', 'LICENSE') {
-        if ((Get-FileHash "$Folder\$file").Hash -ne (Get-FileHash "$Out\$file").Hash) {
+    $sources = @{ 'nova.exe' = 'nova-desktop.exe'; 'bin\nova.exe' = 'nova.exe'; 'LICENSE' = 'LICENSE' }
+    foreach ($file in $sources.Keys) {
+        if ((Get-FileHash "$Folder\$file").Hash -ne (Get-FileHash "$Out\$($sources[$file])").Hash) {
             throw "The MSI payload differs for $file."
         }
     }
     $env:NOVA_KEYSTORE = '0'
     $env:DBUS_SESSION_BUS_ADDRESS = 'unix:path=/dev/null'
     $env:NOVA_DATA_DIR = "$work\profile"
-    & "$Folder\nova-cli.exe" --version
-    if ($LASTEXITCODE) { throw 'CLI smoke test failed.' }
+    $version = & "$Folder\bin\nova.exe" --version
+    if ($LASTEXITCODE -or $version -notmatch '^nova \d+\.\d+\.\d+$') { throw 'CLI smoke test failed.' }
 }
 
 function Get-MachinePathEntries {
@@ -40,7 +41,8 @@ function Get-MachinePathEntries {
 
 try {
     Invoke-Installer a "TARGETDIR=`"$work\extract`""
-    $exe = @(Get-ChildItem "$work\extract" -Recurse -Filter nova.exe)
+    $exe = @(Get-ChildItem "$work\extract" -Recurse -Filter nova.exe |
+        Where-Object { $_.Directory.Name -ne 'bin' })
     if ($exe.Count -ne 1) { throw 'Desktop executable missing or duplicated.' }
     Test-Payload $exe[0].DirectoryName
 
@@ -49,7 +51,7 @@ try {
         $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Nova.lnk'
         $hosted = $env:TF_BUILD -eq 'True' -or $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
         $before = @(Get-MachinePathEntries)
-        if (!$hosted -or (Test-Path $folder) -or (Test-Path $shortcut) -or $before -contains $folder) {
+        if (!$hosted -or (Test-Path $folder) -or (Test-Path $shortcut) -or $before -contains "$folder\bin") {
             throw 'Installation tests require a clean CI agent.'
         }
         $originalPath = $env:Path
@@ -59,9 +61,9 @@ try {
             if (!(Test-Path $shortcut)) { throw 'Start menu shortcut missing.' }
             # The running shell still has its original PATH after installation.
             $env:Path = (Get-MachinePathEntries) -join ';'
-            if ($env:Path -ne (($before + $folder) -join ';')) { throw 'Expected Nova appended to the machine PATH.' }
-            if ((Get-Command nova-cli -CommandType Application).Path -ne "$folder\nova-cli.exe") {
-                throw 'nova-cli did not resolve to the installed executable.'
+            if ($env:Path -ne (($before + "$folder\bin") -join ';')) { throw 'Expected Nova appended to the machine PATH.' }
+            if ((Get-Command nova -CommandType Application).Path -ne "$folder\bin\nova.exe") {
+                throw 'nova did not resolve to the installed executable.'
             }
         } finally {
             $env:Path = $originalPath

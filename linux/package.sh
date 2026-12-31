@@ -3,7 +3,7 @@
 #
 #   linux/package.sh [--bin FOLDER] [--out FOLDER]
 #
-#   --bin FOLDER   where nova and nova-cli are (default: target/release)
+#   --bin FOLDER   where nova-desktop and nova are (default: target/release)
 #   --out FOLDER   where the results go (default: target/linux)
 #
 # Build on the oldest system to support, as Nova needs a C library at least as new as the one there.
@@ -22,8 +22,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml")
-[ "$("$bin/nova-cli" --version)" = "nova-cli $version" ] || { echo "nova-cli is not version $version." >&2; exit 1; }
-for program in nova nova-cli; do
+[ "$("$bin/nova" --version)" = "nova $version" ] || { echo "nova is not version $version." >&2; exit 1; }
+for program in nova-desktop nova; do
   file -b "$bin/$program" | grep -q 'ELF 64-bit.*x86-64' || { echo "$program is not an x64 Linux program." >&2; exit 1; }
 done
 mkdir -p "$out"
@@ -34,21 +34,20 @@ umask 022
 
 folder="$work/Nova-$version"
 mkdir "$folder"
-install -m 755 "$bin/nova" "$bin/nova-cli" "$folder"
+install -m 755 "$bin/nova-desktop" "$bin/nova" "$folder"
 install -m 644 "$ROOT/LICENSE" "$folder"
 tar --owner=0 --group=0 --numeric-owner -C "$work" -czf "$out/Nova-$version-linux-x64.tar.gz" "Nova-$version"
 
-# OpenStack has a "nova" command of its own, so only nova-cli goes in the path.
+# Keep the desktop path used by existing login and link handlers.
 root="$work/root"
-install -D -m 755 -t "$root/usr/lib/$NAME" "$bin/nova" "$bin/nova-cli"
-mkdir -p "$root/usr/bin"
-ln -s "../lib/$NAME/nova-cli" "$root/usr/bin/nova-cli"
+install -D -m 755 "$bin/nova-desktop" "$root/usr/lib/$NAME/nova"
+install -D -m 755 "$bin/nova" "$root/usr/bin/nova"
 install -D -m 644 "$ROOT/linux/$ID.desktop" "$root/usr/share/applications/$ID.desktop"
 install -D -m 644 "$ROOT/crates/nova-desktop/icons/nova.svg" "$root/usr/share/icons/hicolor/scalable/apps/$ID.svg"
 install -D -m 644 "$ROOT/LICENSE" "$root/usr/share/doc/$NAME/copyright"
 mkdir -p "$work/debian" "$root/DEBIAN"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: amd64\n' "$NAME" "$NAME" >"$work/debian/control"
-depends=$(cd "$work" && dpkg-shlibdeps -O "root/usr/lib/$NAME/nova" "root/usr/lib/$NAME/nova-cli" | sed -n 's/^shlibs:Depends=//p')
+depends=$(cd "$work" && dpkg-shlibdeps -O "root/usr/lib/$NAME/nova" "root/usr/bin/nova" | sed -n 's/^shlibs:Depends=//p')
 [ -n "$depends" ] || { echo "The needed libraries are unknown." >&2; exit 1; }
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: $NAME

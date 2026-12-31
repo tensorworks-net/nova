@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run scenarios with real nodes, each in namespaces of its own that end with it: lab.sh [-j jobs] [scenario...]
-# Needs root for the namespaces, and aria2 and faketime for some scenarios. Build nova-cli and nova-scale in release mode first.
+# Needs root for the namespaces, and aria2 and faketime for some scenarios. Build nova and nova-scale in release mode first.
 set -eu
 jobs=4
 [ "${1:-}" = -j ] && jobs=$2 && shift 2
 target=${CARGO_TARGET_DIR:-target}/release
-SCALE=$(realpath "$target/nova-scale") CLI=$(realpath "$target/nova-cli")
+SCALE=$(realpath "$target/nova-scale") CLI=$(realpath "$target/nova")
 export SCALE CLI
 [ $# -gt 0 ] || set -- $("$SCALE" lab)
 TMPDIR=$(mktemp -d)

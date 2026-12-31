@@ -44,12 +44,12 @@ uploads resume. Choose the [action for torrents](bridges.md#monitor-transfers-an
 under **Settings > BitTorrent > At a seeding limit**.
 
 ```sh
-nova-cli seeding-limits
-nova-cli seeding-limits --ratio 1.5 --minutes 120 --inactive-minutes 30 --require-all off
-nova-cli seeding-limits --ratio 0 --minutes 0 --inactive-minutes 0
+nova seeding-limits
+nova seeding-limits --ratio 1.5 --minutes 120 --inactive-minutes 30 --require-all off
+nova seeding-limits --ratio 0 --minutes 0 --inactive-minutes 0
 ```
 
-Nova keeps existing limits when you upgrade. The older `nova-cli bittorrent`
+Nova keeps existing limits when you upgrade. The older `nova bittorrent`
 flags `--seed-ratio`, `--seed-minutes`, `--inactive-minutes` and
 `--require-all` update the same shared limits.
 
@@ -64,8 +64,8 @@ the features available while a proxy or binding is active.
 forward Nova’s public TCP and QUIC (UDP) ports and the listening ports of
 enabled bridges. This works even when BitTorrent is off. Nova keeps the
 previous BitTorrent UPnP preference and defaults to on for new profiles.
-To change it from the CLI, use `nova-cli connection --upnp on` or
-`nova-cli connection --upnp off`.
+To change it from the CLI, use `nova connection --upnp on` or
+`nova connection --upnp off`.
 
 Nova skips UPnP with a proxy, a network interface or IP binding, or
 **Private peers only**. It never forwards LAN discovery. Outbound-only
@@ -96,8 +96,8 @@ discovery pauses both services. Changing assistance settings reconnects
 public discovery. The CLI saves the same options in the current profile.
 
 ```sh
-nova-cli peers --autonat on --relay off
-nova-cli peers --relay on --relay-connections 4 --relay-kib 128
+nova peers --autonat on --relay off
+nova peers --relay on --relay-connections 4 --relay-kib 128
 ```
 
 ## Peer discovery
@@ -135,7 +135,7 @@ discovery for the entire profile. Earlier provider records expire in the DHT.
 Configuring a UDP bootstrap address or a seed port disables public libp2p
 discovery. These controls apply to Nova peer discovery. Manage external
 sources under **Settings > Bridges** and routing under **Settings > Connection**.
-To allow more time for a cold start, use `nova-cli --wait 15 peers`.
+To allow more time for a cold start, use `nova --wait 15 peers`.
 
 With a dedicated seed, a client behind NAT can follow indexes and download from
 peers that it can reach. It hears of an update within about two minutes, and
@@ -180,7 +180,7 @@ Hello on Windows, and with Touch ID or your password on macOS. On macOS the
 login keychain holds the secret for this and Nova asks before it reads it. That is
 weaker than Windows Hello, where the key never leaves the hardware.
 
-Run `nova-cli keys` to see key IDs, algorithms, signing public keys, protection
+Run `nova keys` to see key IDs, algorithms, signing public keys, protection
 and the indexes that use each key. Without a keystore,
 keys that lack a passphrase are stored unencrypted. Reserve
 `NOVA_KEYSTORE=0` for disposable test profiles.
@@ -188,8 +188,8 @@ keys that lack a passphrase are stored unencrypted. Reserve
 Use an encrypted export to back up keys or move them to another device.
 
 ```
-nova-cli keys export keys.json
-nova-cli keys import keys.json
+nova keys export keys.json
+nova keys import keys.json
 ```
 
 A passphrase encrypts the whole file, including names. Signing keys that

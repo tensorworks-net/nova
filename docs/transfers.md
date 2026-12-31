@@ -13,7 +13,7 @@ remove it outside Nova, reopen the list to check the saved location again.
 
 Folder progress is based on bytes, including the verified portions of
 unfinished files. Transfers, All files and individual indexes update as
-data arrives. Downloads started by `nova-cli` appear in the desktop app
+data arrives. Downloads started by `nova` appear in the desktop app
 when both use the same profile. Control those downloads from the CLI.
 
 ## Incomplete downloads and video preview
@@ -70,10 +70,10 @@ that transfer saved and frees unneeded seed copies. A partial folder download
 leaves the other members alone. Moving a transfer or clearing the history
 does not change seeding. Index entries stay in place.
 
-The CLI uses the file or folder path shown by `nova-cli history`. For example,
+The CLI uses the file or folder path shown by `nova history`. For example,
 move a completed download to an existing directory with
-`nova-cli history --move "/downloads/Album" --to "/archive"`. To remove its
-history entry and keep the files, run `nova-cli history --delete "/archive/Album"`.
+`nova history --move "/downloads/Album" --to "/archive"`. To remove its
+history entry and keep the files, run `nova history --delete "/archive/Album"`.
 Add `--delete-files` to permanently delete the downloaded copies as well.
 
 ## Download details
@@ -112,7 +112,7 @@ priority download together.
 **Peers** shows the current download and upload speed of each peer.
 Sorting by **Speed** uses the sum of both rates. Live bridge connections use
 the bridge name, such as **BitTorrent**, in the **Peer ID** column. In
-`nova-cli peers` these rows include a `bridge` field. Connections to the same
+`nova peers` these rows include a `bridge` field. Connections to the same
 BitTorrent endpoint across torrents share one row with combined speeds.
 External clients that only hand Nova a file do not report their remote peers.
 
@@ -135,7 +135,7 @@ thousands of entries takes seconds even when its peers are far away.
 
 Speeds and limits count the bytes on the line, so a file can finish sooner than its
 size and speed suggest. To turn compression off for transfers and for data you
-preserve, run `nova-cli compression off`. What you already preserve
+preserve, run `nova compression off`. What you already preserve
 stays readable either way.
 
 ## Previews

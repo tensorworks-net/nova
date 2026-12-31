@@ -32,7 +32,7 @@ for one scenario and `--runs`, `--years` and `--forks` to trade time for precisi
 
 `nova-scale trace` prints one run of the models event by event, for drawing.
 
-Three experiments run real `nova-cli` processes. Run them where no other Nova
+Three experiments run real `nova` processes. Run them where no other Nova
 peer can answer. The routed test makes its own network namespaces and requires
 Linux and iproute2.
 Where unprivileged namespaces are disabled, use `sudo unshare -n` instead of
@@ -49,8 +49,8 @@ leaves while the others verify what they hold. It limits memory and disk speed
 in a container, and takes 5 to 10 minutes.
 
 ```sh
-bash scale/repair.sh now target/release/nova-scale target/release/nova-cli
-BUILD=now bash scale/repair.sh leave target/release/nova-scale target/release/nova-cli --leave
+bash scale/repair.sh now target/release/nova-scale target/release/nova
+BUILD=now bash scale/repair.sh leave target/release/nova-scale target/release/nova --leave
 ```
 
 ## Compression
@@ -91,7 +91,7 @@ The lab scenarios that start with `words_`, `mixed_line`, `random_line`, `many_r
 
 ## The network lab
 
-`lab.sh` runs real `nova-cli` processes in networks that misbehave: lossy,
+`lab.sh` runs real `nova` processes in networks that misbehave: lossy,
 slow, uneven and crowded lines, partitions, crashes, wrong clocks, full disks,
 firewalls, NAT, hostile hosts, dead swarms and news servers that hang up. Each
 [scenario](src/scenarios.rs) has network, mount and process namespaces of its
@@ -113,7 +113,7 @@ a busy processor changes the times.
 Each result is one line of JSON with `ok` and either measurements or an error.
 `plain_seconds` is how long a single TCP connection took for as many bytes on
 the same line, or `null` if it needed more than 100 seconds. Download times
-include the three seconds in which `nova-cli` looks for peers. Times on lossy
+include the three seconds in which `nova` looks for peers. Times on lossy
 lines vary by a factor of two or more between runs.
 
 `loss_25`, which drops a quarter of the packets in each direction, is at the

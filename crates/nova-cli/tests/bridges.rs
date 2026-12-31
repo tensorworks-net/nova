@@ -16,7 +16,7 @@ const CID: &str = "bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu";
 const TTH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn cli(dir: &Path, port: u16) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nova-cli"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nova"));
     cmd.env("NOVA_KEYSTORE", "0")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .env("NOVA_DATA_DIR", dir.join("profile"))

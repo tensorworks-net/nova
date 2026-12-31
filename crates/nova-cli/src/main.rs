@@ -15,7 +15,7 @@ const MEETING: Duration = Duration::from_secs(8);
 
 /// Manage Nova indexes. JSON goes to stdout, progress to stderr.
 #[derive(Parser)]
-#[command(name = "nova-cli", version)]
+#[command(name = "nova", bin_name = "nova", version)]
 struct Args {
     /// Override NOVA_DATA_DIR.
     #[arg(long, global = true)]
@@ -591,7 +591,7 @@ fn keys(node: &Nova, action: KeysAction) -> Result<Value, String> {
                 let keys = node.all_keys()?;
                 let unreadable = keys.iter().filter(|k| !k.readable).count();
                 if unreadable > 0 {
-                    eprintln!("nova-cli: Leaving out {unreadable} keys that cannot be read.");
+                    eprintln!("nova: Leaving out {unreadable} keys that cannot be read.");
                 }
                 only = keys.into_iter().filter(|k| k.readable).map(|k| k.id).collect();
             }
@@ -660,14 +660,14 @@ fn run(mut args: Args) -> Result<Value, String> {
     if let Err(e) = node.use_keystore() {
         if matches!(args.command, Keygen { .. } | Create { .. } | Keys { action: Some(KeysAction::Import { .. }) }) {
             eprintln!(
-                "nova-cli: No system keystore, so keys without a passphrase are stored unencrypted. {}",
+                "nova: No system keystore, so keys without a passphrase are stored unencrypted. {}",
                 printable(&e)
             );
         }
     }
     let unreadable = node.unreadable_keys();
     if unreadable > 0 {
-        eprintln!("nova-cli: {unreadable} keys cannot be read, so some indexes may be missing. See nova-cli keys.");
+        eprintln!("nova: {unreadable} keys cannot be read, so some indexes may be missing. See nova keys.");
     }
     if let Resolve { url } = &args.command {
         // Local publications and cached history can be read without starting discovery.
@@ -1205,9 +1205,19 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("nova-cli: {}", printable(&e));
+            eprintln!("nova: {}", printable(&e));
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[test]
+fn help_and_version_use_the_same_command_on_windows_and_unix() {
+    for executable in ["nova", "nova.exe"] {
+        let help = Args::try_parse_from([executable, "--help"]).err().unwrap();
+        assert!(help.to_string().contains("Usage: nova [OPTIONS] <COMMAND>"));
+        let version = Args::try_parse_from([executable, "--version"]).err().unwrap();
+        assert_eq!(version.to_string().trim(), concat!("nova ", env!("CARGO_PKG_VERSION")));
     }
 }
 

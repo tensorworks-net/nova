@@ -1,4 +1,4 @@
-//! Virtual networks for real `nova-cli` processes. Every host has a network namespace of its own, and bridges in the
+//! Virtual networks for real `nova` processes. Every host has a network namespace of its own, and bridges in the
 //! namespace of the lab join them. The kernel supplies the faults: netem for the links and nftables for firewalls.
 use serde_json::{json, Value};
 use std::{
@@ -134,7 +134,7 @@ fn end(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// A running `nova-cli serve`, terminated when dropped.
+/// A running `nova serve`, terminated when dropped.
 pub struct Node {
     child: Child,
     pub id: String,
@@ -268,7 +268,7 @@ const RULES: &str = "table inet lab {
 impl Lab {
     /// The caller has a network and mount namespace of its own.
     pub fn new(cli: &Path) -> Outcome<Self> {
-        let cli = cli.canonicalize().map_err(|e| format!("{}: {e}. Build nova-cli first.", cli.display()))?;
+        let cli = cli.canonicalize().map_err(|e| format!("{}: {e}. Build nova first.", cli.display()))?;
         sh("mount -t tmpfs tmpfs /run; ip link set lo up; echo 1 > /proc/sys/net/ipv4/ip_forward")?;
         for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("NOVA_")) {
             std::env::remove_var(key);

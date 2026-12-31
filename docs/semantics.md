@@ -139,15 +139,15 @@ term definitions with `@id` and optional `@type`. The built-in prefixes are
 `dct`, `schema`, `rdf`, `rdfs`, `xsd`, `skos` and `sh`.
 
 ```sh
-nova-cli configure INDEX --semantics '{"class":"schema:Book","about":{"dct:description":"My library"}}' --context '{"title":"dct:title","author":{"@id":"dct:creator","@type":"@id"}}'
-nova-cli add INDEX book.pdf --fields '{"title":"Blue Sky","author":"https://example.org/people/Ada"}'
-nova-cli publish INDEX main
-nova-cli search 'dct:creator=https://example.org/people/Ada'
-nova-cli related INDEX 1
-nova-cli context INDEX
-nova-cli shapes INDEX
-nova-cli jsonld INDEX > books.jsonld
-nova-cli sparql 'SELECT ?g ?book WHERE { GRAPH ?g { ?book a schema:Book } }'
+nova configure INDEX --semantics '{"class":"schema:Book","about":{"dct:description":"My library"}}' --context '{"title":"dct:title","author":{"@id":"dct:creator","@type":"@id"}}'
+nova add INDEX book.pdf --fields '{"title":"Blue Sky","author":"https://example.org/people/Ada"}'
+nova publish INDEX main
+nova search 'dct:creator=https://example.org/people/Ada'
+nova related INDEX 1
+nova context INDEX
+nova shapes INDEX
+nova jsonld INDEX > books.jsonld
+nova sparql 'SELECT ?g ?book WHERE { GRAPH ?g { ?book a schema:Book } }'
 ```
 
 `configure INDEX --vocabulary SOURCE` imports a published vocabulary.

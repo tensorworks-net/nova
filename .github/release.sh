@@ -12,7 +12,7 @@ cp "$in/windows-unsigned/Nova-$version-x64.msi" "$out/Nova-$version-windows-x64.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/Nova-$version"
-cp "$in"/windows-unsigned/{nova.exe,nova-cli.exe,LICENSE} "$work/Nova-$version/"
+cp "$in"/windows-unsigned/{nova-desktop.exe,nova.exe,LICENSE} "$work/Nova-$version/"
 rm -f "$out/Nova-$version-windows-x64.zip"
 (cd "$work" && zip -q -r "$out/Nova-$version-windows-x64.zip" "Nova-$version")
 cp "$in/macos-adhoc/Nova-$version-universal.dmg" "$out/Nova-$version-macos-universal.dmg"

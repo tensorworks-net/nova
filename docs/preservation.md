@@ -103,9 +103,9 @@ For an index you already follow, allocate 5 GB, check coverage and start
 serving. You can run the status command again later to check progress.
 
 ```sh
-nova-cli replicate INDEX_ID --budget 5GB
-nova-cli replication status
-nova-cli serve
+nova replicate INDEX_ID --budget 5GB
+nova replication status
+nova serve
 ```
 
 Use `--metadata-only` or `--content-only` to choose what to keep outside a

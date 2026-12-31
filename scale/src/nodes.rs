@@ -52,7 +52,7 @@ impl Drop for Node {
 
 impl Lab {
     pub fn new(cli: &Path) -> Outcome<Self> {
-        let cli = cli.canonicalize().map_err(|e| format!("{}: {e}. Build nova-cli first.", cli.display()))?;
+        let cli = cli.canonicalize().map_err(|e| format!("{}: {e}. Build nova first.", cli.display()))?;
         Ok(Self { cli, root: tempfile::tempdir().map_err(text)? })
     }
 

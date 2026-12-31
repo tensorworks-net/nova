@@ -9,7 +9,7 @@
 #   --notary-api       use NOTARY_KEY_FILE, NOTARY_KEY_ID and NOTARY_ISSUER_ID (needs --identity)
 #   --out FOLDER       where the results go (default: target/mac)
 #   --no-tests         skip the tests
-#   --bin FOLDER       use FOLDER/arm64 and FOLDER/x86_64 with nova and nova-cli instead of building
+#   --bin FOLDER       use FOLDER/arm64 and FOLDER/x86_64 with nova-desktop and nova instead of building
 #
 # It needs Xcode's command line tools and rustup. Sourcing this file only defines the functions.
 set -euo pipefail
@@ -48,7 +48,7 @@ build() {
     rustup target add "$(target "$arch")"
     (cd "$ROOT" && cargo build --release --locked -p nova -p tensorworks-nova-cli --target "$(target "$arch")")
     mkdir -p "$out/$arch"
-    for program in nova nova-cli; do
+    for program in nova-desktop nova; do
       cp "$ROOT/target/$(target "$arch")/release/$program" "$out/$arch/"
     done
   done
@@ -59,7 +59,7 @@ join() {
   local from=$1 out=$2 program arch
   shift 2
   mkdir -p "$out"
-  for program in nova nova-cli; do
+  for program in nova-desktop nova; do
     local parts=()
     for arch in "$@"; do parts+=("$from/$arch/$program"); done
     lipo -create "${parts[@]}" -output "$out/$program"
@@ -173,7 +173,7 @@ sign() {
   rm "$rights"
 }
 
-sign_id() { case $1 in *nova-cli) echo "$BUNDLE_ID.cli" ;; *) echo "$BUNDLE_ID" ;; esac; }
+sign_id() { case $1 in */nova) echo "$BUNDLE_ID.cli" ;; *) echo "$BUNDLE_ID" ;; esac; }
 
 # image APP CLI DMG
 image() {
@@ -234,12 +234,12 @@ main() {
   if [ -z "$bin" ]; then bin="$out/bin"; build "$bin" $archs; fi
   # shellcheck disable=SC2086
   join "$bin" "$out" $archs
-  bundle "$out/nova" "$out/Nova.app"
-  rm "$out/nova"
-  sign "$identity" "$out/nova-cli" "$out/Nova.app"
+  bundle "$out/nova-desktop" "$out/Nova.app"
+  rm "$out/nova-desktop"
+  sign "$identity" "$out/nova" "$out/Nova.app"
   local dmg
   dmg="$out/Nova-$(version)-$name.dmg"
-  image "$out/Nova.app" "$out/nova-cli" "$dmg"
+  image "$out/Nova.app" "$out/nova" "$dmg"
   if [ "$identity" != - ]; then codesign --force --sign "$identity" --timestamp "$dmg"; fi
   if [ -n "$notary" ]; then notarize "$notary" "$dmg"; fi
   echo "$dmg"

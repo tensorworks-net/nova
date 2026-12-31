@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-description = "Use nova-cli to publish and search signed catalogs, download individual files, or preserve entire collections in a peer-to-peer archive."
+description = "Use nova to publish and search signed catalogs, download individual files, or preserve entire collections in a peer-to-peer archive."
 
 [[bin]]
-name = "nova-cli"
+name = "nova"
 path = "src/main.rs"
 
 [dependencies]

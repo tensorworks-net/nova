@@ -10,7 +10,7 @@ Ubuntu). From the repository root, build the desktop app and CLI.
 cargo build --release --locked -p nova -p tensorworks-nova-cli
 ```
 
-Run `target/release/nova` or `target/release/nova-cli --help`. For a
+Run `target/release/nova-desktop` or `target/release/nova --help`. For a
 command-line installation without GTK, build just `-p tensorworks-nova-cli`.
 [File previews](transfers.md#previews) use the optional WebKitGTK 4.1 runtime.
 
@@ -38,12 +38,12 @@ from NuGet and checks its SHA-256 hash.
 .\windows\test-package.ps1
 ```
 
-`target/windows` contains `nova.exe`, `nova-cli.exe`, the MSI, the license and
+`target/windows` contains `nova-desktop.exe`, `nova.exe`, the MSI, the license and
 SHA-256 checksums. The local build is unsigned. The test extracts the MSI to a
 temporary folder, compares the contents and runs the extracted CLI. The MSI
 installs both programs under `Program Files\Tensorworks\Nova`, adds a Start
-menu shortcut and appends that folder to the system `PATH`. The installation
-test on a clean CI agent checks that `nova-cli` resolves there and that
+menu shortcut and appends the `bin` subfolder to the system `PATH`. The installation
+test on a clean CI agent checks that `nova` resolves there and that
 uninstall restores `PATH`. Profiles and startup preferences stay with each user.
 Increase the three-part workspace version before distributing a new MSI.
 
@@ -58,7 +58,7 @@ mac/package.sh
 ```
 
 This runs the tests, builds for both architectures and makes `Nova.app`,
-`nova-cli` and a disk image in `target/mac`, signed for this Mac only. To give
+`nova` and a disk image in `target/mac`, signed for this Mac only. To give
 it to others, sign it with your Developer ID and have Apple notarize it.
 
 ```
@@ -92,7 +92,7 @@ are unavailable, a manual test build can cross-compile on Intel. This compiles
 the ARM tests and runs the Intel tests. Signing always requires native tests
 for both architectures. Test builds have no verified publisher.
 On macOS, drag `Nova.app` to Applications and copy
-`nova-cli` separately if you want the CLI.
+`nova` separately if you want the CLI.
 
 The [signing workflow](../.github/workflows/sign.yml) starts manually from
 main. It rebuilds the chosen platforms and tests them before requesting

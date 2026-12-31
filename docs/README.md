@@ -24,8 +24,8 @@ On the command line, replace the placeholders with the permanent index ID
 and the public signing key you verified.
 
 ```sh
-nova-cli follow INDEX_ID --trust PUBLIC_KEY
-nova-cli search 'dct:creator=urn:team:delta'
+nova follow INDEX_ID --trust PUBLIC_KEY
+nova search 'dct:creator=urn:team:delta'
 ```
 
 The example query finds records that name the Delta survey team as creator.
