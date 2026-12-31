@@ -175,6 +175,11 @@ pub fn fetch_layout(
     Ok((pieces::Layout::parse(&info, t)?, info))
 }
 
+/// How long an address may take to answer. Most addresses in a swarm are dead, and each holds a connection until then.
+const DIAL: Duration = Duration::from_secs(4);
+/// Blocks of 16 KiB asked of a peer ahead, unless it takes fewer. The client's own 128 allow 14 MB/s at 150 ms.
+const REQUESTS: usize = 512;
+
 /// Counts something for as long as it lasts.
 struct Count<'a>(&'a AtomicUsize);
 
@@ -337,6 +342,11 @@ impl Bridge {
             disable_local_service_discovery: !policy.local_discovery || policy.anonymous,
             connect: Some(librqbit::ConnectionOptions {
                 enable_tcp: policy.protocol != crate::PeerProtocol::Utp,
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(DIAL),
+                    max_request_window: Some(REQUESTS),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             peer_limit: Some(options::cap(policy.connections_per_torrent).min(options::cap(policy.max_connections))),

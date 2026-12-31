@@ -53,6 +53,8 @@ const MAX_PEERS: usize = 8;
 /// Most addresses in a swarm do not answer, so many are tried at the same time.
 const CANDIDATES: usize = 96;
 const DIALS: usize = 24;
+/// How long the other tracker names get after the first one is found.
+const GRACE: Duration = Duration::from_secs(1);
 const INTERESTED: &[u8] = &[0, 0, 0, 1, 2];
 
 pub(super) async fn connect(route: &crate::ConnectionSettings, addr: SocketAddr) -> Result<TcpStream, String> {
@@ -349,12 +351,31 @@ fn endpoints(url: url::Url, addrs: Vec<SocketAddr>, policy: &crate::TorrentSetti
         .collect()
 }
 
+/// What these lookups find, in their order. Many torrents name a tracker whose name servers are gone, and a transfer
+/// starts only after this, so once one lookup has succeeded the others get `GRACE` instead of their whole time.
+async fn prompt<T>(lookups: impl Iterator<Item = impl std::future::Future<Output = Option<T>>>) -> Vec<T> {
+    let mut waiting: FuturesUnordered<_> =
+        lookups.enumerate().map(|(i, lookup)| async move { (i, lookup.await) }).collect();
+    let mut found = std::collections::BTreeMap::new();
+    let mut until = None;
+    loop {
+        let next = match until {
+            Some(until) => tokio::time::timeout_at(until, waiting.next()).await.unwrap_or(None),
+            None => waiting.next().await,
+        };
+        let Some((i, answer)) = next else { return found.into_values().collect() };
+        if let Some(answer) = answer {
+            found.insert(i, answer);
+            until.get_or_insert_with(|| tokio::time::Instant::now() + GRACE);
+        }
+    }
+}
+
 pub(super) async fn resolved(trackers: &[String], policy: &crate::TorrentSettings) -> Vec<(url::Url, SocketAddr)> {
     let mut seen = HashSet::new();
-    futures::future::join_all(trackers.iter().take(64).map(|t| tracker(t, &policy.connection)))
+    prompt(trackers.iter().take(64).map(|t| tracker(t, &policy.connection)))
         .await
         .into_iter()
-        .flatten()
         .flat_map(|(u, addrs)| endpoints(u, addrs, policy))
         .filter(|(u, _)| seen.insert(u.clone()))
         .collect()
@@ -971,6 +992,21 @@ fn udp_tracker_keeps_both_routable_address_families_without_duplicate_announces(
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].1, addresses[0]);
     assert_eq!(found[1].1, addresses[2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_tracker_names_do_not_hold_up_the_others() {
+    let look = |wait, answer: Option<u8>| async move {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        answer
+    };
+    let started = tokio::time::Instant::now();
+    // Failed at once, dead, slow but in time, first to answer.
+    let found = prompt([look(10, None), look(3000, None), look(900, Some(2)), look(50, Some(3))].into_iter()).await;
+    assert_eq!(found, [2, 3]);
+    assert_eq!(started.elapsed().as_millis(), 1050);
+    // The only good one is waited for.
+    assert_eq!(prompt([look(10, None), look(2900, Some(1))].into_iter()).await, [1]);
 }
 
 #[tokio::test]
