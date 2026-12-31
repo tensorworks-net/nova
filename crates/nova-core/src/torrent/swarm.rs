@@ -45,6 +45,8 @@ pub(super) const UNAVAILABLE: &str = "No verified copy of this piece on Nova or 
 const DAMAGED: &str = "Damaged piece";
 /// How often to look for peers again after all connections were lost.
 const RETRIES: u32 = 4;
+/// How often one transfer looks for more peers because those it has hold only part of the torrent.
+const LOOKS: u32 = 5;
 /// When another peer is asked for the piece that is needed next.
 const LATE: Duration = Duration::from_secs(4);
 /// Data that may be ahead of the piece that is needed next.
@@ -629,6 +631,7 @@ pub(crate) struct Client {
     /// Connections were lost, so peers may be there again.
     lost: bool,
     retries: u32,
+    looks: u32,
     total: u64,
     unit: u64,
     v2: bool,
@@ -692,6 +695,7 @@ impl Client {
             swarm,
             lost: false,
             retries: 0,
+            looks: 0,
             v2,
             rt: Arc::new(rt),
         };
@@ -847,7 +851,12 @@ impl Client {
             self.assign(ordinal);
             if self.busy.is_empty() {
                 self.plan.retain(|(i, _)| *i != ordinal);
-                if self.lost && self.retries < RETRIES {
+                // The first peers to answer may hold only part of it. Look on, unless nobody had anything.
+                let partial = !self.lost && self.received > 0 && self.looks < LOOKS;
+                self.looks += u32::from(partial);
+                if partial || self.lost && self.retries < RETRIES {
+                    // A peer would close a second connection from here.
+                    self.peers.clear();
                     tokio::time::sleep(Duration::from_secs(1 << self.retries)).await;
                     self.retries += 1;
                     self.peers = discover(
@@ -992,6 +1001,58 @@ fn udp_tracker_keeps_both_routable_address_families_without_duplicate_announces(
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].1, addresses[0]);
     assert_eq!(found[1].1, addresses[2]);
+}
+
+#[test]
+fn looks_for_other_peers_when_the_first_hold_only_part() {
+    use crate::bridges::Provider;
+    use sha1::{Digest, Sha1};
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    TEST_PEER.set(Some(listener.local_addr().unwrap()));
+    // The first connection has the first piece, the next has both.
+    let server = std::thread::spawn(move || {
+        for (id, held) in [(1u8, 0x80u8), (2, 0xc0)] {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut hello = [0; 68];
+            tcp.read_exact(&mut hello).unwrap();
+            hello[20..28].fill(0);
+            hello[48..].fill(id);
+            tcp.write_all(&hello).unwrap();
+            tcp.write_all(&[0, 0, 0, 2, 5, held, 0, 0, 0, 1, 1]).unwrap();
+            let mut size = [0; 4];
+            while tcp.read_exact(&mut size).is_ok() {
+                let mut msg = vec![0; u32::from_be_bytes(size) as usize];
+                tcp.read_exact(&mut msg).unwrap();
+                if msg.first() == Some(&6) {
+                    tcp.write_all(&(9 + REQUEST as u32).to_be_bytes()).unwrap();
+                    tcp.write_all(&[7]).unwrap();
+                    tcp.write_all(&msg[1..9]).unwrap();
+                    tcp.write_all(&[msg[4]; REQUEST]).unwrap();
+                }
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let node = crate::Nova::open(dir.path()).unwrap();
+    node.set_extension(BITTORRENT, true).unwrap();
+    let swarm = Swarm {
+        infohash: vec![9; 20].into(),
+        trackers: vec![],
+        private: false,
+        unit: REQUEST as u64,
+        total: 2 * REQUEST as u64,
+    };
+    let mut client = Client::new(dir.path(), swarm).unwrap();
+    for piece in [0u8, 1] {
+        let data = vec![piece; REQUEST];
+        let block =
+            Block { algorithm: "sha1".into(), digest: Sha1::digest(&data).to_vec().into(), size: data.len() as u64 };
+        assert_eq!(client.fetch(piece.into(), &block).unwrap(), data);
+    }
+    drop(client);
+    TEST_PEER.set(None);
+    server.join().unwrap();
 }
 
 #[tokio::test(start_paused = true)]

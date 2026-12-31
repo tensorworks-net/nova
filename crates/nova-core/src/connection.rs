@@ -250,6 +250,13 @@ impl ConnectionSettings {
         tcp.connect(addr).await
     }
 
+    // A name from a DNS reply is complete, and only equals one that is marked so too.
+    fn full_name(host: &str) -> io::Result<hickory_proto::rr::Name> {
+        let mut name = hickory_proto::rr::Name::from_ascii(host).map_err(io::Error::other)?;
+        name.set_fqdn(true);
+        Ok(name)
+    }
+
     /// VPN name resolution uses a DNS server reached through the selected interface.
     pub(crate) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -263,7 +270,7 @@ impl ConnectionSettings {
             .ok_or_else(|| io::Error::other("Set a DNS server for the selected interface or use a numeric address."))?;
         use hickory_proto::{
             op::{Message, Query},
-            rr::{Name, RData, RecordType},
+            rr::{RData, RecordType},
         };
         let mut answers = vec![];
         for ty in [RecordType::A, RecordType::AAAA] {
@@ -272,7 +279,7 @@ impl ConnectionSettings {
             }
             let mut query = Message::query();
             query.metadata.recursion_desired = true;
-            query.add_query(Query::query(Name::from_ascii(host).map_err(io::Error::other)?, ty));
+            query.add_query(Query::query(Self::full_name(host)?, ty));
             let bytes = query.to_vec().map_err(io::Error::other)?;
             let mut tcp = self.socket((dns, 53).into()).await?;
             tcp.write_u16(bytes.len() as u16).await?;
@@ -581,6 +588,18 @@ mod tests {
         c.bind_ip = Some(addr.ip());
         let s = c.dial("127.0.0.1", addr.port(), false).await.unwrap();
         assert_eq!(s.local_addr().unwrap().ip(), addr.ip());
+    }
+    #[test]
+    fn dns_replies_match_the_question() {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::RecordType,
+        };
+        for host in ["tracker.example", "tracker.example."] {
+            let mut query = Message::query();
+            query.add_query(Query::query(ConnectionSettings::full_name(host).unwrap(), RecordType::A));
+            assert_eq!(Message::from_vec(&query.to_vec().unwrap()).unwrap().queries, query.queries);
+        }
     }
     #[test]
     fn legacy_profile_migrates_and_credentials_stay_out_of_public_output() {
