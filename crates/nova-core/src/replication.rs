@@ -1539,15 +1539,19 @@ impl Nova {
     }
 }
 
-pub(crate) fn maintain(public: FileStore, discovery: std::sync::Weak<crate::discovery::Discovery>) {
+pub(crate) fn maintain(
+    public: FileStore,
+    discovery: std::sync::Weak<crate::discovery::Discovery>,
+    stop: crate::DownloadCancel,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut delay = 6;
         let mut tick = 0;
         let mended = Default::default();
         let peers = || discovery.upgrade().map(|d| d.block_addrs()).unwrap_or_default();
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(delay));
-            if discovery.strong_count() == 0 {
+            std::thread::park_timeout(std::time::Duration::from_secs(delay));
+            if stop.is_cancelled() || discovery.strong_count() == 0 {
                 break;
             }
             delay = 15;
@@ -1559,6 +1563,9 @@ pub(crate) fn maintain(public: FileStore, discovery: std::sync::Weak<crate::disc
             for files in all {
                 let base = files.base().to_owned();
                 for dir in stores(&base) {
+                    if stop.is_cancelled() {
+                        return;
+                    }
                     let Ok(_lock) = lock(crate::access::profile(&base)) else { break };
                     let Ok(mut status) = load(&dir) else { continue };
                     let Ok(Some(k)) = index::known_index(&base, &status.index_id) else { continue };
@@ -1572,6 +1579,9 @@ pub(crate) fn maintain(public: FileStore, discovery: std::sync::Weak<crate::disc
                     if let Err(e) =
                         apply(&base, &files, &upkeep, &status.index_id, status.policy.clone(), recent, &mut |_| {})
                     {
+                        if stop.is_cancelled() {
+                            return;
+                        }
                         status.last_error = Some(e);
                         status.failed += 1;
                         status.checked_at = index::now_secs();
@@ -1580,7 +1590,15 @@ pub(crate) fn maintain(public: FileStore, discovery: std::sync::Weak<crate::disc
                 }
             }
         }
-    });
+    })
+}
+
+pub(crate) fn drain(node: &Nova, worker: &std::thread::JoinHandle<()>) {
+    let _guards: Vec<_> = node.scopes().iter().flat_map(|n| stores(&n.dir)).map(|dir| Stopping::start(&dir)).collect();
+    worker.thread().unpark();
+    while !worker.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[cfg(test)]

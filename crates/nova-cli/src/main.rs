@@ -1,3 +1,5 @@
+mod daemon;
+mod service;
 mod settings;
 use clap::{Parser, Subcommand, ValueEnum};
 use nova_core::{
@@ -20,6 +22,15 @@ struct Args {
     /// Override NOVA_DATA_DIR.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    /// Use the running service for this profile.
+    #[arg(long, global = true, conflicts_with = "master_key_file")]
+    remote: bool,
+    /// Load a private 32-byte credential instead of the desktop keystore.
+    #[arg(long, global = true)]
+    master_key_file: Option<PathBuf>,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    windows_service: bool,
     /// Seconds to wait for peer announcements.
     #[arg(long, global = true, default_value_t = 3)]
     wait: u64,
@@ -41,7 +52,23 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve files and sync subscriptions until Ctrl+C.
+    /// Create a new random service credential. Never overwrites a file.
+    InitServiceKey { file: PathBuf },
+    /// Install or remove the native boot service as administrator.
+    Service {
+        #[command(subcommand)]
+        action: service::Action,
+    },
+    /// Check the running service and its workers.
+    Health,
+    /// Shut down a running service.
+    Stop,
+    /// Manage persistent downloads. Use --remote download to enqueue.
+    Queue {
+        #[command(subcommand)]
+        action: Option<daemon::QueueAction>,
+    },
+    /// Serve files, maintain subscriptions and resume queued downloads.
     Serve,
     /// List peers and round-trip times.
     Peers {
@@ -322,6 +349,9 @@ enum Command {
     },
     /// Download a .torrent file or magnet link directly without an index.
     DownloadTorrent {
+        /// Leave this job paused until queue resume.
+        #[arg(long)]
+        paused: bool,
         source: String,
         #[arg(long, short)]
         output: Option<PathBuf>,
@@ -331,6 +361,9 @@ enum Command {
     },
     /// Download by index and file ID.
     Download {
+        /// Leave this job paused until queue resume.
+        #[arg(long)]
+        paused: bool,
         index: String,
         file: u64,
         #[arg(long, short)]
@@ -629,6 +662,15 @@ fn resolved(record: Option<nova_core::ResolvedEntry>) -> Result<Value, String> {
     Ok(value)
 }
 
+fn torrent_hit(node: &Nova, source: &str, stop: &nova_core::DownloadCancel) -> Result<nova_core::Hit, String> {
+    let torrent = if source.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("magnet:")) {
+        node.fetch_torrent(&nova_core::Magnet::parse(source)?, stop)?
+    } else {
+        node.read_torrent(source.as_ref())?
+    };
+    node.torrent_download(&torrent)
+}
+
 fn download(
     node: &Nova,
     hit: &nova_core::Hit,
@@ -652,19 +694,52 @@ fn download(
 
 fn run(mut args: Args) -> Result<Value, String> {
     use Command::*;
-    let dir = match args.data_dir {
+    if args.remote && matches!(args.command, InitServiceKey { .. } | Service { .. }) {
+        return Err("Service installation and credentials are managed locally".into());
+    }
+    if let InitServiceKey { file } = args.command {
+        nova_core::create_service_key(&file)?;
+        return Ok(json!({"created":file}));
+    }
+    if let Service { action } = args.command {
+        return service::manage(action);
+    }
+    let dir = match args.data_dir.take() {
         Some(dir) => dir,
         None => nova_core::data_dir()?,
     };
-    let mut node = Nova::open(dir)?;
-    if let Err(e) = node.use_keystore() {
-        if matches!(args.command, Keygen { .. } | Create { .. } | Keys { action: Some(KeysAction::Import { .. }) }) {
-            eprintln!(
-                "nova: No system keystore, so keys without a passphrase are stored unencrypted. {}",
-                printable(&e)
-            );
-        }
+    if args.remote || matches!(args.command, Health | Stop | Queue { .. }) {
+        return daemon::request(&dir, &args.command);
     }
+    if matches!(args.command, Download { paused: true, .. } | DownloadTorrent { paused: true, .. }) {
+        return Err("Use --remote with --paused".into());
+    }
+    let mut node = if let Some(path) = &args.master_key_file {
+        Nova::open_with_master_key(dir, path)?
+    } else {
+        let node = Nova::open(dir)?;
+        if let Err(e) = node.use_keystore() {
+            if matches!(args.command, Serve) && std::env::var_os("NOVA_KEYSTORE").is_none_or(|v| v != "0") {
+                return Err(format!(
+                    "Cannot serve without a keystore. Use a service profile and --master-key-file. {e}"
+                ));
+            }
+            if matches!(args.command, Keygen { .. } | Create { .. } | Keys { action: Some(KeysAction::Import { .. }) })
+            {
+                eprintln!(
+                    "nova: No system keystore, so keys without a passphrase are stored unencrypted. {}",
+                    printable(&e)
+                );
+            }
+        }
+        node
+    };
+    let lease = if matches!(args.command, Serve) {
+        node.check_service_keys()?;
+        Some(daemon::acquire(node.directory())?)
+    } else {
+        None
+    };
     let unreadable = node.unreadable_keys();
     if unreadable > 0 {
         eprintln!("nova: {unreadable} keys cannot be read, so some indexes may be missing. See nova keys.");
@@ -683,24 +758,7 @@ fn run(mut args: Args) -> Result<Value, String> {
     if let Follow { version: text, .. } | Replicate { index: text, .. } = &mut args.command {
         *text = target(std::mem::take(text))?.to_string();
     }
-    if let Peers { estimate, autonat, relay, relay_connections, relay_kib } = &args.command {
-        let before = node.peer_assistance()?;
-        let mut help = before;
-        if let Some(value) = autonat {
-            help.autonat = matches!(value, Switch::On);
-        }
-        if let Some(value) = relay {
-            help.relay = matches!(value, Switch::On);
-        }
-        help.max_circuits = relay_connections.unwrap_or(help.max_circuits);
-        help.circuit_kib = relay_kib.unwrap_or(help.circuit_kib);
-        if help != before {
-            node.set_peer_assistance(help)?;
-        }
-        if let Some(value) = estimate {
-            node.set_peer_estimation(matches!(value, Switch::On))?;
-        }
-    }
+    prepare_peers(&node, &args.command)?;
     if matches!(
         args.command,
         Serve
@@ -735,6 +793,36 @@ fn run(mut args: Args) -> Result<Value, String> {
             }
         }
     }
+    if let Some(_lease) = lease {
+        return daemon::serve(node);
+    }
+    execute(&node, args.command)
+}
+
+fn prepare_peers(node: &Nova, command: &Command) -> Result<(), String> {
+    if let Command::Peers { estimate, autonat, relay, relay_connections, relay_kib } = command {
+        let before = node.peer_assistance()?;
+        let mut help = before;
+        if let Some(value) = autonat {
+            help.autonat = matches!(value, Switch::On);
+        }
+        if let Some(value) = relay {
+            help.relay = matches!(value, Switch::On);
+        }
+        help.max_circuits = relay_connections.unwrap_or(help.max_circuits);
+        help.circuit_kib = relay_kib.unwrap_or(help.circuit_kib);
+        if help != before {
+            node.set_peer_assistance(help)?;
+        }
+        if let Some(value) = estimate {
+            node.set_peer_estimation(matches!(value, Switch::On))?;
+        }
+    }
+    Ok(())
+}
+
+fn execute(node: &Nova, command: Command) -> Result<Value, String> {
+    use Command::*;
     let mut last = None;
     let mut first = None;
     let mut progress = |label: &str, done: u64, total: u64| {
@@ -752,14 +840,9 @@ fn run(mut args: Args) -> Result<Value, String> {
             last = Some(Instant::now());
         }
     };
-    match args.command {
-        Serve => {
-            println!("{}", json!({"peer_id":node.peer_id(),"data_dir":node.directory()}));
-            node.rebuild_search_dbs()?;
-            node.keep_seeding();
-            loop {
-                std::thread::park();
-            }
+    match command {
+        Serve | InitServiceKey { .. } | Service { .. } | Health | Stop | Queue { .. } => {
+            return Err("Invalid service operation".into())
         }
         Peers { .. } => {
             let mut result = json!({
@@ -797,7 +880,7 @@ fn run(mut args: Args) -> Result<Value, String> {
                 .collect();
             return Ok(json!({"keystore":keystore,"keys":keys}));
         }
-        Keys { action: Some(action) } => return keys(&node, action),
+        Keys { action: Some(action) } => return keys(node, action),
         Keygen { name, passphrase, passphrase_stdin, ask, unprotected } => {
             let typed = passphrase || passphrase_stdin || !(ask || unprotected || node.keystore().is_ok());
             let secret = if typed { Some(password(passphrase_stdin, true)?) } else { None };
@@ -1022,18 +1105,13 @@ fn run(mut args: Args) -> Result<Value, String> {
             };
             return Ok(json!(node.search_at(index.as_deref(), &query, limit, offset, mode, at.as_deref())?));
         }
-        Download { index, file, output, only } => {
+        Download { index, file, output, only, .. } => {
             let hit = node.file(&index, file)?;
-            return download(&node, &hit, output, only, progress);
+            return download(node, &hit, output, only, progress);
         }
-        DownloadTorrent { source, output, only } => {
-            let torrent = if source.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("magnet:")) {
-                node.fetch_torrent(&nova_core::Magnet::parse(&source)?, &nova_core::DownloadCancel::new())?
-            } else {
-                node.read_torrent(source.as_ref())?
-            };
-            let hit = node.torrent_download(&torrent)?;
-            return download(&node, &hit, output, only, progress);
+        DownloadTorrent { source, output, only, .. } => {
+            let hit = torrent_hit(node, &source, &nova_core::DownloadCancel::new())?;
+            return download(node, &hit, output, only, progress);
         }
         PrivateOnly { state } => {
             if let Some(state) = state {
@@ -1197,12 +1275,21 @@ fn run(mut args: Args) -> Result<Value, String> {
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    #[cfg(windows)]
+    if args.windows_service {
+        return service::dispatch();
+    }
+    let health = matches!(args.command, Command::Health);
     let streaming = matches!(args.command, Command::Jsonld { .. });
     match run(args) {
         Ok(_) if streaming => std::process::ExitCode::SUCCESS,
         Ok(result) => {
             println!("{}", printable(&serde_json::to_string_pretty(&result).unwrap()));
-            std::process::ExitCode::SUCCESS
+            if health && result["ready"] == false {
+                std::process::ExitCode::FAILURE
+            } else {
+                std::process::ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("nova: {}", printable(&e));

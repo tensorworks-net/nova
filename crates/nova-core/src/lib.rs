@@ -76,6 +76,7 @@ pub use index::{FileEntry, Folder, KnownIndex, ListedIndex, Published};
 pub use keys::{KeyInfo, KeyLock, Protection};
 #[doc(hidden)]
 pub use keystore::activate_for_tests;
+pub use keystore::create_service_key;
 pub use listing::{starts_at_once, Listing};
 pub use media::type_of_name;
 pub use profile::{data_dir, APP_ID};
@@ -117,6 +118,10 @@ struct Network {
     discovery: Arc<Discovery>,
     _engine: Arc<SyncSet>,
     _server: Server,
+    stop: DownloadCancel,
+    replication: std::thread::JoinHandle<()>,
+    seeding: OnceLock<std::thread::JoinHandle<()>>,
+    seeding_retry: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct Nova {
@@ -202,9 +207,20 @@ fn write_lock(dir: &Path) -> Result<fs::File, String> {
 
 impl Nova {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
+        let dir = dir.into();
+        keystore::check_profile(&dir)?;
+        Self::open_profile(dir)
+    }
+
+    /// Open an isolated service profile without consulting the login keychain.
+    pub fn open_with_master_key(dir: PathBuf, path: &Path) -> Result<Self, String> {
+        keystore::service(&dir, path)?;
+        Self::open_profile(dir)
+    }
+
+    fn open_profile(dir: PathBuf) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         profile::allow_files();
-        let dir = dir.into();
         let files = FileStore::open(&dir.join("files")).map_err(|e| e.to_string())?;
         Ok(Self {
             bridge: Arc::new(Bridge::new(&dir)),
@@ -308,9 +324,63 @@ impl Nova {
         self.realms()?.attach(Arc::downgrade(&discovery));
         let settings = extensions::load(&self.profile)?;
         discovery.population.enable(settings.estimate_peers && !settings.private_peers_only);
-        replication::maintain(self.files.clone(), Arc::downgrade(&discovery));
-        self.network = Some(Arc::new(Network { discovery, _engine: engine, _server: server }));
+        let stop = DownloadCancel::new();
+        let replication = replication::maintain(self.files.clone(), Arc::downgrade(&discovery), stop.clone());
+        self.network = Some(Arc::new(Network {
+            discovery,
+            _engine: engine,
+            _server: server,
+            stop,
+            replication,
+            seeding: OnceLock::new(),
+            seeding_retry: Default::default(),
+        }));
         Ok(())
+    }
+
+    pub fn start_service_workers(&self) -> Result<(), String> {
+        let network = self.network.as_ref().ok_or("Not connected")?;
+        let worker = self.start_seeding(network.stop.clone(), network.seeding_retry.clone()).map_err(protocol::err)?;
+        network.seeding.set(worker).map_err(|_| "Already seeding".into())
+    }
+
+    /// A failed worker requires a restart. Network and torrent retries stay in process.
+    pub fn service_workers_running(&self) -> bool {
+        self.network.as_ref().is_some_and(|n| {
+            !n._server.listener.is_finished()
+                && n.discovery.running()
+                && !n.replication.is_finished()
+                && n.seeding.get().is_some_and(|w| !w.is_finished())
+        })
+    }
+
+    pub fn service_workers(&self) -> Result<serde_json::Value, String> {
+        let n = self.network.as_ref().ok_or("Not connected")?;
+        Ok(serde_json::json!({
+            "serving": !n._server.listener.is_finished(),
+            "discovery": n.discovery.running() && !n.discovery.retrying(),
+            "replication": !n.replication.is_finished(),
+            "seeding": n.seeding.get().is_some_and(|w| !w.is_finished()) && !n.seeding_retry.load(std::sync::atomic::Ordering::Relaxed),
+        }))
+    }
+
+    /// Stop scheduling work and release active transfers before the final quota checkpoint.
+    pub fn shutdown_service(&self) {
+        if let Some(n) = &self.network {
+            n._server.stop_accepting();
+            n.stop.cancel();
+            n._engine.drain();
+            if let Some(worker) = n.seeding.get() {
+                worker.thread().unpark();
+                while !worker.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            replication::drain(self, &n.replication);
+            n._server.slots.close();
+            self.stop_bridge();
+            n._server.slots.checkpoint();
+        }
     }
 
     pub fn peer_id(&self) -> Option<String> {

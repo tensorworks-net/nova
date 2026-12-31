@@ -24,6 +24,7 @@ shows how to continue and how to check your download.
 | Guide | What you can do |
 | --- | --- |
 | [Install Nova](https://github.com/tensorworks-net/nova/blob/main/docs/install.md) | Install, update or remove Nova on Windows, macOS, or Linux. |
+| [Run unattended](https://github.com/tensorworks-net/nova/blob/main/docs/service.md) | Install a boot service and manage subscriptions, replicas and queued downloads. |
 | [Get started](https://github.com/tensorworks-net/nova/blob/main/docs/README.md) | Follow a collection or publish your own files and folders. |
 | [Indexes and links](https://github.com/tensorworks-net/nova/blob/main/docs/indexes.md) | Share an index, browse its history, and link to an entry or a specific version. |
 | [Semantic search](https://github.com/tensorworks-net/nova/blob/main/docs/semantics.md) | Search across collections to find which reports used a scan or which plans cite them. |

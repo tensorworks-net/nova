@@ -61,6 +61,16 @@ impl Active {
 impl Nova {
     /// Seed in the background until this node is dropped.
     pub fn keep_seeding(&self) {
+        if let Err(e) = self.start_seeding(Default::default(), Default::default()) {
+            eprintln!("Seeding: {e}");
+        }
+    }
+
+    pub(crate) fn start_seeding(
+        &self,
+        stop: crate::DownloadCancel,
+        retrying: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
         let (bridge, runtime) = (Arc::downgrade(&self.bridge), Arc::downgrade(&self.runtime));
         let files = self.public.clone();
         let network = self.network.as_ref().map(|n| Arc::downgrade(&n._server.slots));
@@ -74,19 +84,19 @@ impl Nova {
         let work = move || {
             let mut last = Instant::now();
             tidy(&bridge, &files);
-            while tend(&bridge, &runtime, &files).is_some() {
+            while !stop.is_cancelled() {
+                let Some(healthy) = tend(&bridge, &runtime, &files) else { break };
+                retrying.store(!healthy, std::sync::atomic::Ordering::Relaxed);
                 if last.elapsed() >= Duration::from_secs(5) {
                     if let Some(slots) = network.as_ref().and_then(Weak::upgrade) {
                         slots.checkpoint();
                     }
                     last = Instant::now();
                 }
-                std::thread::sleep(LOOK);
+                std::thread::park_timeout(LOOK);
             }
         };
-        if let Err(e) = std::thread::Builder::new().name("nova-seeding".into()).spawn(work) {
-            eprintln!("Seeding: {e}");
-        }
+        std::thread::Builder::new().name("nova-seeding".into()).spawn(work)
     }
 
     /// What this program seeds now.
@@ -222,7 +232,7 @@ pub(super) fn release_seed(store: &FileStore, key: &[u8], selection: Option<&[u6
 }
 
 /// Bring what is seeded in line with the settings and downloads. None once the node is gone.
-fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>, files: &FileStore) -> Option<()> {
+fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>, files: &FileStore) -> Option<bool> {
     let (bridge, runtime) = (bridge.upgrade()?, runtime.upgrade()?);
     let base = files.base();
     let mut slot = bridge.seeder.lock().unwrap();
@@ -230,7 +240,7 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
     let on = ledger.is_some() && extensions::is_enabled(base, BITTORRENT);
     if !on {
         *slot = None;
-        return Some(());
+        return Some(true);
     }
     // Two clients for one torrent would only confuse its trackers.
     let mut busy = bridge.downloading();
@@ -238,16 +248,16 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
         Ok(port) => port,
         Err(e) => {
             eprintln!("Seeding: {e}");
-            return Some(());
+            return Some(false);
         }
     };
     let Ok(options) = super::activity::settings(base) else {
         *slot = None;
-        return Some(());
+        return Some(false);
     };
     if options.connection.binding(None).is_err() {
         *slot = None;
-        return Some(());
+        return Some(false);
     }
     let downloads = bridge.queue.count(&options, &mut busy);
     slot.take_if(|a| (a.port, a.seeder.settings()) != (port, &options));
@@ -255,18 +265,18 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
         if let Err(e) = active.seeder.tick() {
             eprintln!("Seeding: {e}");
             *slot = None;
-            return Some(());
+            return Some(false);
         }
         if active.busy == busy && active.next > Instant::now() {
-            return Some(());
+            return Some(true);
         }
         if !options.queueing && (&active.ledger, &active.busy) == (&ledger, &busy) {
             if active.checked.elapsed() < CHECK {
-                return Some(());
+                return Some(true);
             }
             active.checked = Instant::now();
             if active.seeder.is_intact() {
-                return Some(());
+                return Some(true);
             }
         }
     }
@@ -275,19 +285,19 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
         Ok(seeds) => seeds,
         Err(e) => {
             eprintln!("Seeding: {e}");
-            return Some(());
+            return Some(false);
         }
     };
     if seeds.is_empty() {
         *slot = None;
-        return Some(());
+        return Some(true);
     }
     if runtime.get().is_none() {
         let _ = runtime.set(tokio::runtime::Runtime::new().ok()?);
     }
     let runtime = runtime.get()?;
     if slot.is_none() {
-        let Some(lock) = lock(base) else { return Some(()) };
+        let Some(lock) = lock(base) else { return Some(false) };
         match runtime.block_on(Seeder::start(files.clone(), port, options.connection.upnp, bridge.opts.offline)) {
             Ok(seeder) => {
                 let now = Instant::now();
@@ -296,7 +306,7 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
             }
             Err(e) => {
                 eprintln!("Seeding: {e}");
-                return Some(());
+                return Some(false);
             }
         }
     }
@@ -307,7 +317,7 @@ fn tend(bridge: &Weak<Bridge>, runtime: &Weak<OnceLock<tokio::runtime::Runtime>>
         .schedule(seeds.into_iter().filter(|s| !busy.contains(&s.source.infohash.to_vec())).collect(), downloads);
     (active.ledger, active.busy) = (ledger, busy);
     active.next = Instant::now() + begun.elapsed() * 20;
-    Some(())
+    Some(true)
 }
 
 /// None while another program has it.

@@ -154,6 +154,7 @@ pub struct SyncEngine {
     notify: Box<dyn Fn(IndexUpdate) + Send + Sync>,
     in_progress: Mutex<HashSet<String>>,
     checks: Mutex<Checks>,
+    pulls: Mutex<Option<Vec<thread::JoinHandle<()>>>>,
     rotation: Mutex<cache::Rotation>,
     replies: Mutex<Replies>,
 }
@@ -168,6 +169,7 @@ impl SyncEngine {
             notify,
             in_progress: Mutex::default(),
             checks: Mutex::default(),
+            pulls: Mutex::new(Some(vec![])),
             rotation: Mutex::default(),
             replies: Mutex::default(),
         })
@@ -245,10 +247,15 @@ impl SyncEngine {
             }
             let Some(check) = self.admit(&ev, &local.index_id) else { return };
             let engine = Arc::clone(self);
-            let _ = thread::Builder::new().name("nova-sync-pull".into()).spawn(move || {
+            let mut guard = self.pulls.lock().unwrap();
+            let Some(pulls) = guard.as_mut() else { return };
+            pulls.retain(|p| !p.is_finished());
+            if let Ok(worker) = thread::Builder::new().name("nova-sync-pull".into()).spawn(move || {
                 let result = engine.update(&local, &ev, &head, check);
                 engine.checks.lock().unwrap().note(ev.peer_id, local.index_id, result);
-            });
+            }) {
+                pulls.push(worker);
+            }
         } else if ev.seq < local.seq && ev.kind == SyncKind::Want {
             if let Some(discovery) = self.discovery.get() {
                 // A stranger asks its few peers one by one, and nothing is kept about it.
@@ -398,6 +405,18 @@ impl SyncSet {
 
     pub fn attach(&self, discovery: Arc<Discovery>) {
         self.public.attach(discovery);
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut engines = vec![self.public.clone()];
+        engines.extend(self.realms.lock().unwrap().values().cloned());
+        let mut running = vec![];
+        for engine in engines {
+            running.extend(engine.pulls.lock().unwrap().take().unwrap_or_default());
+        }
+        for worker in running {
+            let _ = worker.join();
+        }
     }
 
     fn announcements(&self, moved: bool) -> Vec<Want> {

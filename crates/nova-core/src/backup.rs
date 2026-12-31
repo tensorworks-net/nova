@@ -223,6 +223,7 @@ impl Nova {
     /// Encrypt stored keys with a master key that the operating system keeps.
     /// On failure, keys without a passphrase are stored as they are.
     pub fn use_keystore(&self) -> Result<(), String> {
+        keystore::check_profile(&self.profile)?;
         keystore::activate(&crate::profile::root()?)?;
         self.upgrade_keys()
     }
@@ -320,6 +321,14 @@ impl Nova {
     /// How many keys this computer cannot read. Their indexes may be missing from every list.
     pub fn unreadable_keys(&self) -> usize {
         self.stored_keys().map_or(0, |keys| keys.iter().filter(|k| !k.readable).count())
+    }
+
+    pub fn check_service_keys(&self) -> Result<(), String> {
+        identity::check_service_identity(&self.profile)?;
+        if self.stored_keys()?.iter().any(|k| !k.readable) {
+            return Err("Cannot start with unreadable keys".into());
+        }
+        Ok(())
     }
 
     fn stored_keys(&self) -> Result<Vec<StoredKey>, String> {

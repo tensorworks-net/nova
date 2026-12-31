@@ -41,22 +41,44 @@ impl Queued {
 impl Nova {
     /// Note down a download that is about to start. If that fails, it only does not survive a restart.
     pub fn enqueue(&self, hit: &Hit, only: &[String], folder: Option<&Path>, state: String) -> Queued {
-        let folder = folder.map(Path::to_owned).or_else(|| self.downloads_dir().ok());
-        let item = Queued { state, ..Queued::new(hit, only, folder.as_deref()) };
-        let save = || -> Result<_, String> {
-            let (entry, paths) = (serde_json::to_string(hit).map_err(err)?, serde_json::to_string(only).map_err(err)?);
-            let folder = folder.map(|f| f.to_string_lossy().into_owned());
-            self.history_db()?
-                .execute(
-                    "INSERT INTO queue (id,entry,paths,folder,state) VALUES (?,?,?,?,?)",
-                    params![item.id, entry, paths, folder, item.state],
-                )
-                .map_err(err)
-        };
-        if let Err(e) = save() {
+        let item = self.queue_item(hit, only, folder, state);
+        if let Err(e) = self.save_queued(&item) {
             eprintln!("Download queue: {e}");
         }
         item
+    }
+
+    /// A daemon must persist a job before acknowledging it to the caller.
+    pub fn enqueue_durable(
+        &self,
+        hit: &Hit,
+        only: &[String],
+        folder: Option<&Path>,
+        state: String,
+    ) -> Result<i64, String> {
+        let item = self.queue_item(hit, only, folder, state);
+        self.save_queued(&item)?;
+        Ok(item.id)
+    }
+
+    fn queue_item(&self, hit: &Hit, only: &[String], folder: Option<&Path>, state: String) -> Queued {
+        let folder = folder.map(Path::to_owned).or_else(|| self.downloads_dir().ok());
+        Queued { state, ..Queued::new(hit, only, folder.as_deref()) }
+    }
+
+    fn save_queued(&self, item: &Queued) -> Result<(), String> {
+        let hit = &item.hit;
+        let only = &item.only;
+        let folder = item.folder.as_deref();
+        let (entry, paths) = (serde_json::to_string(hit).map_err(err)?, serde_json::to_string(only).map_err(err)?);
+        let folder = folder.map(|f| f.to_string_lossy().into_owned());
+        self.history_db()?
+            .execute(
+                "INSERT INTO queue (id,entry,paths,folder,state) VALUES (?,?,?,?,?)",
+                params![item.id, entry, paths, folder, item.state],
+            )
+            .map_err(err)
+            .map(|_| ())
     }
 
     pub fn set_queued(&self, id: i64, state: &str) -> Result<(), String> {

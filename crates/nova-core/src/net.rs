@@ -258,17 +258,23 @@ pub struct Server {
     _lease: std::fs::File,
     pub port: u16,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) listener: thread::JoinHandle<()>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stopped.store(true, std::sync::atomic::Ordering::Release);
+        self.stop_accepting();
         self.slots.checkpoint();
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
     }
 }
 
 impl Server {
+    pub(crate) fn stop_accepting(&self) {
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        }
+    }
+
     pub fn start(files: FileStore) -> io::Result<Self> {
         Self::bind(files, false)
     }
@@ -293,20 +299,17 @@ impl Server {
         let seeds = crate::seeding::Session::start(files.base()).map_err(io::Error::other)?;
         seeds.migrate(&files).map_err(io::Error::other)?;
         let slots = Arc::new(Slots { clients: Mutex::default(), seeds });
-        let server = Self {
-            files: files.clone(),
-            slots: slots.clone(),
-            port,
-            identity: identity.clone(),
-            _lease: lease,
-            stopped: Default::default(),
-        };
-        let stopped = server.stopped.clone();
-        thread::Builder::new().name("nova-server".into()).spawn(move || loop {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let clients = slots.clone();
+        let store = files.clone();
+        let peer = identity.clone();
+        let listener_thread = thread::Builder::new().name("nova-server".into()).spawn(move || loop {
             let accepted = listener.accept();
             if stopped.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
+            let (files, slots) = (&store, &clients);
             let Ok((stream, addr)) = accepted else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -316,13 +319,13 @@ impl Server {
             }
             let Some(slot) = slots.admit(addr.ip(), Some(&stream)) else { continue };
             let files = files.clone();
-            let identity = identity.clone();
+            let identity = peer.clone();
             let _ = thread::Builder::new().name("nova-conn".into()).spawn(move || {
                 let _ = stream.set_nodelay(true);
                 serve_connection(Wire::Tcp(stream), &slot, files, identity, direct)
             });
         })?;
-        Ok(server)
+        Ok(Self { files, identity, slots, _lease: lease, port, stopped: stop, listener: listener_thread })
     }
 }
 

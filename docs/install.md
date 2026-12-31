@@ -65,6 +65,12 @@ The packages are for x64.
 File previews also need WebKitGTK 4.1 and `bubblewrap`. The `.deb` file
 recommends both.
 
+## Run at boot
+
+[Run Nova unattended](service.md) explains how to install the optional
+service and control it from the CLI. Unregister the service before updating
+or removing the installed CLI.
+
 ## Update
 
 Quit Nova, then install the new version over the old one. Your indexes, keys,

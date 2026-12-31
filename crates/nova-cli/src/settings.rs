@@ -27,7 +27,7 @@ pub struct ConnectionArgs {
     proxy_username: Option<String>,
     /// Read a line from stdin. The profile stores the password unencrypted.
     #[arg(long)]
-    proxy_password_stdin: bool,
+    pub(crate) proxy_password_stdin: bool,
     /// Bind to a network interface by name, or off for any interface.
     #[arg(long)]
     interface: Option<String>,

@@ -33,6 +33,14 @@ fn load(dir: &Path) -> Result<Zeroizing<[u8; 32]>, Trouble> {
     keystore::read(&dir.join(KEY), keystore::PEER)
 }
 
+pub(crate) fn check_service_identity(dir: &Path) -> Result<(), String> {
+    match load(dir) {
+        Ok(_) => Ok(()),
+        Err(Trouble::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot read service identity. {e}")),
+    }
+}
+
 fn key(dir: &Path, replace: bool) -> Result<SigningKey, String> {
     if !replace {
         match load(dir) {

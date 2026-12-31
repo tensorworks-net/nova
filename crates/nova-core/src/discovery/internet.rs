@@ -63,6 +63,7 @@ struct Shared {
     query: Notify,
     reset: Notify,
     stop: CancellationToken,
+    retrying: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -129,6 +130,14 @@ impl Internet {
             let _ = done.send(());
         })?;
         Ok(Some(Self { shared, stopped: Mutex::new(stopped), profile: server.files.base().to_owned() }))
+    }
+
+    pub(super) fn retrying(&self) -> bool {
+        self.shared.retrying.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn running(&self) -> bool {
+        matches!(self.stopped.lock().unwrap().try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
     }
 
     pub(super) fn reset(&self) {
@@ -236,6 +245,7 @@ impl Node {
     async fn run(self) {
         let shared = &self.shared;
         loop {
+            shared.retrying.store(false, std::sync::atomic::Ordering::Relaxed);
             let mut mappings = crate::router::Mappings::default();
             let run = async {
                 if crate::access::private_only(self.files.base()) {
@@ -254,6 +264,7 @@ impl Node {
             match result {
                 None => break,
                 Some(Err(e)) => {
+                    shared.retrying.store(true, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("Nova internet discovery unavailable: {e}");
                     tokio::select! {
                         _ = shared.stop.cancelled() => break,

@@ -233,3 +233,59 @@ pub(crate) fn upgrade(path: &Path, role: &str) {
         }
     }
 }
+
+/// Provision a service credential separately from the profile backup.
+pub fn create_service_key(path: &Path) -> Result<(), String> {
+    replace(path, &*generate().key, false)
+}
+
+const BINDING: &str = "service-key.id";
+
+pub(crate) fn check_profile(dir: &Path) -> Result<(), String> {
+    if dir.join(BINDING).try_exists().map_err(err)? {
+        return Err("This service profile requires --master-key-file or --remote".into());
+    }
+    Ok(())
+}
+
+/// One credential provider per process, just as for the desktop keystore.
+/// Bind only an empty profile. Never rotate an existing identity on a wrong key.
+pub(crate) fn service(dir: &Path, path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() || meta.len() != 32 {
+        return Err("Expected a 32-byte service key file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 {
+            return Err("The service key must be private (chmod 600)".into());
+        }
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    file.read_exact(&mut *key).map_err(err)?;
+    let digest = blake3::hash(&*key);
+    let id = digest.as_bytes()[..ID].try_into().unwrap();
+    let mut state = state();
+    if state.master.is_some() {
+        return Err("A credential provider is already active".into());
+    }
+    let _lock = crate::write_lock(dir)?;
+    let marker = dir.join(BINDING);
+    if marker.try_exists().map_err(err)? {
+        if fs::read(marker).map_err(err)? != digest.as_bytes() {
+            return Err("Wrong service key for this profile".into());
+        }
+    } else {
+        for entry in fs::read_dir(dir).map_err(err)? {
+            if entry.map_err(err)?.file_name() != "catalog.lock" {
+                return Err("Use a new empty profile for a service credential".into());
+            }
+        }
+        replace(&marker, digest.as_bytes(), false)?;
+    }
+    state.master = Some(Master { id, key });
+    state.sealing = Ok(());
+    Ok(())
+}

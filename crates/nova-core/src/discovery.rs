@@ -209,6 +209,7 @@ pub struct Discovery {
     peers: Peers,
     unicast: UdpSocket,
     announcer: Option<thread::Thread>,
+    workers: Vec<thread::JoinHandle<()>>,
     lifetime: Arc<Mutex<Option<Arc<()>>>>,
     profile: std::path::PathBuf,
     find_rate: Mutex<find::Rate>,
@@ -311,18 +312,20 @@ impl Discovery {
                 peers,
                 unicast,
                 announcer: None,
+                workers: vec![],
                 profile,
                 lifetime: Arc::default(),
                 find_rate: Default::default(),
             });
         }
+        let mut workers = vec![];
         for _ in 0..PROBE_WORKERS {
             // Drop the last sender so workers can exit.
             let busy = probes.busy.clone();
             let files = server.files.clone();
             let (jobs, peers, alive) = (jobs.clone(), peers.clone(), Arc::downgrade(&lifetime));
             let (seeds, socket, identity) = (seeds.clone(), unicast.try_clone()?, identity.clone());
-            spawn("nova-identify", move || {
+            workers.push(spawn("nova-identify", move || {
                 while alive.strong_count() > 0 {
                     let Ok(probe) = jobs.lock().unwrap().recv() else { break };
                     let (addr, session, port) = match probe {
@@ -349,24 +352,24 @@ impl Discovery {
                         }
                     }
                 }
-            })?;
+            })?);
         }
         if let Some(listener) = listener {
             let responder = find::Responder::start(server, unicast.try_clone()?)?;
-            spawn("nova-discovery-listen", {
+            workers.push(spawn("nova-discovery-listen", {
                 let (socket, identity, peers, hooks) =
                     (unicast.try_clone()?, identity.clone(), peers.clone(), hooks.clone());
                 let (alive, newcomer) = (Arc::downgrade(&lifetime), newcomer.clone());
                 move || listen_loop(listener, socket, identity, peers, hooks, alive, responder, newcomer)
-            })?;
+            })?);
         }
-        spawn("nova-discovery-unicast", {
+        workers.push(spawn("nova-discovery-unicast", {
             let seeds = seeds.clone();
             let (socket, identity, peers, hooks) =
                 (unicast.try_clone()?, identity.clone(), peers.clone(), hooks.clone());
             let alive = Arc::downgrade(&lifetime);
             move || unicast_loop(socket, identity, peers, hooks, probes, alive, seeds)
-        })?;
+        })?);
         // A CLI may change the profile while the desktop is running.
         let slots = server.slots.clone();
         let guard_profile = profile.clone();
@@ -390,14 +393,17 @@ impl Discovery {
             let profile = server.files.base().to_owned();
             move || announce_loop(socket, joiner, identity, peers, hooks, alive, seeds, population, profile, newcomer)
         })?;
+        let announcer_thread = announcer.thread().clone();
+        workers.push(announcer);
         Ok(Self {
+            workers,
             internet,
             population,
             lan,
             identity,
             peers,
             unicast,
-            announcer: Some(announcer),
+            announcer: Some(announcer_thread),
             lifetime: presence,
             profile,
             find_rate: Default::default(),
@@ -409,6 +415,15 @@ impl Discovery {
             self.lifetime.lock().unwrap().take();
         }
         self.forget_peers();
+    }
+
+    pub(crate) fn retrying(&self) -> bool {
+        self.internet.as_ref().is_some_and(|i| i.retrying())
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        (self.lifetime.lock().unwrap().is_none() || self.workers.iter().all(|w| !w.is_finished()))
+            && self.internet.as_ref().is_none_or(|i| i.running())
     }
 
     pub fn forget_peers(&self) {
@@ -519,8 +534,8 @@ pub(crate) fn probe_retry(failures: u32) -> Duration {
     Duration::from_secs(1 << failures.min(6))
 }
 
-fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> std::io::Result<thread::Thread> {
-    Ok(thread::Builder::new().name(name.into()).spawn(f)?.thread().clone())
+fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().name(name.into()).spawn(f)
 }
 
 /// Networks can come and go, so the announcer joins the group again later.
