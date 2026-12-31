@@ -417,6 +417,85 @@ fn every_step_paints_what_a_full_repaint_would() {
     }
 }
 
+thread_local! { static SHOWN: RefCell<(Vec<HWND>, Vec<String>)> = const { RefCell::new((vec![], vec![])) }; }
+
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut on = 0u32;
+    assert_eq!(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut on as *mut u32).cast(), 4), 0);
+    on != 0
+}
+
+/// Notes who paints, and any paint that is on the screen already.
+unsafe extern "system" fn on_screen(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, top: usize) -> LRESULT {
+    if matches!(msg, WM_PAINT | WM_NCPAINT | WM_ERASEBKGND) && IsIconic(top as HWND) == 0 {
+        SHOWN.with(|shown| {
+            let mut shown = shown.borrow_mut();
+            if msg == WM_PAINT {
+                shown.0.push(h);
+            }
+            if !is_cloaked(top as HWND) {
+                shown.1.push(format!("message {msg:#x} of control {}", GetDlgCtrlID(h)));
+            }
+        });
+    }
+    DefSubclassProc(h, msg, w, l)
+}
+
+#[test]
+fn the_window_is_painted_before_it_is_on_the_screen() {
+    let s = samples();
+    let many = s.load(&s.many);
+    let file = many.rows.iter().position(|r| !r.file.as_ref().unwrap().file.is_folder()).unwrap();
+    unsafe {
+        let b = Bench::new();
+        with_ui(|ui| {
+            ui.draw(&many);
+            ui.select(Some(file));
+            ui.selection_current(Some(file));
+            ui.detail(Some(&s.detail(&many, file)));
+        });
+        pump(Duration::from_millis(100));
+        let parts = with_ui(|ui| [b.hwnd, ui.nav, ui.table, ui.search, ui.bar, ui.tools[0], ui.pane.tabs]);
+        for h in parts {
+            assert_ne!(IsWindowVisible(h), 0, "control {} is not on the page", GetDlgCtrlID(h));
+            SetWindowSubclass(h, Some(on_screen), 97, b.hwnd as usize);
+        }
+        for (name, away, back) in [
+            ("hidden", SW_HIDE, SW_SHOWNOACTIVATE),
+            ("minimized", SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE),
+            ("resized while hidden", SW_HIDE, SW_SHOWNA),
+        ] {
+            ShowWindow(b.hwnd, away);
+            if name.starts_with("resized") {
+                SetWindowPos(b.hwnd, null_mut(), 0, 0, 1240, 760, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+            }
+            pump(Duration::from_millis(60));
+            SHOWN.take();
+            let started = Instant::now();
+            ShowWindow(b.hwnd, back);
+            // No message was handled since, so all of this is what the first frame has.
+            let took = started.elapsed();
+            let first = b.pixels();
+            let (painted, seen) = SHOWN.take();
+            assert!(!is_cloaked(b.hwnd), "{name}: the window stayed off the screen");
+            assert!(seen.is_empty(), "{name}: painted on the screen: {seen:?}");
+            for h in parts {
+                let id = GetDlgCtrlID(h);
+                assert!(painted.contains(&h), "{name}: control {id} was not painted");
+                assert_eq!(GetUpdateRect(h, null_mut(), 0), 0, "{name}: control {id} still has to paint");
+            }
+            pump(Duration::from_millis(300));
+            assert!(first == b.pixels(), "{name}: the page changed after it was shown");
+            println!("{name}: back in {took:?}");
+        }
+        for h in parts {
+            RemoveWindowSubclass(h, Some(on_screen), 97);
+        }
+        DestroyWindow(b.hwnd);
+    }
+}
+
 thread_local! { static SEEN: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) }; }
 
 unsafe extern "system" fn count(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {

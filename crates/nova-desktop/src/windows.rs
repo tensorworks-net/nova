@@ -34,7 +34,10 @@ use windows_sys::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK},
+            Gdi::*,
+        },
         System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, SystemServices::*},
         UI::{
             Controls::{Dialogs::*, *},
@@ -59,6 +62,9 @@ const LOADING_TIMER: usize = 4;
 const SHIELD_TIMER: usize = 5;
 const PREVIEW_TIMER: usize = 6;
 const TRANSFER_TIMER: usize = 7;
+const OPEN_TIMER: usize = 8;
+/// How long the window waits for its first page, so it does not open empty and fill in.
+const OPENING: u32 = 200;
 const NAV: usize = 100;
 const SEARCH: usize = 101;
 const TABLE: usize = 102;
@@ -707,6 +713,12 @@ impl Layout {
 struct Win {
     hwnd: HWND,
     bus: Bus,
+    /// Nova starts, and its window is not shown yet.
+    opening: Cell<bool>,
+    /// The window is hidden or minimized, where Windows drops what was painted.
+    away: Cell<bool>,
+    /// The window is back but kept off the screen until it is painted.
+    cloaked: Cell<bool>,
     scale: Cell<Scale>,
     fonts: RefCell<Fonts>,
     nav: HWND,
@@ -1325,6 +1337,9 @@ impl Win {
         let win = Self {
             hwnd,
             bus,
+            opening: Cell::new(false),
+            away: Cell::new(true),
+            cloaked: Cell::new(false),
             scale: Cell::new(scale),
             fonts: RefCell::new(Fonts::new(scale)),
             nav,
@@ -1714,6 +1729,34 @@ impl Win {
         }
         true
     }
+    /// Show the window for the first time.
+    unsafe fn open(&self) {
+        KillTimer(self.hwnd, OPEN_TIMER);
+        if self.opening.take() {
+            // A dialog that came first keeps the keyboard.
+            ShowWindow(self.hwnd, if IsWindowEnabled(self.hwnd) != 0 { SW_SHOW } else { SW_SHOWNA });
+        }
+    }
+
+    /// A window that comes back has a new surface, black until it is painted. Every way to show it passes here,
+    /// also from the taskbar and another process.
+    unsafe fn appearing(&self, to: &WINDOWPOS) {
+        let shows = IsWindowVisible(self.hwnd) != 0 || to.flags & SWP_SHOWWINDOW != 0;
+        if self.away.get() && shows && IsIconic(self.hwnd) == 0 && !self.cloaked.replace(true) {
+            cloak(self.hwnd, true);
+        }
+    }
+
+    unsafe fn appeared(&self) {
+        self.away.set(IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0);
+        if self.cloaked.get() {
+            self.flush();
+            GdiFlush();
+            self.cloaked.set(false);
+            cloak(self.hwnd, false);
+        }
+    }
+
     /// Paint what is due now. Windows only sends WM_PAINT once no other message is waiting,
     /// so steady events would otherwise hold it back.
     unsafe fn flush(&self) {
@@ -3826,6 +3869,12 @@ impl Win {
     }
 }
 
+/// Keep a window off the screen while it paints as usual.
+unsafe fn cloak(hwnd: HWND, on: bool) {
+    let on = i32::from(on);
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&on as *const i32).cast(), size_of::<i32>() as u32);
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
         APP.with(|app| {
@@ -3919,6 +3968,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 ReleaseCapture();
             }
             WM_SIZE if w != SIZE_MINIMIZED as usize => ui.layout(true),
+            WM_WINDOWPOSCHANGING => {
+                ui.appearing(&*(l as *const WINDOWPOS));
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
+            WM_WINDOWPOSCHANGED => {
+                // This sends WM_SIZE, which arranges the page.
+                let result = DefWindowProcW(hwnd, msg, w, l);
+                ui.appeared();
+                return result;
+            }
             WM_DPICHANGED => {
                 let s = Scale((w & 0xffff) as i32);
                 ui.scale.set(s);
@@ -3977,6 +4036,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_TIMER if w == PREVIEW_TIMER => ui.resize_preview(),
             WM_TIMER if w == PEER_TIMER => ui.bus.send(Event::Tick),
             WM_TIMER if w == LOADING_TIMER => ui.loading_frame(),
+            WM_TIMER if w == OPEN_TIMER => ui.open(),
             WM_TIMER if w == SHIELD_TIMER => ui.shield_frame(),
             WM_TIMER if w == SEARCH_TIMER => {
                 KillTimer(hwnd, SEARCH_TIMER);
@@ -4097,6 +4157,7 @@ pub fn run() {
             ui.side.set(crate::layout::load(&dir));
             ui.preview.keep(dir.clone());
             let _ = ui.profile.set(dir.clone());
+            let opens_link = link.is_some();
             if let Some(link) = link {
                 bus.send(Event::Open(link));
             }
@@ -4120,10 +4181,14 @@ pub fn run() {
                 }
             }));
             SetTimer(hwnd, PEER_TIMER, 2000, None);
-            if !background {
-                ShowWindow(hwnd, SW_SHOW);
-            }
             ui.layout(true);
+            if !background {
+                ui.opening.set(true);
+                // A link can open a dialog, which needs its window.
+                if opens_link || SetTimer(hwnd, OPEN_TIMER, OPENING, None) == 0 {
+                    ui.open();
+                }
+            }
             // This brings up the window if there is no tray.
             ui.tray.install();
             crate::system::register();
@@ -4141,6 +4206,9 @@ pub fn run() {
                 // Only rows that arrived are handled in window_proc. Modal dialogs can reenter it.
                 if !ui.run_events(inbox, &painted, |event| controller.borrow_mut().handle(event, ui)) {
                     return;
+                }
+                if ui.opening.get() && ui.view.borrow().catalog.is_some() {
+                    ui.open();
                 }
             }
         });
