@@ -19,6 +19,20 @@ The builds are not signed yet, so Windows and macOS warn you when you first
 open Nova. [Install Nova](https://github.com/tensorworks-net/nova/blob/main/docs/install.md)
 shows how to continue and how to check your download.
 
+## Rust library and command line
+
+Add the [Rust library](https://crates.io/crates/tensorworks-nova) to a project
+with `cargo add tensorworks-nova`. To install the [CLI](https://crates.io/crates/tensorworks-nova-cli)
+on its own, run
+
+```sh
+cargo install tensorworks-nova-cli --locked
+nova --version
+```
+
+Starting with 0.5.0, the executable is called `nova`. If you used 0.4.0 or
+earlier, replace `nova-cli` with `nova` in your scripts.
+
 ## Documentation
 
 | Guide | What you can do |
